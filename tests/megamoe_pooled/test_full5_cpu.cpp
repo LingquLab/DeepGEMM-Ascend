@@ -601,6 +601,13 @@ struct Full5CombineIO {
     bool uses_gmm_direct_shared_atomic_y() const {
         return comb::gmm_direct_shared_atomic_y(run, workers);
     }
+    bool uses_combine_ready_ring() const {
+        return comb::combine_ready_ring_eligible(run);
+    }
+    uint64_t load_ready_ring(uint32_t idx) const {
+        return HostAtomicMemOps::load64(combine_ready_ring_ptr(run.workspace_base, run.regions) +
+                                        (idx & kCombineReadyRingMask));
+    }
     void finish_token_meta() { HostAtomicMemOps::barrier_ddr(); }
 
     Full5CombineIO(std::vector<std::unique_ptr<Full5Rank>>& cl, Full5Rank& r, uint32_t lid, uint32_t psz)
@@ -2159,6 +2166,104 @@ static void test_full5_spsc1w_scheme_b_ring3_multi_epoch() {
     std::printf("[PASS] test_full5_spsc1w_scheme_b_ring3_multi_epoch (R=2, L=4 Ring3, T=140 dual-half Scheme B, ep 1->2 exact Y)\n");
 }
 
+// Case 13: Batch 3 full 5-pool end-to-end test combining Scheme B + Opt1 tail-flush +
+//          PrebuildWqe + RoUnsignaledWqe + O6a/O6b c_ready_ring + O8 priority:
+//   - Subcase A: fused DC32 (B=8 >= nblocks) with kFlagSwigluEmitEarlyShared + Scheme B + Shared pre-push
+//   - Subcase B: concurrent D+C wraparound (B=2 < nblocks) with real Combine block_free recycling
+static void test_full5_batch3_spsc1w_scheme_b_ready_ring() {
+    const uint32_t R = 2u, L = 2u, E = R * L, F = 1u, T = 16u, Tmax = 16u, P = 2u, H = 1024u, I = 512u;
+    const uint8_t fp8_vals[] = {0x38u, 0x3cu, 0xb8u, 0x30u};
+    const uint8_t fp4_vals[] = {0x0u, 0x1u, 0x2u, 0xau};
+
+    for (uint32_t B : {8u, 2u}) {
+        const bool fused = (B >= 8u);
+        const uint32_t ng = 4u, nw = 4u, ns = 4u;
+        const uint32_t nd = fused ? 32u : 4u;
+        const uint32_t nc = fused ? 0u : 8u;
+        const uint32_t b3_flags =
+            (fused ? (kFlagFusedDispatchCombine32 | kFlagSwigluEmitEarlyShared) : 0u) |
+            kFlagGmmDirectSharedAtomicY |
+            kFlagEarlyPoolWReduce |
+            kFlagCombineSendEarlyReduce |
+            kFlagGmmTailFlushOnShared |
+            kFlagCombinePrebuildWqe |
+            kFlagCombineRoUnsignaledWqe |
+            kFlagCombineReadyRing;
+        std::vector<std::unique_ptr<Full5Rank>> ranks;
+        std::mt19937 rng(20261231u + B);
+        for (uint32_t r = 0u; r < R; ++r) {
+            ranks.push_back(std::make_unique<Full5Rank>());
+            init_rank(*ranks[r], R, r, E, F, T, Tmax, P, H, I, B, ng, nd, nw, ns, nc, 1u,
+                      /*fp32=*/false, /*rms=*/false, 7.0f, b3_flags);
+            auto& st = *ranks[r];
+            st.cfg.reserved |= 134217728u;  // Bit 27: SPSC 1-word 64-bit dispatcher
+            CHECK(spsc_1w_eligible(st.cfg));
+            CHECK(comb::combine_ready_ring_eligible(st.cfg));
+            CHECK(comb::gmm_direct_shared_atomic_y(st.cfg, comb::full5_combine_total_workers(st.cfg)));
+            for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
+            for (size_t i = 0u; i < st.w4_l1.sz; ++i)
+                st.w4_l1.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+            for (size_t i = 0u; i < st.w4_l2.sz; ++i)
+                st.w4_l2.data()[i] = static_cast<uint8_t>(fp4_vals[rng() % 4] | (fp4_vals[rng() % 4] << 4));
+            for (auto& v : st.shared_w1) v = fp8_vals[rng() % 4];
+            for (auto& v : st.shared_w2) v = fp8_vals[rng() % 4];
+            for (uint32_t t = 0u; t < T; ++t) {
+                for (uint32_t p = 0u; p < P; ++p) {
+                    st.topk_idx[t * P + p] = static_cast<int64_t>((r + t + p) % E);
+                    st.topk_weights[t * P + p] = 0.25f + 0.1f * static_cast<float>(p);
+                }
+            }
+        }
+        wire_full5_channels(ranks, nd, nc);
+        for (uint32_t ep = 1u; ep <= 2u; ++ep) {
+            if (ep > 1u) {
+                for (uint32_t r = 0u; r < R; ++r) {
+                    auto& st = *ranks[r];
+                    st.cfg.epoch = ep;
+                    reset_dispatch_private_host(st.ws.data(), st.cfg.regions);
+                    zero_local_signals_host(st.ws.data(), st.cfg.regions);
+                    std::memset(st.ws.data() + st.cfg.regions.c_private_progress.offset, 0,
+                                static_cast<size_t>(st.cfg.regions.c_private_progress.bytes));
+                    std::memset(st.output_y.data(), 0xcc, st.output_y.sz);
+                    for (auto& v : st.input_x) v = fp8_vals[rng() % 4];
+                }
+            }
+            launch_cluster_full5(ranks);
+            for (uint32_t r = 0u; r < R; ++r) {
+                const auto& st = *ranks[r];
+                CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.g_end, 0u) == ep);
+                CHECK(*signal_ptr(st.cfg.workspace_base, st.cfg.regions.c_end, 0u) == ep);
+                const uint32_t nb = *signal_ptr(st.cfg.workspace_base, st.cfg.regions.nblocks, 0u);
+                CHECK(nb > 0u);
+                for (uint32_t k = 0u; k < nb; ++k) {
+                    const uint64_t w = combine_ready_ring_ptr(st.cfg.workspace_base, st.cfg.regions)[k & kCombineReadyRingMask];
+                    uint32_t us = 0u, ub = 0u, uv = 0u, uk = 0u, ue = 0u;
+                    unpack_combine_ready_u64(w, us, ub, uv, uk, ue);
+                    CHECK(ue == combine_ready_epoch8(k + 1u));
+                    CHECK(us < B && ub < nb && uv >= 1u && uv <= kBlockM && uk <= 1u);
+                }
+                const uint16_t* got = reinterpret_cast<const uint16_t*>(st.output_y.data());
+                for (uint32_t t = 0u; t < T; ++t) {
+                    std::vector<float> routed(H, 0.0f);
+                    for (uint32_t p = 0u; p < P; ++p) {
+                        const uint32_t eg = static_cast<uint32_t>(st.topk_idx[t * P + p]);
+                        auto row = compute_golden_expert_row(*ranks[eg / L], st, false, eg % L, t, st.topk_weights[t * P + p]);
+                        for (uint32_t h = 0u; h < H; ++h) routed[h] += bf16_to_f32(f32_to_bf16_rne(row[h]));
+                    }
+                    auto sh = compute_golden_expert_row(st, st, true, 0u, t, 1.0f);
+                    for (uint32_t h = 0u; h < H; ++h) {
+                        const uint16_t r_bf16 = f32_to_bf16_rne(routed[h]);
+                        const uint16_t s_bf16 = f32_to_bf16_rne(sh[h]);
+                        const uint16_t exp_bf16 = f32_to_bf16_rne(bf16_to_f32(r_bf16) + bf16_to_f32(s_bf16));
+                        CHECK(got[static_cast<size_t>(t) * H + h] == exp_bf16);
+                    }
+                }
+            }
+        }
+    }
+    std::printf("[PASS] test_full5_batch3_spsc1w_scheme_b_ready_ring (R=2, SchemeB+Opt1+Prebuild+RO+c_ready_ring+O8, B=8 fused & B=2 wrap, ep 1->2 bit-exact)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2174,6 +2279,7 @@ int main() {
     test_full5_sentinel_fp32_rms_topk8();
     test_full5_step_c1_gmm_direct_shared_atomic_y();
     test_full5_spsc1w_scheme_b_ring3_multi_epoch();
+    test_full5_batch3_spsc1w_scheme_b_ready_ring();
     std::printf("ALL Stage 4 FULL 5-POOL (D+W+G+S+C) CPU integration tests PASSED.\n");
     return 0;
 }

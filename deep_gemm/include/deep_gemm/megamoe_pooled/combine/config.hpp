@@ -572,6 +572,13 @@ __aicore__ inline bool gmm_direct_shared_atomic_y(const RunConfig& run, uint32_t
         shared_atomic_y_eligible(run, workers);
 }
 
+__aicore__ inline bool combine_ready_ring_eligible(const RunConfig& run) {
+    return ((run.flags & kFlagCombineReadyRing) != 0u) &&
+        run.shape.num_block_slots > 0u &&
+        run.shape.num_block_slots <= 128u &&
+        run.regions.g_private.bytes >= kCombineReadyRingMinGPrivateBytes;
+}
+
 __aicore__ inline uint32_t sentinel_reset_workers(const RunConfig& run, uint32_t workers) {
     const auto g = groups(workers, run.flags);
     return (is_fused_dc32(run) && workers > kFusedDispatchCombinePoolSize)

@@ -99,6 +99,8 @@ def parse_args(argv=None):
                         help="override Combine full-epoch UB WQE prebuild + gd_only scan (host default 1)")
     parser.add_argument("--combine-ro-noso", type=int, choices=(0, 1), default=None,
                         help="override Combine sentinel RO 0x01 + 0-SO + tail 0x2D NOP CQE (host default 1)")
+    parser.add_argument("--combine-ready-ring", type=int, choices=(0, 1), default=None,
+                        help="override Batch 2/3 O6b 1-word c_ready_ring (host default 1; pass 0 for A/B)")
     parser.add_argument("--w-rotate", type=int, choices=(0, 4, 8), default=8,
                         help="Pool W half-domain baton-relay rotation: 0=off, 4=4-AIV active, 8=8-AIV active (default 8)")
     parser.add_argument("--w-rotate-gran", type=int, default=2,
@@ -260,6 +262,8 @@ def launch_plan(args, resolved_profile_dir=None):
             cmd.extend(["--combine-prebuild", str(args.combine_prebuild)])
         if args.combine_ro_noso is not None:
             cmd.extend(["--combine-ro-noso", str(args.combine_ro_noso)])
+        if args.combine_ready_ring is not None:
+            cmd.extend(["--combine-ready-ring", str(args.combine_ready_ring)])
 
         if args.msprof_dir is not None:
             prof_out = args.msprof_dir / f"rank_{global_rank}"

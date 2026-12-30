@@ -124,6 +124,12 @@ inline constexpr uint32_t kFlagCombinePrebuildWqe = 1u << 27;
 // Optional RunConfig::flags bit 28: in Combine sentinel mode, emit Dispatch-style
 // RO (0x01) + 0-SO / 0-CQE unsignaled data WQEs + merged tail 0x2D fencing NOP CQE.
 inline constexpr uint32_t kFlagCombineRoUnsignaledWqe = 1u << 28;
+// Optional RunConfig::flags bit 29 (Batch 2/3 O6b): enable the 1-word 64-bit
+// unidirectional c_ready_ring pushed by the SPSC 1W GMM AIV dispatcher inside
+// unused g_private lines [200..215] (256 entries, B <= 128), replacing Combine
+// Send's 128-slot vf_probe_ooo_ready + BlockDesc GM scans and feeding directly
+// into kFlagCombinePrebuildWqe / SIMT batch send.
+inline constexpr uint32_t kFlagCombineReadyRing = 1u << 29;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS
 #define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 16u

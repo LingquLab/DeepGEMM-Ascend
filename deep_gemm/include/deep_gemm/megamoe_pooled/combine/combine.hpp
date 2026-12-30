@@ -418,6 +418,13 @@ struct DeviceIO {
     __aicore__ bool uses_gmm_direct_shared_atomic_y() const {
         return gmm_direct_shared_atomic_y(run, workers);
     }
+    __aicore__ bool uses_combine_ready_ring() const {
+        return combine_ready_ring_eligible(run);
+    }
+    __aicore__ uint64_t load_ready_ring(uint32_t idx) const {
+        return DeviceMemOps::load64(combine_ready_ring_ptr(run.workspace_base, run.regions) +
+                                    (idx & kCombineReadyRingMask));
+    }
     __aicore__ bool wait_output_y_zero_ready() {
         if (output_y_zero_seen || !uses_shared_atomic_y()) return true;
         const uint32_t target = sentinel_reset_workers(run, workers);
@@ -771,8 +778,7 @@ struct DeviceIO {
 
     __aicore__ void ring_staged_simt_pair(uint32_t urma_count, uint32_t mesh_count,
                                           bool clos_cqe = true, bool mesh_cqe = true) {
-        if (urma_count) data.ring_staged_external(urma_count, clos_cqe);
-        if (mesh_count) mesh.ring_staged_external(mesh_count, mesh_cqe);
+        Queue::ring_staged_pair(data, urma_count, clos_cqe, mesh, mesh_count, mesh_cqe);
     }
 
     __aicore__ void flush_simt_pair(uint32_t urma_count, uint32_t mesh_count,
@@ -792,8 +798,8 @@ struct DeviceIO {
         if (!staged_d && !staged_m) return;
         fence<PIPE_MTE3, PIPE_S>(6u);
         asc_sync_data_barrier(DSB_DDR);
-        if (staged_d) data.ring_staged_external(1u, true);
-        if (staged_m) mesh.ring_staged_external(1u, true);
+        Queue::ring_staged_pair(data, staged_d ? 1u : 0u, true,
+                                mesh, staged_m ? 1u : 0u, true);
     }
 
     // Build WQE templates for a chunk of up to kRowBatchBlocks Routed blocks

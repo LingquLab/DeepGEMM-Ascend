@@ -170,6 +170,7 @@ struct Full5Options {
     uint32_t gmm_tail_flush = 1u;              // 1: Opt 1 immediately flush PIPE_FIX on Routed GMM2 -> SharedGMM2 handoff
     uint32_t combine_prebuild = 1u;            // 1: Combine full-epoch d_end 76 KiB UB WQE prebuild + gd_only fast scan
     uint32_t combine_ro_noso = 1u;             // 1: Combine sentinel RO (0x01) + 0-SO / 0-CQE + tail 0x2D fencing NOP CQE
+    uint32_t combine_ready_ring = 1u;          // 1: Batch 2/3 (O6b) unidirectional 1-word 64-bit c_ready_ring (SPSC 1W GMM -> Combine Send)
 
     uint32_t nnodes = 1u;
     uint32_t node_rank = 0u;
@@ -307,7 +308,8 @@ struct Full5Options {
                     "nd + c_send + 2 exceeds 32 shared TileXR QPs (e.g. default 16 + 8 + 2 = 26 <= 32)");
         }
         require(iterations >= 1u && warmup < iterations, "require 0 <= warmup < iterations");
-        require(verify <= 1u && clock_align <= 1u && cold_l2 <= 1u && profile <= 1u,
+        require(verify <= 1u && clock_align <= 1u && cold_l2 <= 1u && profile <= 1u &&
+                combine_ready_ring <= 1u,
                 "boolean flags must be 0 or 1");
         require(w_rotate == 0u || w_rotate == 4u || w_rotate == 8u,
                 "--w-rotate must be 0, 4, or 8");
@@ -351,6 +353,7 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--gmm-tail-flush") o.gmm_tail_flush = parse_u32(v);
         else if (k == "--combine-prebuild") o.combine_prebuild = parse_u32(v);
         else if (k == "--combine-ro-noso") o.combine_ro_noso = parse_u32(v);
+        else if (k == "--combine-ready-ring") o.combine_ready_ring = parse_u32(v);
         else if (k == "--clock-align-mode") o.clock_align_mode = v;
         else if (k == "--nnodes") o.nnodes = parse_u32(v);
         else if (k == "--node-rank") o.node_rank = parse_u32(v);
@@ -2007,12 +2010,12 @@ void execute(Runtime& rt, const Full5Options& o) {
     const uint32_t E = world * o.local_experts;
 
     // Cross-rank launch contract check before interpreting any remote regions.
-    const std::array<uint64_t, 30> contract{
+    const std::array<uint64_t, 31> contract{
         o.nnodes, o.local_ranks, o.tokens, Tmax, o.local_experts, o.topk, o.shared, o.hidden,
         o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc, o.verify, o.warmup, o.iterations,
         o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms},
         uint64_t{o.qp_ports == "six"}, o.split32, o.rank_cq, o.shared_fixpipe_atomic,
-        o.gmm_tail_flush, o.combine_prebuild, o.combine_ro_noso};
+        o.gmm_tail_flush, o.combine_prebuild, o.combine_ro_noso, o.combine_ready_ring};
     for (const auto& peer : rt.gather(contract)) {
         require(peer == contract, "rank configuration mismatch across cluster");
     }
@@ -2075,6 +2078,14 @@ void execute(Runtime& rt, const Full5Options& o) {
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;
     priv.w_private_bytes = w::required_w_private_bytes(o.nw, o.profile != 0u);
     priv.g_private_bytes = p::gmm_private_bytes(B, o.local_experts);
+    if (o.combine_ready_ring != 0u &&
+        ((run.reserved & 8u) == 0u) &&
+        run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kS)] >= 2u &&
+        p::spsc_1w_eligible(run) &&
+        B <= 128u &&
+        priv.g_private_bytes >= p::kCombineReadyRingMinGPrivateBytes) {
+        run.flags |= p::kFlagCombineReadyRing;
+    }
     priv.s_private_bytes = p::kSwigluPrivateSyncBytes;
     priv.c_private_progress_bytes = c_priv.c_private_progress_bytes;
     priv.c_send_staging_bytes = c_priv.c_send_staging_bytes;

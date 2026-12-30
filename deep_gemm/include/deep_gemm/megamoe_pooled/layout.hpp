@@ -597,6 +597,62 @@ __aicore__ inline __gm__ uint32_t* routed_tail_ready_ptr(uint64_t ws_base, const
     return reinterpret_cast<__gm__ uint32_t*>(ws_base + rt.g_end.offset + 64u);
 }
 
+// Batch 2/3 (O6b): Unidirectional 1-word 64-bit completed-block broadcast ring
+// written by the SPSC 1W GMM AIV dispatcher and read sequentially by all Combine
+// Send AIVs when kFlagCombineReadyRing is set (requires B <= 128).
+// Located in unused lines [200..215] (16 x 128 B = 2048 B = 256 x uint64_t) inside
+// g_private (auto-zeroed every epoch with local_signal_zero_begin..bytes, zero ABI
+// change and disjoint from both 1W SPSC lines [103..134] and WSG lines [103..198]).
+inline constexpr uint32_t kCombineReadyRingLine = 200u;
+inline constexpr uint32_t kCombineReadyRingCap = 256u;
+inline constexpr uint32_t kCombineReadyRingMask = kCombineReadyRingCap - 1u;
+inline constexpr uint64_t kCombineReadyRingMinGPrivateBytes =
+    static_cast<uint64_t>(kCombineReadyRingLine + 16u) * kSignalStrideBytes;
+static_assert((kCombineReadyRingCap & kCombineReadyRingMask) == 0u);
+static_assert(kCombineReadyRingCap * sizeof(uint64_t) == 16u * kSignalStrideBytes);
+
+__aicore__ inline __gm__ uint64_t* combine_ready_ring_ptr(uint64_t ws_base, const RegionTable& rt) {
+    return reinterpret_cast<__gm__ uint64_t*>(
+        static_cast<uintptr_t>(ws_base + rt.g_private.offset +
+                               static_cast<uint64_t>(kCombineReadyRingLine) * kSignalStrideBytes));
+}
+
+// Exact (((seq - 1) >> 8) % 255) + 1 in [1..255] with zero integer division.
+__aicore__ inline uint32_t combine_ready_epoch8(uint32_t seq) {
+    const uint32_t g = (seq - 1u) >> 8u;
+    uint32_t r = (g & 0xffu) + ((g >> 8u) & 0xffu) + (g >> 16u);
+    r = (r & 0xffu) + (r >> 8u);
+    r = (r & 0xffu) + (r >> 8u);
+    if (r >= 255u) r -= 255u;
+    return r + 1u;
+}
+
+// Pack completed block metadata + 8-bit non-zero ring epoch into ONE uint64_t:
+//   [0..8]   slot  (9b, B <= 511)
+//   [9..32]  b     (24b, logical block id < 16M)
+//   [33..41] valid (9b, valid rows in [1, kBlockM])
+//   [42]     kind  (1b: 0 = routed, 1 = shared)
+//   [56..63] epoch8 in [1..255]
+__aicore__ inline uint64_t pack_combine_ready_u64(
+    uint32_t slot, uint32_t b, uint32_t valid, uint32_t kind, uint32_t seq
+) {
+    return static_cast<uint64_t>(slot & 0x1ffu) |
+           (static_cast<uint64_t>(b & 0xffffffu) << 9u) |
+           (static_cast<uint64_t>(valid & 0x1ffu) << 33u) |
+           (static_cast<uint64_t>(kind & 0x1u) << 42u) |
+           (static_cast<uint64_t>(combine_ready_epoch8(seq)) << 56u);
+}
+
+__aicore__ inline void unpack_combine_ready_u64(
+    uint64_t word, uint32_t& slot, uint32_t& b, uint32_t& valid, uint32_t& kind, uint32_t& epoch8
+) {
+    slot = static_cast<uint32_t>(word & 0x1ffu);
+    b = static_cast<uint32_t>((word >> 9u) & 0xffffffu);
+    valid = static_cast<uint32_t>((word >> 33u) & 0x1ffu);
+    kind = static_cast<uint32_t>((word >> 42u) & 0x1u);
+    epoch8 = static_cast<uint32_t>(word >> 56u);
+}
+
 // README.md §7.3 canonical capacity calculator
 __aicore__ inline WorkspacePlan compute_workspace_layout(
     const ShapeConfig& cfg, const PoolPrivateSizes& priv = PoolPrivateSizes{}

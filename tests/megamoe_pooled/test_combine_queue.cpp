@@ -209,6 +209,71 @@ int main() {
                 assert(!std::memcmp(ref, ring[(start + i) % sq[0].depth], sizeof(ref)));
             }
         }
+        // Batch 1/3 (O2+O3): stage_external_mte3 + ring_staged_pair across two
+        // independent QPs with SQ wraparound and unsignaled RO + fencing NOP CQE.
+        {
+            uint32_t head_b = 0, tail_b = 0, bell_b = 0, count_b = 0;
+            uint32_t cq_tail_b = 0, cq_bell_b = 0;
+            alignas(64) uint8_t ring_b[TILEXR_UDMA_SQ_BB_COUNT][64]{};
+            alignas(64) UDMACqeCtx cqe_b[TILEXR_UDMA_CQ_DEPTH]{};
+            UDMAWQCtx sq_b[4]{};
+            UDMACQCtx cq_b[4]{};
+            for (auto& q : sq_b) {
+                q.bufAddr = reinterpret_cast<uint64_t>(ring_b);
+                q.headAddr = reinterpret_cast<uint64_t>(&head_b);
+                q.tailAddr = reinterpret_cast<uint64_t>(&tail_b);
+                q.dbAddr = reinterpret_cast<uint64_t>(&bell_b);
+                q.wqeCntAddr = reinterpret_cast<uint64_t>(&count_b);
+                q.depth = TILEXR_UDMA_SQ_BB_COUNT;
+                q.baseBkShift = 6;
+                q.localTokenId = 600;
+            }
+            for (auto& q : cq_b) {
+                q.bufAddr = reinterpret_cast<uint64_t>(cqe_b);
+                q.tailAddr = reinterpret_cast<uint64_t>(&cq_tail_b);
+                q.dbAddr = reinterpret_cast<uint64_t>(&cq_bell_b);
+                q.depth = TILEXR_UDMA_CQ_DEPTH;
+                q.baseBkShift = 6;
+            }
+            UDMAInfo info_b{};
+            info_b.qpNum = 1;
+            info_b.sqPtr = reinterpret_cast<uint64_t>(sq_b);
+            info_b.scqPtr = reinterpret_cast<uint64_t>(cq_b);
+            info_b.memPtr = reinterpret_cast<uint64_t>(mem);
+            deep_gemm::tilexr::TileXRChannel ch_b{};
+            ch_b.peer = 1;
+            ch_b.info = addr(&info_b);
+            CommChannelDesc desc_b = desc[1];
+            desc_b.channel_handle = addr(&ch_b);
+            desc_b.domain_id = 1007;
+            const uint32_t start_a = TILEXR_UDMA_SQ_BB_COUNT - 3u;
+            const uint32_t start_b = TILEXR_UDMA_SQ_BB_COUNT - 2u;
+            head = tail = start_a; bell = count = 0; cq_tail = 0;
+            head_b = tail_b = start_b; bell_b = count_b = 0; cq_tail_b = 0;
+            std::memset(ring, 0, sizeof(ring));
+            std::memset(ring_b, 0, sizeof(ring_b));
+            combine::Queue qa{0}, qb{0};
+            qa.scratch = scratch;
+            qb.scratch = scratch;
+            combine::CachedPeer pa{}, pb{};
+            assert(qa.cache_header(desc[0], &pa) && qb.cache_header(desc_b, &pb));
+            alignas(64) uint8_t ext_a[5 * 64]{}, ext_b[4 * 64]{};
+            for (uint32_t i = 0; i < 5u; ++i) ext_a[i * 64u] = static_cast<uint8_t>(0xa0u + i);
+            for (uint32_t i = 0; i < 4u; ++i) ext_b[i * 64u] = static_cast<uint8_t>(0xb0u + i);
+            qa.stage_external_mte3(ext_a, 5u, true);
+            qb.stage_external_mte3(ext_b, 4u, true);
+            combine::Queue::ring_staged_pair(qa, 5u, false, qb, 4u, false);
+            assert(bell == start_a + 5u && head == bell && qa.committed == bell && count == 0u && qa.has_unsignaled());
+            assert(bell_b == start_b + 4u && head_b == bell_b && qb.committed == bell_b && count_b == 0u && qb.has_unsignaled());
+            for (uint32_t i = 0; i < 5u; ++i)
+                assert(ring[(start_a + i) & (TILEXR_UDMA_SQ_BB_COUNT - 1u)][0] == static_cast<uint8_t>(0xa0u + i));
+            for (uint32_t i = 0; i < 4u; ++i)
+                assert(ring_b[(start_b + i) & (TILEXR_UDMA_SQ_BB_COUNT - 1u)][0] == static_cast<uint8_t>(0xb0u + i));
+            assert(qa.stage_cqe_nop_mte3() && qb.stage_cqe_nop_mte3());
+            combine::Queue::ring_staged_pair(qa, 1u, true, qb, 1u, true);
+            assert(bell == start_a + 6u && count == 1u && !qa.has_unsignaled());
+            assert(bell_b == start_b + 5u && count_b == 1u && !qb.has_unsignaled());
+        }
     }
     head = tail = 0;
     combine::Queue invalid{0};
@@ -216,5 +281,5 @@ int main() {
     mem[1].eidAddr = 0;
     assert(invalid.cache_header(desc[0], &peer));
     assert(!invalid.cache_header(desc[1], &peer) && invalid.error && !invalid.issued);
-    std::puts("PASS TileXR raw/V8/I5 WRITE/Ready bytes, SQ/CQ reservation limits, peer switch, invalid EID, full and tail batches, SQ and counter wrap");
+    std::puts("PASS TileXR raw/V8/I5 WRITE/Ready/DualRing/NopCqe bytes, SQ/CQ reservation limits, peer switch, invalid EID, full and tail batches, SQ and counter wrap");
 }

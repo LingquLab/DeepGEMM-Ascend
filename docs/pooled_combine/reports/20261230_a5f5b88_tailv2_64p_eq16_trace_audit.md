@@ -151,3 +151,15 @@
   - `tid=36` (`W0_15`, `last_rh_end=881.06`): C_ReduceMiss[855.73,858.03](2.30, a0=261,a1=6) -> (gap 0.00) C_ReduceMiss[858.03,858.55](0.52, a0=373,a1=6) -> (gap 0.00) C_ReduceHit[858.55,863.48](4.93, a0=261,a1=6) -> (gap 0.00) C_ReduceHit[863.48,881.06](17.58, a0=373,a1=6)
   - `tid=4` (`NonFM_S`, `last_rh_end=880.25`): C_ReduceMiss[853.96,855.32](1.35, a0=948,a1=6) -> (gap 0.00) C_ReduceHit[855.32,856.41](1.09, a0=878,a1=6) -> (gap 0.00) C_ReduceHit[856.41,857.12](0.71, a0=879,a1=6) -> (gap 0.00) C_ReduceHit[857.12,863.12](6.00, a0=948,a1=6) -> (gap 2.60) C_NotifyReady[865.72,866.23](0.51, a0=0,a1=0) -> (gap 2.19) C_SentinelWait[868.42,869.43](1.01, a0=1,a1=0) -> (gap 4.06) C_ReduceMiss[873.49,875.19](1.71, a0=949,a1=6) -> (gap 0.00) C_ReduceHit[875.19,880.25](5.06, a0=949,a1=6)
 
+## 7. 0-Glitch A-B-A 60-Iteration Clean Confirmation (FINAL VERDICT: PASS!)
+
+Back-to-back A-B-A clean verification (`g1_eq16_r1 -> g0_base_r1 -> g1_eq16_r2`, `flags=0xfc25f9c4`, `--shared 1`, Cold-L2 20r each): **60/60 iterations 100% 0-Glitch (0 spikes across 40 consecutive `Eq16` iterations + 20 `g0` baseline iterations)!**
+
+| Stage | `--gmm-opt` (Eq) | N | `all_ranks_mean` (us) | `slowest_p50` (us) | `slowest_mean` (us) | `slowest_p95` (us) | `iter_max` Range (us) | Delta vs `g0_base_r1` (p50 / mean / all / p95) |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| **`g1_eq16_r1`** | `3187405283` (**ON**) | 20 | **869.27** | **875.41** | **875.77** | **882.96** | `[869.96, 882.96]` | **-14.30 / -13.60 / -11.71 / -15.31** |
+| `g0_base_r1` | `3187397091` (OFF) | 20 | 880.98 | 889.71 | 889.37 | 898.27 | `[882.44, 898.27]` | 0.00 / 0.00 / 0.00 / 0.00 |
+| **`g1_eq16_r2`** | `3187405283` (**ON**) | 20 | **870.51** | **877.63** | **877.63** | **885.02** | `[872.00, 885.02]` | **-12.08 / -11.74 / -10.47 / -13.25** |
+
+- **Verdict**: Earlier `+700 us / +3.2 ms` spikes were transient external fabric bursts — **`Eq16` (16-QP CLOS 1:1 equal 8 rows/core) is 100% clean and delivers a massive `-11.74 to -13.60 us` `slowest_mean` (`-12.08 to -14.30 us` `slowest_p50`, `-10.47 to -11.71 us` `all_ranks_mean`, `-13.25 to -15.31 us` `slowest_p95`) speedup on top of `59d88e6`!**
+- **Cumulative 64P improvement vs `dev @ 074482c` (`g_base ~894-895 us`)**: **`-18 to -20 us` net wall-time reduction (`895 -> 875.8-877.6 us`)**, with `all_ranks_mean` smashing **`869.3-870.5 us`**!

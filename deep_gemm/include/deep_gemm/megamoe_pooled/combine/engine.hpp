@@ -56,7 +56,7 @@ struct Engine {
     bool d_ended = false, first_data_flushed = false, notify_local_pass = false;
     bool shared_pre_skipped = false;
     bool blocks_cached = false, prebuild_attempted = false, prebuild_ready = false;
-    uint8_t cached_block_valid[kOooWindow]{};
+    uint16_t cached_block_valid[kOooWindow]{};
     uint8_t cached_block_kind[kOooWindow]{};
     PrebuiltBlockMeta prebuilt_meta[kOooWindow]{};
     uint32_t total_blocks = kNone;
@@ -802,7 +802,7 @@ struct Engine {
                 fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, b, 1u, block.b);
                 return;
             }
-            cached_block_valid[b] = static_cast<uint8_t>(block.valid);
+            cached_block_valid[b] = static_cast<uint16_t>(block.valid);
             cached_block_kind[b] = static_cast<uint8_t>(block.kind);
             if (skip_sh && block.kind != 0u && !already_submitted(b)) {
                 write_ack_relaxed(b);

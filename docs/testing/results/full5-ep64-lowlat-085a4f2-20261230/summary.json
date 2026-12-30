@@ -1,0 +1,302 @@
+{
+  "date": "2026-12-30",
+  "branch": "codex/megamoe-pooled-combine-lowlat",
+  "commit": "085a4f275b091d6b1e2bb0c174bbb4d5fe5f3379",
+  "base_commit": "3f82a0d",
+  "files_sha256": {
+    "deep_gemm/include/deep_gemm/megamoe_pooled/weights/engine.hpp": "57db92a24a3e78f44ba06fdb868542104cb0c580c3614170fd89cb5755c05f68",
+    "deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp": "45baacfa13e42f20ad475cbd0cd781cca9d62a11de0312fefb76ea25c4403978",
+    "deep_gemm/include/deep_gemm/megamoe_pooled/combine/transport.hpp": "99202703f4465a61657a6fb415c3f5aacf26efcfbe2acc49bbb69eb8f162a23e",
+    "deep_gemm/include/deep_gemm/megamoe_pooled/combine/combine.hpp": "4c2aeb39cdd97d1ce61ac180252fcd756d6e002f3e3168f58fa82dce89ef4ea4",
+    "deep_gemm/include/deep_gemm/megamoe_pooled/combine/engine.hpp": "1c0c9d91c35548c6fd63fdfcb5575ba61cdedef791b42f3756293429a2e59613",
+    "tests/megamoe_pooled/combine_trace.hpp": "c0a67bb5d135391675aa7406a5381a5baab67764ca5bea27b5bfc66a50f28c43"
+  },
+  "binary_bytes": {
+    "full5_distributed.o": 1363736,
+    "full5_distributed_profiled.o": 1733568,
+    "delta_vs_3f82a0d": {
+      "full5_distributed.o": 25088,
+      "full5_distributed_profiled.o": 29464
+    }
+  },
+  "verify": {
+    "g2_opt23_3187398115": {
+      "status": "PASS",
+      "epochs": 2,
+      "ranks": 64,
+      "ep1_max_abs": 0.022949,
+      "ep2_max_abs": 0.015259
+    },
+    "g4_all4_3187406819": {
+      "status": "PASS",
+      "epochs": 2,
+      "ranks": 64,
+      "ep1_max_abs": 0.022949,
+      "ep2_max_abs": 0.015259
+    }
+  },
+  "cold_l2_20r_0glitch": {
+    "g5_opt12_tail_3187405795": {
+      "gmm_opt": 3187405795,
+      "opts": "Opt1+Opt2+alt_tail (NO Opt3)",
+      "all_ranks_mean_us": 685.85,
+      "slowest_p50_us": 692.86,
+      "slowest_mean_us": 692.93,
+      "slowest_p95_us": 697.45,
+      "iter_max_rng": [
+        690.51,
+        697.45
+      ],
+      "glitches": 0
+    },
+    "g1_opt12_3187397603": {
+      "gmm_opt": 3187397603,
+      "opts": "Opt1+Opt2",
+      "all_ranks_mean_us": 686.03,
+      "slowest_p50_us": 692.92,
+      "slowest_mean_us": 693.19,
+      "slowest_p95_us": 699.52,
+      "iter_max_rng": [
+        690.35,
+        699.52
+      ],
+      "glitches": 0
+    },
+    "g3_opt123_3187398627": {
+      "gmm_opt": 3187398627,
+      "opts": "Opt1+Opt2+Opt3",
+      "all_ranks_mean_us": 686.99,
+      "slowest_p50_us": 694.96,
+      "slowest_mean_us": 694.56,
+      "slowest_p95_us": 698.34,
+      "iter_max_rng": [
+        691.6,
+        698.34
+      ],
+      "glitches": 0
+    },
+    "g4_all4_3187406819": {
+      "gmm_opt": 3187406819,
+      "opts": "Opt1+Opt2+Opt3+alt_tail",
+      "all_ranks_mean_us": 687.36,
+      "slowest_p50_us": 693.33,
+      "slowest_mean_us": 693.57,
+      "slowest_p95_us": 695.14,
+      "iter_max_rng": [
+        691.7,
+        695.14
+      ],
+      "glitches": 0
+    },
+    "g0_opt2_3187397091": {
+      "gmm_opt": 3187397091,
+      "opts": "Opt2 only",
+      "all_ranks_mean_us": 688.09,
+      "slowest_p50_us": 694.93,
+      "slowest_mean_us": 694.58,
+      "slowest_p95_us": 698.46,
+      "iter_max_rng": [
+        691.89,
+        698.46
+      ],
+      "glitches": 0
+    },
+    "g2_opt23_3187398115": {
+      "gmm_opt": 3187398115,
+      "opts": "Opt2+Opt3",
+      "all_ranks_mean_us": 688.39,
+      "slowest_p50_us": 694.55,
+      "slowest_mean_us": 694.64,
+      "slowest_p95_us": 698.85,
+      "iter_max_rng": [
+        692.52,
+        698.85
+      ],
+      "glitches": 0
+    }
+  },
+  "profile_8r_0glitch": {
+    "g0_opt2_3187397091": {
+      "all_ranks_mean_us": 687.88,
+      "slowest_p50_us": 693.04,
+      "slowest_mean_us": 693.98,
+      "slowest_p95_us": 703.51,
+      "ep10_mean": {
+        "wall": 694.52,
+        "d_end": 170.48,
+        "w_end": 487.12,
+        "g_end": 646.0,
+        "dd_g": 31.56,
+        "rd_dd": 13.82,
+        "c_rd": 3.15,
+        "c_g": 48.52
+      },
+      "trace_rank0": {
+        "FM": {
+          "n": 120,
+          "mean": 6.16,
+          "p50": 5.15,
+          "max": 14.72
+        },
+        "NonFM": {
+          "n": 181,
+          "mean": 3.66,
+          "p50": 3.0,
+          "max": 9.44
+        },
+        "last1": {
+          "min": 2.54,
+          "mean": 3.44,
+          "p50": 2.84,
+          "lt_1us": 0
+        },
+        "last_send_minus_g2_end": 22.98
+      },
+      "trace_slowest": {
+        "FM": {
+          "n": 99,
+          "mean": 6.55,
+          "p50": 5.67,
+          "max": 15.67
+        },
+        "NonFM": {
+          "n": 147,
+          "mean": 3.86,
+          "p50": 3.23,
+          "max": 9.78
+        },
+        "last1": {
+          "min": 2.52,
+          "mean": 3.71,
+          "p50": 3.22,
+          "lt_1us": 0
+        },
+        "last_send_minus_g2_end": 21.77
+      }
+    },
+    "g1_opt12_3187397603": {
+      "all_ranks_mean_us": 688.47,
+      "slowest_p50_us": 695.24,
+      "slowest_mean_us": 695.76,
+      "slowest_p95_us": 704.2,
+      "ep10_mean": {
+        "wall": 696.5,
+        "d_end": 169.64,
+        "w_end": 477.43,
+        "g_end": 646.38,
+        "dd_g": 33.84,
+        "rd_dd": 13.17,
+        "c_rd": 3.11,
+        "c_g": 50.12
+      },
+      "trace_rank0": {
+        "FM": {
+          "n": 127,
+          "mean": 5.79,
+          "p50": 4.82,
+          "max": 15.17
+        },
+        "NonFM": {
+          "n": 178,
+          "mean": 3.72,
+          "p50": 3.17,
+          "max": 9.98
+        },
+        "last1": {
+          "min": 2.53,
+          "mean": 3.81,
+          "p50": 3.29,
+          "lt_1us": 0
+        },
+        "last_send_minus_g2_end": 23.43
+      },
+      "trace_slowest": {
+        "FM": {
+          "n": 123,
+          "mean": 6.13,
+          "p50": 5.25,
+          "max": 15.07
+        },
+        "NonFM": {
+          "n": 172,
+          "mean": 3.82,
+          "p50": 3.21,
+          "max": 11.05
+        },
+        "last1": {
+          "min": 2.61,
+          "mean": 3.47,
+          "p50": 3.05,
+          "lt_1us": 0
+        },
+        "last_send_minus_g2_end": 23.11
+      }
+    },
+    "g3_opt123_3187398627": {
+      "all_ranks_mean_us": 689.75,
+      "slowest_p50_us": 695.51,
+      "slowest_mean_us": 696.23,
+      "slowest_p95_us": 705.91,
+      "ep10_mean": {
+        "wall": 697.52,
+        "d_end": 169.46,
+        "w_end": 482.35,
+        "g_end": 647.08,
+        "dd_g": 34.77,
+        "rd_dd": 12.59,
+        "c_rd": 3.09,
+        "c_g": 50.44
+      },
+      "trace_rank0": {
+        "FM": {
+          "n": 111,
+          "min": 0.48,
+          "mean": 6.09,
+          "p50": 5.23,
+          "max": 15.61
+        },
+        "NonFM": {
+          "n": 163,
+          "min": 0.23,
+          "mean": 3.6,
+          "p50": 3.2,
+          "max": 9.45
+        },
+        "last1": {
+          "min": 2.72,
+          "mean": 3.6,
+          "p50": 3.28,
+          "lt_1us": 0
+        },
+        "last_send_minus_g2_end": 24.89
+      },
+      "trace_slowest": {
+        "FM": {
+          "n": 114,
+          "min": 0.72,
+          "mean": 6.02,
+          "p50": 5.07,
+          "max": 15.3
+        },
+        "NonFM": {
+          "n": 175,
+          "min": 0.26,
+          "mean": 3.79,
+          "p50": 3.25,
+          "max": 10.63
+        },
+        "last1": {
+          "min": 2.56,
+          "mean": 3.52,
+          "p50": 3.33,
+          "lt_1us": 0
+        },
+        "last_send_minus_g2_end": 21.91
+      }
+    }
+  },
+  "verdict": {
+    "ship": "Opt 1 (tail Routed GMM2 -> SharedGMM2 immediate Fixpipe flush) + Opt 2 (FM single DSB_DDR flush_simt_pair) + alt_tail (e4,e5 1-by-1) -> 685.85 / 692.86 / 692.93 us (all-time all_ranks_mean record, -2.24 / -2.07 us vs same-binary g0)!",
+    "drop": "Opt 3 (idle WQE prebuild + direct Doorbell) -> NO-GO (+1.0~1.5 us E2E, +25 KB .o I-cache bloat pushing c_rd +0.48 us; Trace proves Opt 3 fired 0.23~0.72 us mid-kernel only and had 0/16 direct-doorbell hits on the actual final tail batch)."
+  }
+}

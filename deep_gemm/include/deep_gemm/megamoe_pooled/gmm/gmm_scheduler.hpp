@@ -1438,7 +1438,10 @@ public:
             }
             const uint32_t seq = hdr->job_tail_shadow;
             const uint32_t idx = seq & kGmmJobRingMask;
-            const uint32_t parity_key = is_routed ? bt.expert : bt.b;
+            // Alternate 5:4 / 4:5 across blocks (bt.b) so odd-tile GMM1 (e.g. M128 A_routed=9)
+            // stays 50:50 balanced across dom0/dom1 even under skewed or single-hot routing
+            // (only the single middle slice n=4 is shared across halves; all other 8/9 stay local).
+            const uint32_t parity_key = bt.b;
             const uint32_t split_n =
                 half_domain_split_n(num_tiles, parity_key, (cfg.reserved & 524288u) != 0u);
 
@@ -2301,7 +2304,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
         if (q >= kJobPoolCap && jobs[jidx].active != 0u) return false;
         const bool is_routed = (blk_kind[s] == static_cast<uint8_t>(BlockKind::kRouted));
         const uint32_t num_tiles = (layer == 1u) ? (is_routed ? A_routed : A_shared) : O;
-        const uint32_t parity_key = is_routed ? static_cast<uint32_t>(blk_expert[s]) : blk_b[s];
+        const uint32_t parity_key = blk_b[s];
         const uint32_t split_n = dual_half ? half_domain_split_n(num_tiles, parity_key, parity_alt)
                                            : (dom_cnt[0] > 0u ? num_tiles : 0u);
 

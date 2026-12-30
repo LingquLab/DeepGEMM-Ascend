@@ -533,8 +533,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
                 e.kind = static_cast<uint8_t>(blk_kind);
                 e.valid = static_cast<uint16_t>(blk_valid);
                 if (use_half_a) {
-                    const uint32_t parity_key =
-                        (blk_kind == static_cast<uint32_t>(BlockKind::kRouted)) ? blk_expert : b;
+                    const uint32_t parity_key = b;
                     const uint32_t split_a = half_domain_split_n(num_a, parity_key, use_alt_split);
                     const uint32_t a_begin = (my_dom == 0u) ? 0u : split_a;
                     const uint32_t a_cnt = (my_dom == 0u) ? split_a : (num_a - split_a);

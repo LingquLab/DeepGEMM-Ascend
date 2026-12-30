@@ -656,8 +656,8 @@ void fill_local_weights(
                 for (uint32_t g32 = 0u; g32 < 8u; ++g32) {
                     const uint32_t k32 = kb * 8u + g32;
                     uint8_t* slice = w1_exp + p::w4_k32_slice_byte_offset(a, k32, H);
-                    std::memset(slice, b_gate, 256u * 16u);
-                    std::memset(slice + 256u * 16u, b_up, 256u * 16u);
+                    std::memset(slice, b_gate, (p::kBlockN / 2u) * 16u);
+                    std::memset(slice + (p::kBlockN / 2u) * 16u, b_up, (p::kBlockN / 2u) * 16u);
                 }
                 const uint8_t sf_g = w1_sf_for(global_e, a, 0u, kb);
                 const uint8_t sf_u = w1_sf_for(global_e, a, 1u, kb);
@@ -665,8 +665,8 @@ void fill_local_weights(
                 const uint16_t pack_u = static_cast<uint16_t>(sf_u) | (static_cast<uint16_t>(sf_u) << 8);
                 for (uint32_t p64 = 0u; p64 < 4u; ++p64) {
                     uint16_t* row = wsf_l1.data() + p::wsf_slice_elem_offset(le, a_routed, H, a, kb * 4u + p64);
-                    std::fill(row, row + 256u, pack_g);
-                    std::fill(row + 256u, row + 512u, pack_u);
+                    std::fill(row, row + (p::kBlockN / 2u), pack_g);
+                    std::fill(row + (p::kBlockN / 2u), row + p::kBlockN, pack_u);
                 }
             }
         }
@@ -676,14 +676,14 @@ void fill_local_weights(
             for (uint32_t a = 0u; a < a_routed; ++a) {
                 const uint8_t nib = w2_nibble_for(global_e, j, a);
                 const uint8_t b = static_cast<uint8_t>((nib & 0x0fu) | ((nib & 0x0fu) << 4));
-                for (uint32_t g32 = 0u; g32 < 8u; ++g32) {
-                    uint8_t* slice = w2_exp + p::w4_k32_slice_byte_offset(j, a * 8u + g32, I);
+                for (uint32_t g32 = 0u; g32 < (p::kBlockN / 64u); ++g32) {
+                    uint8_t* slice = w2_exp + p::w4_k32_slice_byte_offset(j, a * (p::kBlockN / 64u) + g32, I);
                     std::memset(slice, b, p::kBlockN * 16u);
                 }
                 const uint8_t sf = w2_sf_for(global_e, j, a);
                 const uint16_t pack = static_cast<uint16_t>(sf) | (static_cast<uint16_t>(sf) << 8);
-                for (uint32_t p64 = 0u; p64 < 4u; ++p64) {
-                    uint16_t* row = wsf_l2.data() + p::wsf_slice_elem_offset(le, O, I, j, a * 4u + p64);
+                for (uint32_t p64 = 0u; p64 < (p::kBlockN / 128u); ++p64) {
+                    uint16_t* row = wsf_l2.data() + p::wsf_slice_elem_offset(le, O, I, j, a * (p::kBlockN / 128u) + p64);
                     std::fill(row, row + p::kBlockN, pack);
                 }
             }
@@ -705,8 +705,8 @@ void fill_local_weights(
                 uint8_t* wt = shared_w1.data() + p::weight_tile_byte_offset(a, kb, H);
                 for (uint32_t g32 = 0u; g32 < 8u; ++g32) {
                     uint8_t* wg = wt + static_cast<uint64_t>(g32) * p::kBlockN * 32u;
-                    std::memset(wg, c_g, 256u * 32u);
-                    std::memset(wg + 256u * 32u, c_u, 256u * 32u);
+                    std::memset(wg, c_g, (p::kBlockN / 2u) * 32u);
+                    std::memset(wg + (p::kBlockN / 2u) * 32u, c_u, (p::kBlockN / 2u) * 32u);
                 }
                 const uint8_t sf_g = sw1_sf_for(a, 0u, kb);
                 const uint8_t sf_u = sw1_sf_for(a, 1u, kb);
@@ -714,20 +714,22 @@ void fill_local_weights(
                 const uint16_t pack_u = static_cast<uint16_t>(sf_u) | (static_cast<uint16_t>(sf_u) << 8);
                 for (uint32_t p64 = 0u; p64 < 4u; ++p64) {
                     uint16_t* row = shared_wsf1.data() + p::wsf_slice_elem_offset(0u, a_shared, H, a, kb * 4u + p64);
-                    std::fill(row, row + 256u, pack_g);
-                    std::fill(row + 256u, row + 512u, pack_u);
+                    std::fill(row, row + (p::kBlockN / 2u), pack_g);
+                    std::fill(row + (p::kBlockN / 2u), row + p::kBlockN, pack_u);
                 }
             }
         }
         for (uint32_t j = 0u; j < O; ++j) {
             for (uint32_t a = 0u; a < a_shared; ++a) {
                 const uint8_t code = sw2_fp8_for(j, a);
-                uint8_t* wt = shared_w2.data() + p::weight_tile_byte_offset(j, a, J_s);
-                std::memset(wt, code, static_cast<size_t>(p::kBlockK) * p::kBlockN);
+                const uint32_t hn = p::kBlockN / 2u;
+                uint8_t* wt = shared_w2.data() + p::weight_tile_byte_offset(j, (a * hn) / p::kBlockK, J_s);
+                const uint32_t g32o = ((a * hn) % p::kBlockK) / 32u;
+                std::memset(wt + static_cast<size_t>(g32o) * p::kBlockN * 32u, code, static_cast<size_t>(hn) * p::kBlockN);
                 const uint8_t sf = sw2_sf_for(j, a);
                 const uint16_t pack = static_cast<uint16_t>(sf) | (static_cast<uint16_t>(sf) << 8);
-                for (uint32_t p64 = 0u; p64 < 4u; ++p64) {
-                    uint16_t* row = shared_wsf2.data() + p::wsf_slice_elem_offset(0u, O, J_s, j, a * 4u + p64);
+                for (uint32_t p64 = 0u; p64 < (p::kBlockN / 128u); ++p64) {
+                    uint16_t* row = shared_wsf2.data() + p::wsf_slice_elem_offset(0u, O, J_s, j, a * (p::kBlockN / 128u) + p64);
                     std::fill(row, row + p::kBlockN, pack);
                 }
             }
@@ -826,7 +828,7 @@ void eval_expert_slices(
                 w2 = e4m3fn_to_f32(unpack_fp4_to_fp8(w2_nibble_for(global_e, j, a))) *
                      ue8m0_to_f32(w2_sf_for(global_e, j, a));
             }
-            acc += 256.0f * x2_a[a] * w2;
+            acc += static_cast<float>(p::kBlockN / 2u) * x2_a[a] * w2;
         }
         out_slices[j] = bf16_to_f32(f32_to_bf16_rne(acc));
     }

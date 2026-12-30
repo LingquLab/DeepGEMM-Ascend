@@ -45,17 +45,23 @@ test -f "$tilexr_library/libtile-comm.so"
 
 # NOTE: Omit --cce-disable-vf-stack-reserved-ubuf because Dispatch SIMT VF
 # (vf_stage12a_simt) requires default VF UB stack reservation, while all 5 pools fit cleanly.
+block_defs=(
+    -DDEEP_GEMM_POOLED_BLOCK_M="${POOLED_BLOCK_M:-128}"
+    -DDEEP_GEMM_POOLED_BLOCK_N="${POOLED_BLOCK_N:-512}"
+)
 kernel_flags=(
     -O2 --npu-arch=dav-3510 --cce-aicore-only
     -mllvm -enable-hiipu-vf-loop-unroll
     -mllvm -cce-aicore-dcpreload-args=false
     -Wno-deprecated-declarations -std=c++20
+    "${block_defs[@]}"
     -Ideep_gemm/include
     -I"$tilexr_include"
     -I"$sdk/aarch64-linux/asc/include/adv_api"
 )
 host_flags=(
     -std=c++20 -O2 -Wall -Wextra -Werror
+    "${block_defs[@]}"
     -Ideep_gemm/include
     -I"$tilexr_include"
     -I"$sdk/include"

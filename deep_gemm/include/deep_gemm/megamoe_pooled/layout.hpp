@@ -598,13 +598,15 @@ __aicore__ inline __gm__ uint32_t* routed_tail_ready_ptr(uint64_t ws_base, const
 }
 
 // Cross-pool compact 128-slot gen-1 g_done bitmap (zeroed every epoch with
-// local_signal_zero_begin..bytes). Written exclusively by the single-core
+// local_signal_zero_begin..bytes). Lives in its own alignas(128) SignalSlot
+// inside GmmPoolHeader (rt.g_private + 7 * 128 B), 100% isolated from d_end
+// and every other cross-pool writer. Written exclusively by the single-core
 // Pool G SPSC-1W dispatcher right after publishing g_done[s] = 1 so Combine
 // Send polls all ready blocks in 1-2 scalar load64 instructions instead of
 // launching a 32T SIMT VF over 56+ strided 128 B slots.
-// Uses the upper half (+64 B..+79 B) of the 128 B d_end slot.
+inline constexpr uint64_t kGmmDoneBitmapPrivateOffset = 7u * kSignalStrideBytes;
 __aicore__ inline __gm__ uint64_t* g_done_bitmap_ptr(uint64_t ws_base, const RegionTable& rt) {
-    return reinterpret_cast<__gm__ uint64_t*>(ws_base + rt.d_end.offset + 64u);
+    return reinterpret_cast<__gm__ uint64_t*>(ws_base + rt.g_private.offset + kGmmDoneBitmapPrivateOffset);
 }
 
 // README.md §7.3 canonical capacity calculator

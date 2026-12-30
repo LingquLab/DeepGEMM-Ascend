@@ -123,6 +123,22 @@ struct Queue {
         return !sq || ((head - tail + add_rows) >= (TileXR::TILEXR_UDMA_SQ_BB_COUNT - kSimtMaxRows));
     }
 
+    // Stage an externally built UB WQE slice into GM SQ at explicit logical SQ
+    // position `sq_pos` via PIPE_MTE3 (enables multi-block zero-copy staging).
+    __aicore__ void stage_external_mte3_at(__ubuf__ uint8_t* buf, uint32_t rows, uint32_t sq_pos) {
+        if (!rows || error) return;
+        const uint32_t start = sq_pos % sq->depth;
+        const uint32_t first = rows < sq->depth - start ? rows : sq->depth - start;
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr + uint64_t{start} * kWqeBytes),
+            buf, 1, first * kWqeBytes, static_cast<asc_store_l2_cache_mode>(12),
+            first * kWqeBytes, first * kWqeBytes);
+        if (first != rows) {
+            const uint32_t bytes = (rows - first) * kWqeBytes;
+            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr), buf + first * kWqeBytes,
+                1, bytes, static_cast<asc_store_l2_cache_mode>(12), bytes, bytes);
+        }
+    }
+
     // Stage an externally built UB WQE slice into GM SQ via PIPE_MTE3 without
     // fencing or ringing the Doorbell yet (enables merged dual-queue DSB_DDR).
     __aicore__ void stage_external_mte3(__ubuf__ uint8_t* buf, uint32_t rows, bool pre_flagged = false) {
@@ -133,16 +149,7 @@ struct Queue {
             asc_sync_data_barrier(DSB_UB);
             fence<PIPE_S, PIPE_MTE3>(6u);
         }
-        const uint32_t start = committed % sq->depth;
-        const uint32_t first = rows < sq->depth - start ? rows : sq->depth - start;
-        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr + uint64_t{start} * kWqeBytes),
-            buf, 1, first * kWqeBytes, static_cast<asc_store_l2_cache_mode>(12),
-            first * kWqeBytes, first * kWqeBytes);
-        if (first != rows) {
-            const uint32_t bytes = (rows - first) * kWqeBytes;
-            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr), buf + first * kWqeBytes,
-                1, bytes, static_cast<asc_store_l2_cache_mode>(12), bytes, bytes);
-        }
+        stage_external_mte3_at(buf, rows, committed);
     }
 
     __aicore__ void ring_staged_external(uint32_t rows, bool emit_cqe = true) {
@@ -452,6 +459,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
     uint32_t mask_lo, uint32_t mask_hi,
     uint64_t ret_tail_base, uint64_t sh_tail_base,
     uint32_t row_stride, uint32_t has_shared,
+    uint32_t head_back_bytes, uint32_t mid_back_bytes,
     __ubuf__ uint32_t* out_ready) {
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
     uint32_t ready_lo = 0u, ready_hi = 0u;
@@ -470,12 +478,23 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
             }
             if (ok) {
                 for (uint32_t k = 0u; k < cnt; ++k) {
-                    const uint32_t id = item->ids[k];
-                    auto* p = reinterpret_cast<__gm__ uint32_t*>(
-                        ret_tail_base + uint64_t{id} * row_stride);
+                    const uint64_t tail_addr = ret_tail_base + uint64_t{item->ids[k]} * row_stride;
+                    auto* p = reinterpret_cast<__gm__ uint32_t*>(tail_addr);
                     if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16) {
                         ok = false;
                         break;
+                    }
+                    if (head_back_bytes != 0u) {
+                        auto* ph = reinterpret_cast<__gm__ uint32_t*>(tail_addr - head_back_bytes);
+                        if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(ph) >> 16u) == kCombineSentinelBF16) {
+                            ok = false;
+                            break;
+                        }
+                        auto* pm = reinterpret_cast<__gm__ uint32_t*>(tail_addr - mid_back_bytes);
+                        if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(pm) >> 16u) == kCombineSentinelBF16) {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -497,12 +516,23 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
             }
             if (ok) {
                 for (uint32_t k = 0u; k < cnt; ++k) {
-                    const uint32_t id = item->ids[k];
-                    auto* p = reinterpret_cast<__gm__ uint32_t*>(
-                        ret_tail_base + uint64_t{id} * row_stride);
+                    const uint64_t tail_addr = ret_tail_base + uint64_t{item->ids[k]} * row_stride;
+                    auto* p = reinterpret_cast<__gm__ uint32_t*>(tail_addr);
                     if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16) {
                         ok = false;
                         break;
+                    }
+                    if (head_back_bytes != 0u) {
+                        auto* ph = reinterpret_cast<__gm__ uint32_t*>(tail_addr - head_back_bytes);
+                        if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(ph) >> 16u) == kCombineSentinelBF16) {
+                            ok = false;
+                            break;
+                        }
+                        auto* pm = reinterpret_cast<__gm__ uint32_t*>(tail_addr - mid_back_bytes);
+                        if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(pm) >> 16u) == kCombineSentinelBF16) {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
             }

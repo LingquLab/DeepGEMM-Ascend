@@ -986,40 +986,68 @@ struct DeviceIO {
             const uint32_t mesh_base_flag = ro_mode ? Queue::kRelaxOrderFlag : 0u;
             const uint32_t mesh_last_flag = mesh_cqe ? TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION
                                                      : Queue::kRelaxOrderFlag;
-            if (((run.flags & kFlagCombineFastSendLoop) != 0u) && count == 1u) {
-                // Single-block tail fast path: patch w[0] + flags directly in-place
-                // inside prebuild_clos_buf / prebuild_mesh_buf and stage MTE3 directly,
+            if (((run.flags & kFlagCombineFastSendLoop) != 0u) &&
+                count <= 4u && clos_total <= 48u && mesh_total <= 48u) {
+                // Small-batch (1..4 blocks) direct zero-copy fast path: patch w[0] +
+                // flags in-place inside prebuild_clos_buf / prebuild_mesh_buf and stage
+                // each block's slice directly to consecutive GM SQ offsets via MTE3,
                 // bypassing the 192T SIMT VF launch + UB->UB copy + S<->V<->MTE3 fences.
-                const auto& mt = metas[batch[0].block];
-                block_goals[0] = mt.clos_cnt ? (base_issued + mt.clos_cnt) : 0u;
-                if (mesh_goals) mesh_goals[0] = mt.mesh_cnt ? (mesh_base_issued + mt.mesh_cnt) : 0u;
                 constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
                 constexpr uint64_t kPosMask = 0x8000ffffull;
-                __ubuf__ uint8_t* clos_ptr = prebuild_clos_buf() + mt.clos_off * Queue::kWqeBytes;
-                __ubuf__ uint8_t* mesh_ptr = prebuild_mesh_buf() + mt.mesh_off * Queue::kWqeBytes;
-                for (uint32_t i = 0u; i < clos_total; ++i) {
-                    auto* wb = clos_ptr + i * Queue::kWqeBytes;
-                    auto* w64 = reinterpret_cast<__ubuf__ uint64_t*>(wb);
-                    const uint32_t seq_head = data.head + i;
-                    const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
-                    w64[0] = (w64[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
-                    reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wb)->flag =
-                        (i + 1u == clos_total) ? clos_last_flag : clos_base_flag;
-                }
-                for (uint32_t i = 0u; i < mesh_total; ++i) {
-                    auto* wb = mesh_ptr + i * Queue::kWqeBytes;
-                    auto* w64 = reinterpret_cast<__ubuf__ uint64_t*>(wb);
-                    const uint32_t seq_head = mesh.head + i;
-                    const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
-                    w64[0] = (w64[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
-                    reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wb)->flag =
-                        (i + 1u == mesh_total) ? mesh_last_flag : mesh_base_flag;
+                uint32_t c_done = 0u, m_done = 0u;
+                for (uint32_t k = 0u; k < count; ++k) {
+                    const auto& mt = metas[batch[k].block];
+                    if (mt.clos_cnt) {
+                        __ubuf__ uint8_t* clos_ptr = prebuild_clos_buf() + mt.clos_off * Queue::kWqeBytes;
+                        for (uint32_t i = 0u; i < mt.clos_cnt; ++i) {
+                            auto* wb = clos_ptr + i * Queue::kWqeBytes;
+                            auto* w64 = reinterpret_cast<__ubuf__ uint64_t*>(wb);
+                            const uint32_t seq_head = data.head + c_done + i;
+                            const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
+                            w64[0] = (w64[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
+                            reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wb)->flag =
+                                (c_done + i + 1u == clos_total) ? clos_last_flag : clos_base_flag;
+                        }
+                        c_done += mt.clos_cnt;
+                        block_goals[k] = base_issued + c_done;
+                    } else {
+                        block_goals[k] = 0u;
+                    }
+                    if (mt.mesh_cnt) {
+                        __ubuf__ uint8_t* mesh_ptr = prebuild_mesh_buf() + mt.mesh_off * Queue::kWqeBytes;
+                        for (uint32_t i = 0u; i < mt.mesh_cnt; ++i) {
+                            auto* wb = mesh_ptr + i * Queue::kWqeBytes;
+                            auto* w64 = reinterpret_cast<__ubuf__ uint64_t*>(wb);
+                            const uint32_t seq_head = mesh.head + m_done + i;
+                            const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
+                            w64[0] = (w64[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
+                            reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wb)->flag =
+                                (m_done + i + 1u == mesh_total) ? mesh_last_flag : mesh_base_flag;
+                        }
+                        m_done += mt.mesh_cnt;
+                        if (mesh_goals) mesh_goals[k] = mesh_base_issued + m_done;
+                    } else if (mesh_goals) {
+                        mesh_goals[k] = 0u;
+                    }
                 }
                 ensure_mte3_non_atomic();
                 asc_sync_data_barrier(DSB_UB);
                 fence<PIPE_S, PIPE_MTE3>(6u);
-                if (clos_total) data.stage_external_mte3(clos_ptr, clos_total, true);
-                if (mesh_total) mesh.stage_external_mte3(mesh_ptr, mesh_total, true);
+                uint32_t c_pos = data.committed;
+                uint32_t m_pos = fm ? mesh.committed : 0u;
+                for (uint32_t k = 0u; k < count; ++k) {
+                    const auto& mt = metas[batch[k].block];
+                    if (mt.clos_cnt) {
+                        data.stage_external_mte3_at(
+                            prebuild_clos_buf() + mt.clos_off * Queue::kWqeBytes, mt.clos_cnt, c_pos);
+                        c_pos += mt.clos_cnt;
+                    }
+                    if (mt.mesh_cnt) {
+                        mesh.stage_external_mte3_at(
+                            prebuild_mesh_buf() + mt.mesh_off * Queue::kWqeBytes, mt.mesh_cnt, m_pos);
+                        m_pos += mt.mesh_cnt;
+                    }
+                }
                 fence<PIPE_MTE3, PIPE_S>(6u);
                 asc_sync_data_barrier(DSB_DDR);
                 ring_staged_simt_pair(clos_total, mesh_total, clos_cqe, mesh_cqe);
@@ -1253,6 +1281,15 @@ struct DeviceIO {
             ? (run.workspace_base + run.regions.shared_out.offset +
                shared_out_bank_offset(run.shape, run.epoch) + tail_word_off)
             : 0u;
+        // Under RO (0x01) + ReduceSafeStream, probe head (+508B), middle, and tail
+        // 512B chunk sentinels per routed row to prevent out-of-order RDMA chunk
+        // arrival from triggering false-positive 60 KB C_ReduceMiss HBM reads.
+        const bool multi_probe = ro_unsignaled_mode() &&
+            ((run.flags & kFlagCombineReduceSafeStream) != 0u) &&
+            (row_bytes >= 1536u);
+        const uint32_t head_back_bytes = multi_probe ? (row_bytes - 512u) : 0u;
+        const uint32_t mid_chunk_tail = ((row_bytes >> 1u) & ~511u);
+        const uint32_t mid_back_bytes = multi_probe ? (row_bytes - mid_chunk_tail) : 0u;
         auto* out = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kSimtReadyResultOffset});
         asc_sync_data_barrier(DSB_UB);
         fence<PIPE_S, PIPE_V>(7u);
@@ -1261,7 +1298,7 @@ struct DeviceIO {
             static_cast<uint32_t>(pending_mask),
             static_cast<uint32_t>(pending_mask >> 32u),
             ret_tail_base, sh_tail_base, row_stride,
-            probe_sh ? 1u : 0u, out);
+            probe_sh ? 1u : 0u, head_back_bytes, mid_back_bytes, out);
         fence<PIPE_V, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
         __asm__ __volatile__("" ::: "memory");

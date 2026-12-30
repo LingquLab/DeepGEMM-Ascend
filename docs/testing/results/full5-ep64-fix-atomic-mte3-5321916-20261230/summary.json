@@ -1,0 +1,104 @@
+{
+  "date_utc": "2026-12-30",
+  "branch": "origin/fix/combine-atomic-mte3-and-cache-mode",
+  "commit": "5321916d8a4d96cd2bb23aedae8a7e3e517cb6fa",
+  "base_branch": "origin/codex/megamoe-pooled-dev",
+  "base_commit": "9e36e095eeee41c5e131d221502533962999d936",
+  "verdict": "STRONG PR GO",
+  "hygiene": {
+    "all16_idle_pre": true,
+    "post_clean": true,
+    "cold20_glitches": "0/20",
+    "total_verify_failures": 0
+  },
+  "build": {
+    "full5_distributed.o_bytes": 1338648,
+    "full5_distributed.o_delta_vs_dev": 176,
+    "full5_distributed_profiled.o_bytes": 1704104,
+    "combine_plain.o_bytes": 228112,
+    "combine_plain.o_delta_vs_dev": 176
+  },
+  "test1_t1024_sfa1": {
+    "flags": "0x25f9c4",
+    "runs_pass": "3/3 (6/6 epochs x 64 ranks)",
+    "verify_elems_per_epoch": 335544320,
+    "verify_max_abs": [
+      0.022949,
+      0.015259
+    ],
+    "cold_l2_20r": {
+      "all_ranks_mean_us": 685.92,
+      "slowest_p50_us": 692.38,
+      "slowest_mean_us": 692.81,
+      "slowest_p95_us": 695.36,
+      "iter_max_range_us": [
+        690.12,
+        695.36
+      ],
+      "delta_vs_dev_front8_us": {
+        "all_ranks_mean": -0.67,
+        "slowest_p50": -1.11,
+        "slowest_mean": -0.79,
+        "slowest_p95": -1.9
+      }
+    }
+  },
+  "test2_t1024_sfa0": {
+    "flags": "0x2599c4",
+    "runs_pass": "5/5 (10/10 epochs x 64 ranks)",
+    "verify_elems_per_epoch": 335544320,
+    "verify_max_abs": [
+      0.022949,
+      0.015259
+    ],
+    "verify_fail": 0,
+    "single_iter_all_ranks_mean_us": [
+      699.59,
+      700.15,
+      700.11,
+      698.7,
+      700.4
+    ]
+  },
+  "test3_t2048": {
+    "sfa1": {
+      "flags": "0x25f9c4",
+      "runs_pass": "2/2 (4/4 epochs x 64 ranks)",
+      "verify_elems_per_epoch": 671088640,
+      "verify_max_abs": [
+        0.022949,
+        0.019531
+      ],
+      "single_iter_all_ranks_mean_us": [
+        1478.85,
+        1476.68
+      ],
+      "single_iter_slowest_us": [
+        1501.1,
+        1504.82
+      ]
+    },
+    "sfa0": {
+      "flags": "0x2599c4",
+      "runs_pass": "2/2 (4/4 epochs x 64 ranks)",
+      "verify_elems_per_epoch": 671088640,
+      "verify_max_abs": [
+        0.022949,
+        0.019531
+      ],
+      "single_iter_all_ranks_mean_us": [
+        1505.18,
+        1505.73
+      ],
+      "single_iter_slowest_us": [
+        1538.68,
+        1528.1
+      ]
+    }
+  },
+  "test4_standalone_combine_plain_mte": {
+    "ranks_pass": 64,
+    "round_pass": 192,
+    "status": "PASS"
+  }
+}

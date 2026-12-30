@@ -289,7 +289,41 @@ __aicore__ inline bool run_swiglu_pool_impl(
         return false;
     }
 
-    const WorkerGroupAssignment wa = assign_worker_group(local_id, pool_size, B, a_routed);
+    // Optional Half-Domain a-split (kGmmOptSwigluHalfDomA = bit 28): binds Die 0 SwiGLU workers
+    // exclusively to GMM1's Die 0 GU slices [0, split_a) and Die 1 workers to [split_a, num_a),
+    // aligning with parity_split_n (bit 19) so GMM1 -> GU -> SwiGLU (NOTALLOC_DROP) becomes
+    // 100% local-Die L2 Close Hit + Drop.
+    uint32_t d0_cnt = 0u, d1_cnt = 0u;
+    uint32_t my_dom = 0u, my_dom_lid = 0u;
+    constexpr uint32_t kDom0AivLimit = 2u * kNumAICoresPerDomain;
+    for (uint32_t phys = 0u; phys < kMaxAIVCores; ++phys) {
+        if (run.pool_map.aiv_pool[phys] != static_cast<uint32_t>(PoolId::kS)) continue;
+        const uint32_t lid = run.pool_map.aiv_local_id[phys];
+        if (lid >= pool_size) continue;
+        if (phys < kDom0AivLimit) {
+            if (lid == local_id) { my_dom = 0u; my_dom_lid = d0_cnt; }
+            ++d0_cnt;
+        } else {
+            if (lid == local_id) { my_dom = 1u; my_dom_lid = d1_cnt; }
+            ++d1_cnt;
+        }
+    }
+    const bool use_half_a = ((run.reserved & kGmmOptSwigluHalfDomA) != 0u) &&
+                            (d0_cnt > 0u) && (d1_cnt > 0u) && (a_routed >= 2u);
+    const bool use_alt_split = (run.reserved & 524288u) != 0u;
+
+    WorkerGroupAssignment wa{};
+    if (use_half_a) {
+        const uint32_t half_a_min = a_routed / 2u;
+        const WorkerGroupAssignment wa0 = assign_worker_group(0u, d0_cnt, B, half_a_min);
+        const WorkerGroupAssignment wa1 = assign_worker_group(0u, d1_cnt, B, half_a_min);
+        wa = (my_dom == 0u)
+                 ? assign_worker_group(my_dom_lid, d0_cnt, B, half_a_min)
+                 : assign_worker_group(my_dom_lid, d1_cnt, B, half_a_min);
+        wa.active_total = wa0.active_total + wa1.active_total;
+    } else {
+        wa = assign_worker_group(local_id, pool_size, B, a_routed);
+    }
     if (!wa.active) return true;
 
     const uint32_t group_max_slots = (B > wa.group_id) ? (1u + (B - 1u - wa.group_id) / wa.num_groups) : 1u;
@@ -469,6 +503,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
                 const uint32_t blk_epoch = static_cast<uint32_t>(w0);
                 const uint32_t blk_b = static_cast<uint32_t>(w0 >> 32);
                 const uint32_t blk_kind = static_cast<uint32_t>(w1);
+                const uint32_t blk_expert = static_cast<uint32_t>(w1 >> 32);
                 const uint32_t blk_valid = static_cast<uint32_t>(w2 >> 32);
 
                 const bool bad_epoch = (blk_epoch != ep);
@@ -497,7 +532,15 @@ __aicore__ inline bool run_swiglu_pool_impl(
                 e.g = g;
                 e.kind = static_cast<uint8_t>(blk_kind);
                 e.valid = static_cast<uint16_t>(blk_valid);
-                e.remaining_mask = build_worker_slice_mask(wa.group_lid, wa.group_size, num_a, k);
+                if (use_half_a) {
+                    const uint32_t parity_key = b;
+                    const uint32_t split_a = half_domain_split_n(num_a, parity_key, use_alt_split);
+                    const uint32_t a_begin = (my_dom == 0u) ? 0u : split_a;
+                    const uint32_t a_cnt = (my_dom == 0u) ? split_a : (num_a - split_a);
+                    e.remaining_mask = build_worker_slice_mask(wa.group_lid, wa.group_size, a_cnt, k) << a_begin;
+                } else {
+                    e.remaining_mask = build_worker_slice_mask(wa.group_lid, wa.group_size, num_a, k);
+                }
                 if (k + 1u > k_disc_hi) k_disc_hi = k + 1u;
                 if (done_counter == nullptr && local_id == 0u && wa.num_groups == 1u && s < kMaxLocalSlotCache) {
                     slot_num_a[s] = static_cast<uint8_t>(num_a);
@@ -674,7 +717,7 @@ __aicore__ inline bool run_swiglu_pool_impl(
                 }
 
                 const uint64_t own_mask =
-                    ((b % wa.num_groups) == 0u)
+                    (!use_half_a && (b % wa.num_groups) == 0u)
                         ? build_worker_slice_mask(0u, wa.group_size, num_a, b / wa.num_groups)
                         : 0ull;
 

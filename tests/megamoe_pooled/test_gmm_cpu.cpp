@@ -2005,19 +2005,25 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
             bool allow_tail;
             bool expect_exact_50_50;
             bool expect_spsc;
+            bool expect_spsc_1w;
         };
-        const HalfDomCase cases[8] = {
-            {262144u | 4096u, 0u, false, false, false, false, false},
-            {262144u | 524288u | 4096u, 0u, true, false, false, true, false},
-            {1048576u | 524288u | 4096u, 1u, true, true, false, false, false},
-            {262144u | 524288u | 2097152u | 4096u, 1u, true, false, true, false, false},
-            // Zero-atomic SPSC (bit 25 = 33554432) + safe weight drop (bit 26 = 67108864):
-            {33554432u | 67108864u | 262144u | 524288u | 4096u, 0u, true, false, false, true, true},
-            {33554432u | 67108864u | 1048576u | 524288u | 4096u, 1u, true, true, false, false, true},
-            {33554432u | 67108864u | 262144u | 524288u | 2097152u | 4096u, 1u, true, false, true, false, true},
-            {33554432u | 67108864u | 524288u | 4096u, 1u, true, false, true, false, true},
+        const HalfDomCase cases[12] = {
+            {262144u | 4096u, 0u, false, false, false, false, false, false},
+            {262144u | 524288u | 4096u, 0u, true, false, false, true, false, false},
+            {1048576u | 524288u | 4096u, 1u, true, true, false, false, false, false},
+            {262144u | 524288u | 2097152u | 4096u, 1u, true, false, true, false, false, false},
+            // Zero-atomic JIT SPSC (bit 25 = 33554432) + safe weight drop (bit 26 = 67108864):
+            {33554432u | 67108864u | 262144u | 524288u | 4096u, 0u, true, false, false, true, true, false},
+            {33554432u | 67108864u | 1048576u | 524288u | 4096u, 1u, true, true, false, false, true, false},
+            {33554432u | 67108864u | 262144u | 524288u | 2097152u | 4096u, 1u, true, false, true, false, true, false},
+            {33554432u | 67108864u | 524288u | 4096u, 1u, true, false, true, false, true, false},
+            // 1-Word 64-bit SPSC depth=3 (bit 27 = 134217728) + safe weight drop (bit 26 = 67108864):
+            {134217728u | 67108864u | 262144u | 524288u | 4096u, 0u, true, false, false, true, true, true},
+            {134217728u | 67108864u | 1048576u | 524288u | 4096u, 1u, true, true, false, false, true, true},
+            {134217728u | 67108864u | 262144u | 524288u | 2097152u | 4096u, 1u, true, false, true, false, true, true},
+            {134217728u | 67108864u | 524288u | 4096u, 1u, true, false, true, false, true, true},
         };
-        for (uint32_t ci = 0u; ci < 8u; ++ci) {
+        for (uint32_t ci = 0u; ci < 12u; ++ci) {
             const auto& tc = cases[ci];
             const uint32_t B_cur = 4u, n_sh = tc.F ? 4u : 0u, n_rt = 12u, total_b = n_sh + n_rt;
             const uint32_t ep = 55u + ci;
@@ -2119,7 +2125,7 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
             }
             th_d.join(); th_disp.join(); th_s.join(); th_c.join();
             for (auto& t : workers) t.join();
-            if (ci != 7u) {
+            if (ci != 7u && ci != 11u) {
                 CHECK(violations.load() == 0u);
             }
             CHECK(dom0_tiles.load() > 0u && dom1_tiles.load() > 0u);
@@ -2130,14 +2136,22 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
                 CHECK(stolen.load() == 0u);
             }
             if (tc.expect_spsc) {
-                // Confirm zero GM job_tail/claim/done_tiles atomics in SPSC mode!
+                // Confirm zero GM job_tail/claim/done_tiles atomics in SPSC modes!
                 auto* h = gmm_header_ptr(env.cfg);
                 CHECK(HostAtomicMemOps::load32(&h->job_tail.value) == 0u);
                 uint32_t sum_done = 0u;
                 for (uint32_t w = 0u; w < 8u; ++w) {
                     const uint32_t ps = HostAtomicMemOps::load32(&h->spsc_push_seq[w].value);
-                    const uint32_t ds = HostAtomicMemOps::load32(&h->spsc_done_seq[w].value);
-                    CHECK(ps == ds);
+                    const uint32_t ds = HostAtomicMemOps::load32(&h->spsc_status[w].done_seq);
+                    const uint32_t ws = HostAtomicMemOps::load32(&h->spsc_status[w].want_seq);
+                    if (tc.expect_spsc_1w) {
+                        // 1-word 64-bit SPSC never writes spsc_push_seq or want_seq!
+                        CHECK(ps == 0u);
+                        CHECK(ws == 0u);
+                    } else {
+                        CHECK(ps == ds);
+                        CHECK(ws == ds);
+                    }
                     sum_done += ds;
                 }
                 CHECK(sum_done == dom0_tiles.load() + dom1_tiles.load());
@@ -2146,13 +2160,65 @@ int test_gmm2_hysteresis_watermark_and_expert_order() {
             CHECK(HostAtomicMemOps::load32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u)) == ep);
         }
 
-        // J) SPSC external abort drain (zero hangs, zero forged GEnd)
+        // J2) Deterministic JIT want_seq gating check: pump_spsc_queues() MUST NOT eagerly push
+        //     depth-2 to busy AICs until want_seq >= push_seq is signaled!
         {
             SimEnv env;
-            env.init(2u, 4u, 0u, 4u, 8u, 1u, 1024u, 512u, 2u, 8u, 77u);
+            env.init(1u, 1u, 0u, 256u, 256u, 1u, 2048u, 768u, 4u, 2u, 76u);
             env.cfg.reserved = 33554432u | 524288u | 1048576u;
+            // Place both workers in Domain 0 so 2 blocks = 6 tiles > 2 workers.
+            for (uint32_t p = 0u; p < kMaxAICores; ++p) {
+                env.cfg.pool_map.aic_pool[p] = kNone;
+                env.cfg.pool_map.aic_local_id[p] = kNone;
+            }
+            env.cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)] = 2u;
+            env.cfg.pool_map.aic_pool[0] = static_cast<uint32_t>(PoolId::kG);
+            env.cfg.pool_map.aic_local_id[0] = 0u;
+            env.cfg.pool_map.aic_pool[1] = static_cast<uint32_t>(PoolId::kG);
+            env.cfg.pool_map.aic_local_id[1] = 1u;
+            auto* ec = expert_count_slot_ptr(env.cfg.workspace_base, env.cfg.regions, 0u);
+            ec->count = 2u;
+            ec->ready_epoch = 76u;
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, 0u), 1u);
+            HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, 0u), 1u);
+            for (uint32_t b = 0u; b < 2u; ++b) {
+                auto* bs = block_slot_ptr(env.cfg.workspace_base, env.cfg.regions, b);
+                bs->desc = BlockDesc{76u, b, static_cast<uint32_t>(BlockKind::kRouted), 0u, 0u, 128u};
+                HostAtomicMemOps::barrier_ddr();
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.plan_ready, b), 1u);
+                HostAtomicMemOps::store32(signal_ptr(env.cfg.workspace_base, env.cfg.regions.x_ready, b), 1u);
+            }
+            GmmDispatcher<HostAtomicMemOps> disp(env.cfg);
+            disp.external_dispatcher = true;
+            disp.init();
+            auto* h = gmm_header_ptr(env.cfg);
+            bool prog = false;
+            disp.step(prog, false);
+            // Both workers idle -> each gets exactly 1 tile (NOT 2, because want_seq == 0 < 1!).
+            CHECK(HostAtomicMemOps::load32(&h->spsc_push_seq[0].value) == 1u);
+            CHECK(HostAtomicMemOps::load32(&h->spsc_push_seq[1].value) == 1u);
+            // Extra step without want_seq MUST NOT push depth-2.
+            disp.step(prog, false);
+            CHECK(HostAtomicMemOps::load32(&h->spsc_push_seq[0].value) == 1u);
+            CHECK(HostAtomicMemOps::load32(&h->spsc_push_seq[1].value) == 1u);
+            // Worker 1 signals want_seq = 1 -> ONLY worker 1 gets JIT depth-2 push (seq = 2)!
+            HostAtomicMemOps::store32(&h->spsc_status[1].want_seq, 1u);
+            disp.step(prog, false);
+            CHECK(HostAtomicMemOps::load32(&h->spsc_push_seq[0].value) == 1u);
+            CHECK(HostAtomicMemOps::load32(&h->spsc_push_seq[1].value) == 2u);
+            // Worker 1 already has inflight == 2 (want == 1 < push == 2) -> stays at 2!
+            disp.step(prog, false);
+            CHECK(HostAtomicMemOps::load32(&h->spsc_push_seq[1].value) == 2u);
+        }
+
+        // J) SPSC external abort drain (both bit 25 JIT SPSC and bit 27 1-Word 64-bit SPSC)
+        for (uint32_t spsc_bit : {33554432u, 134217728u}) {
+            SimEnv env;
+            const uint32_t ep_ab = (spsc_bit == 33554432u) ? 77u : 78u;
+            env.init(2u, 4u, 0u, 4u, 8u, 1u, 1024u, 512u, 2u, 8u, ep_ab);
+            env.cfg.reserved = spsc_bit | 524288u | 1048576u;
             HostAtomicMemOps::store32(
-                signal_ptr(env.cfg.workspace_base, env.cfg.regions.abort_slots, static_cast<uint32_t>(PoolId::kD)), 77u);
+                signal_ptr(env.cfg.workspace_base, env.cfg.regions.abort_slots, static_cast<uint32_t>(PoolId::kD)), ep_ab);
             std::thread th_disp([&]() { run_gmm_dispatcher_worker<HostAtomicMemOps>(env.cfg); });
             std::vector<std::thread> workers;
             for (uint32_t w = 0u; w < 8u; ++w) {

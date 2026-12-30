@@ -246,11 +246,12 @@ public:
         asc_sync_data_barrier(DSB_DDR);
         asc_store_dev(pending_fix_.sig_ptr, pending_fix_.value);
         if (pending_fix_.done_sig != nullptr) {
-            asc_sync_data_barrier(DSB_DDR);
             if (pending_fix_.done_val != 0u) {
-                // Atomic-free SPSC retirement store (bit 25): plain monotonic done_seq store.
+                // Atomic-free SPSC retirement store (bit 25 / bit 27): line 234 DSB_DDR already
+                // ordered matrix output visibility before sig_ptr; plain monotonic store suffices.
                 asc_store_dev(pending_fix_.done_sig, pending_fix_.done_val);
             } else {
+                asc_sync_data_barrier(DSB_DDR);
                 static_cast<void>(DeviceMemOps::atomic_add32(pending_fix_.done_sig, 1u));
             }
         }
@@ -291,10 +292,10 @@ public:
         asc_sync_pipe(PIPE_ALL);
     }
 
-    template <typename AbortFn, typename PrefetchFn>
+    template <typename AbortFn, typename WantNextFn, typename PrefetchFn>
     __aicore__ void execute_with_prefetch(
         const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec,
-        AbortFn&& should_abort, PrefetchFn&& prefetch_next
+        AbortFn&& should_abort, WantNextFn&& on_want_next, PrefetchFn&& prefetch_next
     ) {
         const bool is_shared = (task.kind == static_cast<uint32_t>(BlockKind::kShared));
         const bool is_linear1 = (task.layer == 1u);
@@ -365,6 +366,7 @@ public:
         // Resolve weight & weight-scale GM pointers
         const __gm__ uint8_t* w_slice_base = nullptr;
         const __gm__ int16_t* wsf_slice_base = nullptr;
+        const uint32_t w_ring = wpool_ring_slots(cfg.reserved);
         if (is_linear1) {
             if (is_shared) {
                 w_slice_base = reinterpret_cast<const __gm__ uint8_t*>(static_cast<uintptr_t>(cfg.shared_w1)) +
@@ -372,7 +374,7 @@ public:
                 wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf1)) +
                                  wsf_slice_elem_offset(0u, A_shared, H, task.n_tile, 0u);
             } else {
-                const uint32_t wslot = task.expert;
+                const uint32_t wslot = (w_ring != 0u) ? (task.expert % w_ring) : task.expert;
                 w_slice_base = region_ptr<const uint8_t>(
                     cfg.workspace_base, cfg.regions.w1_pool,
                     w1_pool_slice_byte_offset(wslot, task.n_tile, 0u, H, I));
@@ -386,7 +388,7 @@ public:
                 wsf_slice_base = reinterpret_cast<const __gm__ int16_t*>(static_cast<uintptr_t>(cfg.shared_wsf2)) +
                                  wsf_slice_elem_offset(0u, O, F * I, task.n_tile, 0u);
             } else {
-                const uint32_t wslot = task.expert;
+                const uint32_t wslot = (w_ring != 0u) ? (task.expert % w_ring) : task.expert;
                 w_slice_base = region_ptr<const uint8_t>(
                     cfg.workspace_base, cfg.regions.w2_pool,
                     w2_pool_slice_byte_offset(wslot, task.n_tile, 0u, H, I));
@@ -419,6 +421,8 @@ public:
         // NOTALLOC_DROP, because W1Pool/W2Pool are written by AIV MTE3 into dirty L2 lines and a
         // faster last-dispatched sibling block (e.g., tail valid=3) can overtake a concurrent 128-row
         // block of the same expert.
+        const bool auto_l2 = (cfg.reserved & kGmmOptAutoL2Cache) != 0u;
+        const bool keep_z_fv = (cfg.reserved & kGmmOptAutoL2KeepZ) != 0u;
         const bool is_last_reader =
             (!is_shared) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
@@ -430,19 +434,25 @@ public:
         // W1Pool/W2Pool L2 hint:
         //   - safe_w_drop (bit 26): all prior blocks of (expert, layer) retired -> NOTALLOC_DROP
         //     discards dirty ephemeral weight lines on read without HBM writeback.
-        //   - is_cross_steal or last reader: NORMAL_FIRST_VICTIM (never evicts thief's resident half-L2).
+        //   - auto_l2 + is_cross_steal: NOTALLOC_KEEP (peer L2 never duplicates stolen W).
+        //   - is_cross_steal or last reader: NORMAL_FIRST_VICTIM.
         //   - persistent wsf_l1/wsf_l2 never uses NOTALLOC_DROP.
-        const asc_load_l2_cache_mode wsf_l2_hint =
-            (is_cross_steal || (cfg.gmm_dynamic_l2_evict != 0u && is_last_reader))
-                ? asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM
-                : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        asc_load_l2_cache_mode wsf_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+        if (auto_l2 && is_cross_steal) {
+            wsf_l2_hint = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+        } else if (is_cross_steal || ((cfg.gmm_dynamic_l2_evict != 0u || auto_l2) && is_last_reader)) {
+            wsf_l2_hint = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        }
         const asc_load_l2_cache_mode w_l2_hint =
             safe_w_drop ? asc_load_l2_cache_mode::NOTALLOC_DROP : wsf_l2_hint;
         const asc_load_l2_cache_mode x_l2_hint = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-        const asc_store_l2_cache_mode out_l2_hint =
+        asc_store_l2_cache_mode out_l2_hint =
             (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
                 ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
                 : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        if (!is_linear1 && auto_l2 && !keep_z_fv) {
+            out_l2_hint = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
+        }
 
         constexpr l0a_ptr<float8_e4m3_t> l0a(kMadM, kMadK);
         constexpr l0c_ptr<float> l0c(kMadM, kMadN);
@@ -454,6 +464,13 @@ public:
         // completely drained. Publishing GUReady/ZReady + done_tiles here preserves 100% FixSync
         // overlap (minimal FixSync wait) while waking SwiGLU and WFree ~15 us earlier than is_last_k.
         const uint32_t early_flush_k = is_linear1 ? (3u * kBlockK) : (2u * kBlockK);
+        // JIT SPSC prefetch trigger (~4.5 us before tile end, strictly >= early_flush_k):
+        //   - GMM1 (H=5120 -> 20 K-blocks): k_idx = 16*256 (3 K-blocks left to issue)
+        //   - GMM2 (I=2304 ->  9 K-blocks): k_idx =  5*256 (3 K-blocks left to issue)
+        const uint32_t last_k = (num_k > kBlockK) ? (((num_k - 1u) / kBlockK) * kBlockK) : 0u;
+        uint32_t want_req_k = (num_k > 4u * kBlockK) ? (num_k - 4u * kBlockK) : last_k;
+        if (want_req_k < early_flush_k) want_req_k = early_flush_k;
+        if (want_req_k > last_k) want_req_k = last_k;
 
         const uint32_t valid_m0 = (valid_m > 128u) ? 128u : valid_m;
         const uint32_t am0 = aligned(valid_m0, FRAC_MN);
@@ -803,6 +820,9 @@ public:
             if (pending_fix_.active && k_idx == early_flush_k) {
                 flush_pending();
             }
+            if (k_idx == want_req_k) {
+                on_want_next();
+            }
         }
 
         // MM-002: Explicitly retire all PIPE_MTE2 GM reads before reporting completion
@@ -858,11 +878,19 @@ public:
         trace_.record(tile_t0, trace_.now(), tk, task.slot, task.n_tile, task.expert);
     }
 
+    template <typename AbortFn, typename PrefetchFn>
+    __aicore__ void execute_with_prefetch(
+        const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec,
+        AbortFn&& should_abort, PrefetchFn&& prefetch_next
+    ) {
+        execute_with_prefetch(cfg, task, rec, should_abort, []() __aicore__ {}, prefetch_next);
+    }
+
     template <typename AbortFn>
     __aicore__ void execute(
         const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&& should_abort
     ) {
-        execute_with_prefetch(cfg, task, rec, should_abort, []() __aicore__ {});
+        execute_with_prefetch(cfg, task, rec, should_abort, []() __aicore__ {}, []() __aicore__ {});
     }
 };
 
@@ -874,6 +902,13 @@ struct GmmExecutorPrefetch<AicTileExecutor<kEnableTrace>, void> {
         GmmDoneRecord& rec, AbortFn&& should_abort, PrefetchFn&& prefetch_next
     ) {
         exec.execute_with_prefetch(cfg, task, rec, should_abort, prefetch_next);
+    }
+    template <typename AbortFn, typename WantNextFn, typename PrefetchFn>
+    __aicore__ static inline void execute_jit(
+        AicTileExecutor<kEnableTrace>& exec, const RunConfig& cfg, const GmmTask& task,
+        GmmDoneRecord& rec, AbortFn&& should_abort, WantNextFn&& on_want_next, PrefetchFn&& prefetch_next
+    ) {
+        exec.execute_with_prefetch(cfg, task, rec, should_abort, on_want_next, prefetch_next);
     }
 };
 

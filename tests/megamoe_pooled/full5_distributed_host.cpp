@@ -904,10 +904,25 @@ VerifyMetrics verify_output_y(
             m.max_rel = std::max(m.max_rel, rel);
             ++m.checked_elems;
             if (diff > abs_tol && rel > rel_tol) {
-                char buf[256];
+                uint32_t bad_slices = 0u;
+                for (uint32_t j = 0u; j < O; ++j) {
+                    const uint32_t hj = j * p::kBlockN;
+                    float gj = 0.0f;
+                    if (fp32) {
+                        std::memcpy(&gj, got_row + static_cast<size_t>(hj) * 4u, 4u);
+                    } else {
+                        uint16_t rawj = 0u;
+                        std::memcpy(&rawj, got_row + static_cast<size_t>(hj) * 2u, 2u);
+                        gj = bf16_to_f32(rawj);
+                    }
+                    const double dj = std::fabs(static_cast<double>(gj) - static_cast<double>(ref_row[hj]));
+                    const double rj = dj / std::max(std::fabs(static_cast<double>(ref_row[hj])), 1e-3);
+                    if (dj > abs_tol && rj > rel_tol) ++bad_slices;
+                }
+                char buf[320];
                 std::snprintf(buf, sizeof(buf),
-                              "output_y mismatch rank=%u epoch=%u tok=%u h=%u got=%.6f ref=%.6f abs=%.6f rel=%.6f",
-                              sh.rank, epoch, tok, h, got, ref_row[h], diff, rel);
+                              "output_y mismatch rank=%u epoch=%u tok=%u h=%u got=%.6f ref=%.6f abs=%.6f rel=%.6f bad_slices=%u/%u",
+                              sh.rank, epoch, tok, h, got, ref_row[h], diff, rel, bad_slices, O);
                 throw std::runtime_error(buf);
             }
         }

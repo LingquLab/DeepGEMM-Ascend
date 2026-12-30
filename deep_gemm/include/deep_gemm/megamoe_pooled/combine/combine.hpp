@@ -474,6 +474,7 @@ struct DeviceIO {
         if (!registered_source(*c, source, bytes)) {
             configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
         }
+        mte_ops.ensure_non_atomic();
         return abort ? control.write(*c, source, destination, bytes, goal) :
                        data.write(*c, source, destination, bytes, goal);
     }
@@ -519,11 +520,15 @@ struct DeviceIO {
         if (peer->backend == kMeshSkipTag) return true;
         if (peer->backend == kMeshBackendTag) {
             uint64_t mg = 0u;
+            mte_ops.ensure_non_atomic();
             const bool ok = mesh.write_cached(peer, source, destination, bytes, mg);
             if (mesh_goal) *mesh_goal = mg;
             return ok;
         }
-        if (!is_mte(peer->backend)) return data.write_cached(peer, source, destination, bytes, goal);
+        if (!is_mte(peer->backend)) {
+            mte_ops.ensure_non_atomic();
+            return data.write_cached(peer, source, destination, bytes, goal);
+        }
         send_mte(source, destination, bytes);
         return true;
     }
@@ -730,6 +735,7 @@ struct DeviceIO {
             if (ctrl_base) {
                 const uint64_t dst = ctrl_base + offset;
                 if (entry->backend == kMeshBackendTag) {
+                    mte_ops.ensure_non_atomic();
                     return mesh.write_cached(entry, source, dst, 4u, goal);
                 }
                 if (is_mte(entry->backend)) {
@@ -737,6 +743,7 @@ struct DeviceIO {
                     mte_copy(source, dst, 32u);
                     return true;
                 }
+                mte_ops.ensure_non_atomic();
                 return data.write_cached(entry, source, dst, 4u, goal);
             }
         }

@@ -529,6 +529,11 @@ __aicore__ inline bool shared_atomic_y_eligible(const RunConfig& run, uint32_t w
         run.shape.num_shared_experts == 1u;
 }
 
+__aicore__ inline bool gmm_direct_shared_atomic_y(const RunConfig& run, uint32_t workers) {
+    return ((run.flags & kFlagGmmDirectSharedAtomicY) != 0u) &&
+        shared_atomic_y_eligible(run, workers);
+}
+
 __aicore__ inline uint32_t sentinel_reset_workers(const RunConfig& run, uint32_t workers) {
     const auto g = groups(workers, run.flags);
     return (is_fused_dc32(run) && workers > kFusedDispatchCombinePoolSize)

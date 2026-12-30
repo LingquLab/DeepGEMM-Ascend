@@ -580,6 +580,23 @@ __aicore__ inline bool build_region_table(
     return true;
 }
 
+// Cross-pool one-shot signal (zeroed every epoch with local_signal_zero_begin..bytes):
+// Combine's last native R core sets this to run.epoch after finishing output_y zeroing
+// in Stage 18 / Step C1, gating Pool G SharedGMM2's direct Fixpipe BF16 atomic-add.
+// Uses the upper half (+64 B) of the 128 B c_end slot (written ~300+ us before c_end[0]).
+__aicore__ inline __gm__ uint32_t* output_y_zero_ready_ptr(uint64_t ws_base, const RegionTable& rt) {
+    return reinterpret_cast<__gm__ uint32_t*>(ws_base + rt.c_end.offset + 64u);
+}
+
+// Cross-pool one-shot signal (zeroed every epoch with local_signal_zero_begin..bytes):
+// Pool G dispatcher sets this to cfg.epoch once all Routed GMM1/GMM2 tiles have been
+// pushed to AICs and Pool G enters the pure local SharedGMM2 tail under Step C1-Tail,
+// waking borrowed Pool W helpers ~30 us before g_end when kFlagEarlyPoolWReduce is set.
+// Uses the upper half (+64 B) of the 128 B g_end slot.
+__aicore__ inline __gm__ uint32_t* routed_tail_ready_ptr(uint64_t ws_base, const RegionTable& rt) {
+    return reinterpret_cast<__gm__ uint32_t*>(ws_base + rt.g_end.offset + 64u);
+}
+
 // README.md §7.3 canonical capacity calculator
 __aicore__ inline WorkspacePlan compute_workspace_layout(
     const ShapeConfig& cfg, const PoolPrivateSizes& priv = PoolPrivateSizes{}

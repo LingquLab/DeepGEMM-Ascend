@@ -1882,6 +1882,21 @@ public:
             const bool all_routed_gmm1_done =
                 (hdr->d_end_seen != 0u && hdr->discovered_blocks == hdr->nblocks &&
                  hdr->wait_x_count == 0u && rt_g1_cnt == 0u);
+            // Step C1-Tail: When SharedGMM2 writes directly to output_y via Fixpipe
+            // BF16 atomic-add (decoupled from Combine), additionally require all
+            // staged Routed tiles to be claimed (`routed_queued == 0u`) before
+            // entering SharedGMM2 tail so Shared tiles never jump ahead of Routed
+            // tiles in the ring; optionally wake borrowed Pool W helpers early.
+            const bool defer_shared_gmm2_tail =
+                ((cfg.flags & kFlagGmmDirectSharedAtomicY) != 0u) &&
+                cfg.shape.num_shared_experts == 1u &&
+                !cfg.output_is_fp32 && !cfg.enable_rms_norm && cfg.output_y != 0u;
+            const bool routed_tail_drained =
+                all_routed_gmm2_dispatched && (routed_queued == 0u);
+            if (defer_shared_gmm2_tail && routed_tail_drained &&
+                ((cfg.flags & kFlagEarlyPoolWReduce) != 0u)) {
+                MemOps::store32(routed_tail_ready_ptr(cfg.workspace_base, cfg.regions), cfg.epoch);
+            }
 
             if (need_p4_sh1) {
                 const uint32_t shared_gmm1_wave =
@@ -1923,8 +1938,12 @@ public:
 
             if (need_p4_sh2) {
                 // Strictly defer SharedGMM2 until ALL Routed GMM2 blocks have been dispatched
-                // (small-B wraparound deadlock escape is handled by slots_tight_pre at P1).
-                if (all_routed_gmm2_dispatched) {
+                // (and all Routed tiles claimed under Step C1-Tail); small-B wraparound
+                // deadlock escape is handled by slots_tight_pre at P1.
+                const bool sh2_tail_ready = defer_shared_gmm2_tail
+                    ? routed_tail_drained
+                    : all_routed_gmm2_dispatched;
+                if (sh2_tail_ready) {
                     if (fast_mask) {
                         bool ok = true;
                         for (uint32_t w = 0u; w < 2u && ok; ++w) {
@@ -2179,6 +2198,12 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
     const bool strict_routed = dual_half && !strict_all && ((cfg.reserved & 1048576u) != 0u);
     const bool soft_tail = (strict_all || strict_routed) && ((cfg.reserved & 2097152u) != 0u);
     const bool enable_safe_w_drop = (cfg.reserved & 67108864u) != 0u;
+    const bool defer_shared_gmm2_tail =
+        ((cfg.flags & kFlagGmmDirectSharedAtomicY) != 0u) &&
+        cfg.shape.num_shared_experts == 1u &&
+        !cfg.output_is_fp32 && !cfg.enable_rms_norm && cfg.output_y != 0u;
+    const bool early_pool_w_reduce =
+        defer_shared_gmm2_tail && ((cfg.flags & kFlagEarlyPoolWReduce) != 0u);
     const uint32_t w_ring = wpool_ring_slots(cfg.reserved);
 
     auto mset128 = [](uint64_t m[2], uint32_t s) __aicore__ { m[s >> 6u] |= (1ull << (s & 63u)); };
@@ -2267,6 +2292,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
     uint32_t next_b_gen = 1u;
     bool gmm2_burst = false;
     bool tail_drain_published = false;
+    bool sh_tail_open = false;
     bool aborted = false;
 
     auto stage_job = [&](uint32_t s, uint32_t layer) __aicore__ -> bool {
@@ -2678,20 +2704,29 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
             }
             if (!staged && (sh_g2_mask[0] | sh_g2_mask[1]) != 0ull) {
                 // Strictly defer SharedGMM2 until ALL Routed GMM2 blocks have been dispatched
-                // (preserving slots_tight deadlock escape only when B < total blocks).
+                // (and all Routed tiles pushed to AIC SPSC rings under Step C1-Tail),
+                // preserving slots_tight deadlock escape only when B < total blocks.
                 const bool more_blocks = !(d_end_seen != 0u && discovered == nblocks);
                 const bool slots_tight =
                     more_blocks && ((discovered >= B) || ((discovered - completed_blocks) + 1u >= B));
-                bool all_rt_g2_disp = (unknown_experts == 0u);
-                if (all_rt_g2_disp) {
+                bool all_rt_g2_disp = sh_tail_open;
+                if (!all_rt_g2_disp && unknown_experts == 0u) {
+                    all_rt_g2_disp = true;
                     for (uint32_t e = 0u; e < L; ++e) {
                         if (exp_w2_disp[e] < exp_total_blks[e]) {
                             all_rt_g2_disp = false;
                             break;
                         }
                     }
+                    if (all_rt_g2_disp && unissued_d0 == 0u && unissued_d1 == 0u) {
+                        sh_tail_open = true;
+                        if (early_pool_w_reduce) {
+                            MemOps::store32(routed_tail_ready_ptr(ws_base, cfg.regions), ep);
+                        }
+                    }
                 }
-                if (all_rt_g2_disp || slots_tight) {
+                const bool allow_sh2 = slots_tight || (defer_shared_gmm2_tail ? sh_tail_open : all_rt_g2_disp);
+                if (allow_sh2) {
                     staged = try_stage_from_mask_g2(sh_g2_mask);
                 }
             }

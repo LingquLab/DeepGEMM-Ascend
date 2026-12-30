@@ -281,6 +281,10 @@ struct IO {
             uses_sentinel_reduce() && run.shape.num_shared_experts == 1u &&
             !run.output_is_fp32 && !run.enable_rms_norm;
     }
+    bool uses_gmm_direct_shared_atomic_y() const {
+        return uses_shared_atomic_y() &&
+            ((run.flags & kFlagGmmDirectSharedAtomicY) != 0u);
+    }
     bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed);
     uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count);
     bool reduce_sentinel_commit(uint32_t t, uint32_t out);
@@ -957,7 +961,10 @@ void IO::reset_inactive_bank(uint32_t reduce_id, uint32_t num_reducers) {
         }
         const uint32_t n = c::effective_pool_size(run);
         const auto pl = c::private_layout(run.shape.num_block_slots, n, run.shape.num_ranks, run.flags);
-        private_atomic_add(pl.output_y_zero_done, 1u);
+        const uint32_t prev = private_atomic_add(pl.output_y_zero_done, 1u);
+        if (prev + 1u == c::sentinel_reset_workers(run, n)) {
+            *output_y_zero_ready_ptr(run.workspace_base, run.regions) = run.epoch;
+        }
     } else if (run.shape.num_shared_experts && run.regions.shared_out.bytes > 0u) {
         const uint64_t total_sh_rows = run.shape.num_max_tokens_per_rank;
         const uint64_t sh_per = (total_sh_rows + num_reducers - 1u) / num_reducers;
@@ -3341,6 +3348,55 @@ static void test_sentinel_fp32_rms_topk_gt6() {
                 REQUIRE(ctrl == (expect_sentinel ? 0u : r->run.epoch));
             }
         }
+    }
+    // 4. Step C1 gating & protocol test: kFlagGmmDirectSharedAtomicY skips Shared
+    //    block sends in Combine, publishes output_y_zero_ready_ptr, and gates S0 c_end on g_end.
+    {
+        auto cfg_c1 = make_cfg(6u, 1u, false, false, 5120u);
+        cfg_c1.flags |= kFlagGmmDirectSharedAtomicY;
+        REQUIRE(c::gmm_direct_shared_atomic_y(cfg_c1, 32u));
+        auto cfg_fp32 = cfg_c1; cfg_fp32.output_is_fp32 = 1u;
+        REQUIRE(!c::gmm_direct_shared_atomic_y(cfg_fp32, 32u));
+        auto cfg_f0 = cfg_c1; cfg_f0.shape.num_shared_experts = 0u;
+        REQUIRE(!c::gmm_direct_shared_atomic_y(cfg_f0, 32u));
+
+        World world(2, 32, 6, 1, 16, 16, false, false, 1024);
+        for (auto& r : world.ranks) {
+            r->run.flags |= kFlagGmmDirectSharedAtomicY;
+            *signal_ptr(r->run.workspace_base, r->run.regions.w_end) = r->run.epoch;
+            for (auto& a : r->adapters) {
+                a->enable_simt_batch = true;
+                a->enable_sentinel = true;
+                a->enable_shared_atomic_y = true;
+                a->aggregate_stop = true;
+            }
+        }
+        bool g_published[2]{false, false};
+        for (uint32_t it = 0u; it < 2000u && !world.done(); ++it) {
+            for (uint32_t rk = 0u; rk < 2u; ++rk) {
+                auto& r = *world.ranks[rk];
+                if (!g_published[rk] &&
+                    *output_y_zero_ready_ptr(r.run.workspace_base, r.run.regions) == r.run.epoch) {
+                    auto* y16 = reinterpret_cast<uint16_t*>(r.run.output_y);
+                    for (uint32_t t = 0u; t < r.run.shape.num_tokens; ++t) {
+                        for (uint32_t h = 0u; h < r.run.shape.hidden; ++h) {
+                            const uint64_t idx = uint64_t{t} * r.run.shape.hidden + h;
+                            y16[idx] = narrow(widen(y16[idx]) + .0625f);
+                        }
+                    }
+                    *signal_ptr(r.run.workspace_base, r.run.regions.g_end) = r.run.epoch;
+                    g_published[rk] = true;
+                }
+            }
+            world.progress();
+        }
+        REQUIRE(world.done() && g_published[0] && g_published[1]);
+        for (auto& r : world.ranks) {
+            uint64_t sh_sends = 0u;
+            for (auto& a : r->adapters) sh_sends += a->shared_atomic_sends;
+            REQUIRE(sh_sends == 0u);
+        }
+        world.verify();
     }
 }
 

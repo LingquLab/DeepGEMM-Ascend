@@ -407,6 +407,9 @@ struct DeviceIO {
             static_cast<uintptr_t>(mte_ops.ub.deferred_mte));
     }
     __aicore__ bool uses_shared_atomic_y() const { return shared_atomic_y_eligible(run, workers); }
+    __aicore__ bool uses_gmm_direct_shared_atomic_y() const {
+        return gmm_direct_shared_atomic_y(run, workers);
+    }
     __aicore__ bool wait_output_y_zero_ready() {
         if (output_y_zero_seen || !uses_shared_atomic_y()) return true;
         const uint32_t target = sentinel_reset_workers(run, workers);
@@ -852,7 +855,10 @@ struct DeviceIO {
         reducer.reset_inactive_bank(reduce_id, num_reducers);
         if (uses_shared_atomic_y()) {
             DeviceMemOps::barrier_ddr();
-            private_atomic_add(p.output_y_zero_done, 1u);
+            const uint32_t prev = private_atomic_add(p.output_y_zero_done, 1u);
+            if (prev + 1u == sentinel_reset_workers(run, workers)) {
+                release_signal_scalar(output_y_zero_ready_ptr(run.workspace_base, run.regions), run.epoch);
+            }
         }
     }
     __aicore__ void sentinel_backoff() const { DeviceMemOps::backoff(kSentinelQuietBackoffCycles); }

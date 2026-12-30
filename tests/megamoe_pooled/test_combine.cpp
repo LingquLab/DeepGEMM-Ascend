@@ -1032,6 +1032,27 @@ static void test_partition_and_capacity() {
             }
             for (uint32_t m = 0; m < 128; ++m) REQUIRE(visits[m] == (m < valid ? 1u : 0u));
         }
+    // Verify 6p:2p port-weighted CLOS partition exact bijection and load split across ranks.
+    for (uint32_t rank : {0u, 3u, 8u, 10u, 15u, 63u}) {
+        uint32_t rows_6p = 0u, rows_2p = 0u;
+        for (uint32_t b = 0u; b < 48u; ++b) {
+            for (uint32_t valid : {1u, 7u, 63u, 127u, 128u}) {
+                uint32_t visits[128]{};
+                for (uint32_t id = 0u; id < 16u; ++id) {
+                    const auto seg = c::partition_port_weighted(valid, b, id, 16u, rank, 7u);
+                    REQUIRE(seg.begin <= seg.end && seg.end <= valid);
+                    for (uint32_t m = seg.begin; m < seg.end; ++m) ++visits[m];
+                    if (valid == 128u) {
+                        if (((id + rank) % 16u) < 12u) rows_6p += (seg.end - seg.begin);
+                        else rows_2p += (seg.end - seg.begin);
+                    }
+                }
+                for (uint32_t m = 0u; m < 128u; ++m) REQUIRE(visits[m] == (m < valid ? 1u : 0u));
+            }
+        }
+        REQUIRE(rows_6p + rows_2p == 48u * 128u);
+        REQUIRE(rows_6p > rows_2p * 3u && rows_2p > 0u);
+    }
     // Verify EP32 8-sender block-rotating contiguous partition balances URMA
     // and MTE rows across all 48 blocks for every local_rank (0..7).
     for (uint32_t rank : {0u, 3u, 7u, 16u, 24u, 31u}) {

@@ -299,9 +299,42 @@ __aicore__ inline Segment partition_fullmesh(uint32_t valid, uint32_t b,
     const uint32_t off = flip ? (valid - split) : 0u;
     return {off + seg.begin, off + seg.end};
 }
+// Temporary 2x2 ablation toggles on unused SPSC-1W RunConfig::reserved bits:
+//   bit 13 (8192)     : 6p:2p port-aware CLOS partition (w6=8, w2=7 -> 77.4% : 22.6%,
+//                       relieving 4 narrow 2-port QPs by -9.7% while keeping all 8 ports active)
+//   bit 25 (33554432) : RO false-positive ReduceMiss 1-round cooldown + 1st-miss speculative exit
+inline constexpr uint32_t kCombineOptPortWeight2p7 = 8192u;
+inline constexpr uint32_t kCombineOptReduceMissCooldown = 33554432u;
+
+// Port-aware CLOS partition matching TileXR's 3:1 (12x 6-port + 4x 2-port)
+// per-rank rotated QP layout: slot = (id + rank) % n, 6-port = [0, n - n/4),
+// 2-port = [n - n/4, n). Assigns relative weight 8 to each 6-port worker and
+// w2 (< 8) to each 2-port worker so both port planes drain simultaneously while
+// preserving an exact bijection over [0, valid).
+__aicore__ inline Segment partition_port_weighted(uint32_t valid, uint32_t b,
+                                                  uint32_t id, uint32_t n,
+                                                  uint32_t rank, uint32_t w2) {
+    if (!valid || !n) return {0u, 0u};
+    if (n < 4u || (n & 3u) != 0u || w2 == 0u || w2 >= 8u) return partition(valid, b, id, n);
+    const uint32_t n2 = n >> 2u;
+    const uint32_t n6 = n - n2;
+    const uint32_t total_w = n6 * 8u + n2 * w2;
+    const uint32_t split = (valid * n6 * 8u + ((b * 37u) % total_w)) / total_w;
+    const bool flip = (b & 1u) != 0u;
+    const uint32_t slot = (id + rank) % n;
+    if (slot < n6) {
+        const auto seg = partition(split, b, slot, n6);
+        const uint32_t off = flip ? (valid - split) : 0u;
+        return {off + seg.begin, off + seg.end};
+    }
+    const auto seg = partition(valid - split, b, slot - n6, n2);
+    const uint32_t off = flip ? 0u : split;
+    return {off + seg.begin, off + seg.end};
+}
 __aicore__ inline Segment partition_block(uint32_t valid, uint32_t b, uint32_t kind,
                                           uint32_t id, uint32_t n,
-                                          uint32_t num_ranks, uint32_t flags) {
+                                          uint32_t num_ranks, uint32_t flags,
+                                          uint32_t rank = 0u, uint32_t reserved = 0u) {
     // Under kFlagCombineFastSendLoop (UB WQE prebuild + zero-copy scalar patch),
     // FM_S and NonFM_S have identical software send latency (~0.75 us/batch), so
     // 1:1 equal CLOS load across all 16 Send QPs eliminates NonFM_S's +33%
@@ -310,6 +343,11 @@ __aicore__ inline Segment partition_block(uint32_t valid, uint32_t b, uint32_t k
     if (kind == 0u && is_combine_fullmesh(flags) &&
         ((flags & kFlagCombineFastSendLoop) == 0u)) {
         return partition_fullmesh(valid, b, id, n, num_ranks);
+    }
+    if (kind == 0u && num_ranks >= 32u && n >= 4u && (n & 3u) == 0u &&
+        ((flags & kFlagCombineFastSendLoop) != 0u) &&
+        ((reserved & kCombineOptPortWeight2p7) != 0u)) {
+        return partition_port_weighted(valid, b, id, n, rank, 7u);
     }
     return partition(valid, b, id, n);
 }

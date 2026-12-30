@@ -390,7 +390,8 @@ struct Engine {
         const auto segment = skip_shared
             ? Segment{0u, 0u}
             : partition_block(block.valid, block.b, block.kind,
-                              id, g.send, shape.num_ranks, io.run.flags);
+                              id, g.send, shape.num_ranks, io.run.flags,
+                              shape.rank, io.run.reserved);
         const bool fm_routed = io.has_fullmesh() && block.kind == 0u;
         const uint32_t eff_begin = fm_routed ? 0u : segment.begin;
         const uint32_t eff_end = fm_routed ? block.valid : segment.end;
@@ -468,7 +469,8 @@ struct Engine {
             const auto segment = skip_shared
                 ? Segment{0u, 0u}
                 : partition_block(block.valid, block.b, block.kind,
-                                  id, g.send, shape.num_ranks, io.run.flags);
+                                  id, g.send, shape.num_ranks, io.run.flags,
+                                  shape.rank, io.run.reserved);
             const bool fm = io.has_fullmesh();
             const uint32_t stride = skip_shared ? 0u
                 : (fm ? static_cast<uint32_t>(kRowSlotBytes)
@@ -585,7 +587,8 @@ struct Engine {
                 const auto segment = skip_shared
                     ? Segment{0u, 0u}
                     : partition_block(b_valid, b, b_kind,
-                                      id, g.send, shape.num_ranks, io.run.flags);
+                                      id, g.send, shape.num_ranks, io.run.flags,
+                                      shape.rank, io.run.reserved);
                 const uint32_t stride = skip_shared ? 0u
                     : (fm ? static_cast<uint32_t>(kRowSlotBytes)
                           : (((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u));
@@ -614,7 +617,8 @@ struct Engine {
             const auto segment = skip_shared
                 ? Segment{0u, 0u}
                 : partition_block(block.valid, block.b, block.kind,
-                                  id, g.send, shape.num_ranks, io.run.flags);
+                                  id, g.send, shape.num_ranks, io.run.flags,
+                                  shape.rank, io.run.reserved);
             const bool fm = io.has_fullmesh();
             const uint32_t stride = skip_shared ? 0u
                 : (fm ? static_cast<uint32_t>(kRowSlotBytes)
@@ -763,6 +767,10 @@ struct Engine {
     __aicore__ bool reduce_safe_stream_enabled() const {
         return (io.run.flags & kFlagCombineReduceSafeStream) != 0u;
     }
+    __aicore__ bool reduce_miss_cooldown_enabled() const {
+        return reduce_safe_stream_enabled() &&
+               ((io.run.reserved & kCombineOptReduceMissCooldown) != 0u);
+    }
     __aicore__ bool fast_send_loop_enabled() const {
         return (io.run.flags & kFlagCombineFastSendLoop) != 0u;
     }
@@ -834,7 +842,8 @@ struct Engine {
                 if (already_submitted(b) || cached_block_kind[b] != 0u) continue;
                 const uint32_t b_valid = cached_block_valid[b];
                 const auto seg = partition_block(b_valid, b, 0u, id, g.send,
-                                                 shape.num_ranks, io.run.flags);
+                                                 shape.num_ranks, io.run.flags,
+                                                 shape.rank, io.run.reserved);
                 const uint32_t n = seg.end - seg.begin;
                 if (!n && !fm) {
                     prebuilt_meta[b] = {0u, 0u, 0u, 0u, 0u, 0u, 1u};
@@ -1340,6 +1349,7 @@ struct Engine {
     // Stage 15B/15C/15Q/15U/18: Dual-bank 512B-tail 2B in-place sentinel streaming Reduce state.
     // Pending items live in UB via io.sentinel_cache() (kPlanCacheOffset, 0 GM stack spills).
     uint64_t sentinel_pending_mask = 0u;
+    uint64_t sentinel_miss_cooldown = 0u;
     uint32_t sentinel_cursor = 0u;
     uint32_t sentinel_remaining = 0u;
     uint32_t sentinel_pending_count = 0u;
@@ -1673,6 +1683,7 @@ struct Engine {
         sentinel_dyn_exhausted = (run.shape.num_tokens == 0u);
         sentinel_ever_hit = false;
         sentinel_pending_mask = 0u;
+        sentinel_miss_cooldown = 0u;
         sentinel_pending_count = 0u;
         sentinel_scan_cursor = 0u;
         sentinel_stage = 0u;
@@ -1782,6 +1793,7 @@ struct Engine {
         uint32_t prev_idx = 0u;
         uint32_t prev_token = 0u;
         uint32_t launched = 0u;
+        const bool miss_cd = reduce_miss_cooldown_enabled();
         for (;;) {
             const uint32_t cur_stage = sentinel_stage;
             const bool will_continue = (rot != 0ull) && !stop_after_next;
@@ -1800,6 +1812,7 @@ struct Engine {
                 const bool hit = io.reduce_sentinel_commit(prev_token, prev_out);
                 if (hit) {
                     sentinel_pending_mask &= ~(uint64_t{1} << prev_idx);
+                    sentinel_miss_cooldown &= ~(uint64_t{1} << prev_idx);
                     if (sentinel_pending_count) --sentinel_pending_count;
                     if (!sentinel_dynamic && sentinel_remaining) --sentinel_remaining;
                     ++sentinel_streak;
@@ -1807,9 +1820,11 @@ struct Engine {
                     consecutive_misses = 0u;
                 } else {
                     ++consecutive_misses;
+                    if (miss_cd) sentinel_miss_cooldown |= uint64_t{1} << prev_idx;
                     if (allow_fallback) {
                         if (speculative_mode) {
-                            if (consecutive_misses >= 2u) {
+                            const uint32_t miss_lim = miss_cd ? 1u : 2u;
+                            if (consecutive_misses >= miss_lim) {
                                 sentinel_streak = 0u;
                                 stop_after_next = true;
                             }
@@ -1838,14 +1853,19 @@ struct Engine {
             const bool hit = io.reduce_sentinel_commit(prev_token, prev_out);
             if (hit) {
                 sentinel_pending_mask &= ~(uint64_t{1} << prev_idx);
+                sentinel_miss_cooldown &= ~(uint64_t{1} << prev_idx);
                 if (sentinel_pending_count) --sentinel_pending_count;
                 if (!sentinel_dynamic && sentinel_remaining) --sentinel_remaining;
                 ++sentinel_streak;
                 ++batch_hits;
-            } else if (allow_fallback) {
-                ++consecutive_misses;
-                if (!speculative_mode || consecutive_misses >= 2u) {
-                    sentinel_streak = 0u;
+            } else {
+                if (miss_cd) sentinel_miss_cooldown |= uint64_t{1} << prev_idx;
+                if (allow_fallback) {
+                    ++consecutive_misses;
+                    const uint32_t miss_lim = miss_cd ? 1u : 2u;
+                    if (!speculative_mode || consecutive_misses >= miss_lim) {
+                        sentinel_streak = 0u;
+                    }
                 }
             }
             if (send_early_reduce_enabled() && (!data_done || !notified)) {
@@ -1904,6 +1924,7 @@ struct Engine {
                 // 60 KB HBM reads during cross-rank arrival skew by allowing fallback
                 // to 1-warp 4B SIMT probing on 2 consecutive misses.
                 const bool safe_stream = reduce_safe_stream_enabled();
+                const bool miss_cd = reduce_miss_cooldown_enabled();
                 const uint32_t refill_wm = safe_stream ? 4u : kSentinelDynTailRefillWatermark;
                 const uint32_t max_pend = safe_stream ? 16u : kSentinelPendingWindow;
                 uint32_t empty_spins = 0u;
@@ -1916,15 +1937,32 @@ struct Engine {
                         if (io.local_stopped(true)) return;
                         continue;
                     }
+                    uint64_t active_mask = sentinel_pending_mask;
+                    if (miss_cd && sentinel_miss_cooldown != 0ull) {
+                        sentinel_miss_cooldown &= sentinel_pending_mask;
+                        const uint64_t fresh = active_mask & ~sentinel_miss_cooldown;
+                        if (fresh != 0ull) {
+                            active_mask = fresh;
+                        } else if (sentinel_miss_cooldown != 0ull) {
+                            sentinel_miss_cooldown = 0ull;
+                            if (++empty_spins >= 16u || io.local_stopped(true)) return;
+                            if constexpr (requires { io.reduce_tail_backoff(); }) {
+                                io.reduce_tail_backoff();
+                            } else {
+                                io.sentinel_backoff();
+                            }
+                            continue;
+                        }
+                    }
                     const uint32_t shift = sentinel_scan_cursor & 63u;
                     uint32_t hits = 0u;
                     if (!safe_stream || sentinel_streak >= 2u) {
-                        hits = run_sentinel_batch(sentinel_pending_mask, shift, true, safe_stream);
+                        hits = run_sentinel_batch(active_mask, shift, true, safe_stream);
                     } else {
                         uint64_t ready_mask = 0u;
-                        const bool simt_ok = io.probe_sentinel_mask(sentinel_pending_mask, ready_mask);
+                        const bool simt_ok = io.probe_sentinel_mask(active_mask, ready_mask);
                         if (!simt_ok) {
-                            uint64_t rot = sentinel_pending_mask;
+                            uint64_t rot = active_mask;
                             auto* cache = io.sentinel_cache();
                             while (rot) {
                                 const uint32_t idx = first_set_bit(rot);
@@ -1943,8 +1981,11 @@ struct Engine {
                     if (hits > 0u) {
                         sentinel_ever_hit = true;
                         empty_spins = 0u;
-                    } else if (safe_stream) {
-                        sentinel_streak = 0u;
+                    } else {
+                        if (safe_stream) sentinel_streak = 0u;
+                        if (miss_cd && active_mask != sentinel_pending_mask) {
+                            sentinel_miss_cooldown = 0ull;
+                        }
                     }
                     if (sentinel_pending_mask == 0ull) {
                         if (sentinel_dyn_exhausted) break;
@@ -1975,6 +2016,7 @@ struct Engine {
                 // (never hoard extra chunks). Under kFlagCombineReduceSafeStream, stay
                 // inside reduce_sentinel() across back-to-back hit bursts (up to 8 iters)
                 // to avoid exiting to Engine::step() between consecutive C_ReduceHit bursts.
+                const bool miss_cd = reduce_miss_cooldown_enabled();
                 const uint32_t max_pre_iters = reduce_safe_stream_enabled() ? 8u : 1u;
                 for (uint32_t pre_it = 0u; pre_it < max_pre_iters; ++pre_it) {
                     if (sentinel_pending_count <= kSentinelDynMinTailChunk && !sentinel_dyn_exhausted) {
@@ -1997,6 +2039,19 @@ struct Engine {
                             const uint32_t bit = first_set_bit(rem_bits);
                             probe_mask |= uint64_t{1} << bit;
                             rem_bits &= ~(uint64_t{1} << bit);
+                        }
+                    } else if (miss_cd && sentinel_miss_cooldown != 0ull) {
+                        sentinel_miss_cooldown &= sentinel_pending_mask;
+                        const uint64_t fresh = probe_mask & ~sentinel_miss_cooldown;
+                        if (fresh != 0ull) {
+                            probe_mask = fresh;
+                        } else if (sentinel_miss_cooldown != 0ull) {
+                            sentinel_miss_cooldown = 0ull;
+                            io.sentinel_backoff();
+                            if (send_early_reduce_enabled() && (!data_done || !notified)) {
+                                poll_tail_send_finish();
+                            }
+                            return;
                         }
                     }
                     uint64_t ready_mask = 0u;
@@ -2025,10 +2080,23 @@ struct Engine {
                                 ready_mask = full_ready;
                             }
                         }
+                        uint32_t pre_hits = 0u;
                         if (ready_mask != 0ull) {
-                            run_sentinel_batch(ready_mask, shift, false, false);
+                            pre_hits = run_sentinel_batch(ready_mask, shift, false, false);
                         }
                         if (sentinel_pending_mask == 0ull && sentinel_dyn_exhausted) break;
+                        if (miss_cd && pre_hits == 0u) {
+                            // Avoid slamming the same in-flight RO false-positive token
+                            // back-to-back within max_pre_iters.
+                            if ((sentinel_pending_mask & ~sentinel_miss_cooldown) == 0ull) {
+                                sentinel_miss_cooldown = 0ull;
+                                io.sentinel_backoff();
+                                if (send_early_reduce_enabled() && (!data_done || !notified)) {
+                                    poll_tail_send_finish();
+                                }
+                                return;
+                            }
+                        }
                         if (pre_it + 1u < max_pre_iters) {
                             if (io.local_stopped(true)) return;
                             if (is_sender && send_early_reduce_enabled() && (!data_done || !notified)) {
@@ -2039,6 +2107,9 @@ struct Engine {
                         }
                         return;
                     } else {
+                        if (miss_cd && probe_mask != sentinel_pending_mask) {
+                            sentinel_miss_cooldown = 0ull;
+                        }
                         if (!sentinel_ever_hit && !g_ended) {
                             io.sentinel_pre_arrival_backoff();
                         } else if (!g_ended && !(send_early_reduce_enabled() && !data_done)) {

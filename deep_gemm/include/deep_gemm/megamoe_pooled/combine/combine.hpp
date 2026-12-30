@@ -366,6 +366,10 @@ struct DeviceIO {
         return async_mte && peers && data.sq && mte_ops.ub.simt != 0u;
     }
     __aicore__ bool mte_idle() const { return mte.idle() && !deferred_mte_count; }
+    __aicore__ bool can_defer_mte_to_tail() const {
+        return mte.idle() && mte_ops.ub.deferred_mte != 0u &&
+               (deferred_mte_count + kSimtMaxRows <= kMaxDeferredMteJobs);
+    }
     __aicore__ bool is_mte_peer(uint32_t peer) const {
         return peer == run.shape.rank || (peers && is_mte(peers[peer].backend));
     }

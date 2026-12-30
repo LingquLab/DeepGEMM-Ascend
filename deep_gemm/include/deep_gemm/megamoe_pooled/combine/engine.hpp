@@ -64,7 +64,7 @@ struct Engine {
     uint32_t data_done_hits[(kMaxAIVCores + 31u) / 32u]{};
     uint32_t notify_hits[(kMaxAIVCores + 31u) / 32u]{};
     uint32_t reduce_hits[(kMaxAIVCores + 31u) / 32u]{};
-    uint32_t final_blocks = 0, final_free = 0;
+    uint32_t final_blocks = 0, final_free = 0, s0_wait_steps = 0;
     bool finish_started = false, final_notifies = false, final_reduces = false, final_ready = false;
 
     __aicore__ Engine(IO& adapter, uint32_t local_id, uint32_t pool_size)
@@ -726,7 +726,9 @@ struct Engine {
                 io.flush_unsignaled_cqe();
             }
         }
-        const bool live = !io.mte_idle();
+        const bool skip_mid_mte_drain = (reason != DrainReason::tail && reason != DrainReason::abort) &&
+                                        defer_mte_to_tail();
+        const bool live = !io.mte_idle() && !skip_mid_mte_drain;
         if (live) io.drain_mte(reason);
         if (reason == DrainReason::abort) return;
         io.flush_data(reason == DrainReason::wait ? 4u : 1u);
@@ -766,6 +768,13 @@ struct Engine {
     }
     __aicore__ bool fast_finish_enabled() const {
         return (io.run.flags & kFlagCombineFastFinish) != 0u;
+    }
+    __aicore__ bool defer_mte_to_tail() const {
+        if (!fast_send_loop_enabled() || !blocks_cached || needs_window_drain()) return false;
+        if constexpr (requires { io.can_defer_mte_to_tail(); }) {
+            return io.can_defer_mte_to_tail();
+        }
+        return false;
     }
     __aicore__ bool use_g_done_bitmap() const {
         if constexpr (requires { io.load_g_done_bitmap(0u); }) {
@@ -946,7 +955,7 @@ struct Engine {
                 // Tight inner wait loop on compact g_done_bitmap[2]: avoid exiting
                 // push_burst -> advance_push -> step -> io.service on every empty poll.
                 if (!failed && !count && ooo_clean && use_g_done_bitmap()) {
-                    if (!io.mte_idle()) {
+                    if (!io.mte_idle() && !defer_mte_to_tail()) {
                         io.drain_mte(DrainReason::wait);
                         if (!retire()) return DrainReason::abort;
                     }
@@ -1106,7 +1115,7 @@ struct Engine {
                         io.load_relaxed(io.run.regions.plan_ready,
                                         block_slot(next_block + kOooWindow, slots)) == 0u;
                     if (all_covered) {
-                        if (!io.mte_idle()) {
+                        if (!io.mte_idle() && !defer_mte_to_tail()) {
                             io.drain_mte(DrainReason::wait);
                             if (!retire()) return DrainReason::abort;
                         }
@@ -2158,7 +2167,11 @@ struct Engine {
     __aicore__ Progress step() {
         const bool s0_final_wait = fast_finish_enabled() && id == 0u && notified && reduced &&
                                    is_sentinel_reduce() && !failed;
-        if (!s0_final_wait) {
+        const bool tight_tail_entry = fast_finish_enabled() && is_sentinel_reduce() && !failed &&
+                                      io.supports_simt_batch() && (id == 0u || reduced) &&
+                                      !data_done && d_ended && submitted == total_blocks &&
+                                      !push.active && io.mte_idle();
+        if (!s0_final_wait && !tight_tail_entry) {
             io.service();
             if (io.transport_error())
                 fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
@@ -2169,7 +2182,13 @@ struct Engine {
         const bool can_reduce = workers == 1u || id >= g.send ||
                                 (id > 0u && (ready_posted || early_send_tail_pre) && io.mte_idle());
         const bool batch = workers > 1u && can_reduce && reduce_ready && !reduced;
-        if (failed || worker_stopped(batch ? StopSite::reduce : StopSite::step)) {
+        const bool s0_fast_stop = s0_final_wait && ((s0_wait_steps++ & 7u) != 7u);
+        const bool step_stopped = s0_fast_stop
+            ? (io.local_stopped(true) ||
+               (workers > 1u && io.uses_aggregated_stop() &&
+                io.private_load_relaxed(p.any_error) == io.run.epoch))
+            : worker_stopped(batch ? StopSite::reduce : StopSite::step);
+        if (failed || step_stopped) {
             if (id == 0u && workers > 1u && io.uses_aggregated_stop() && !pool_stop_published) {
                 io.private_store(p.pool_stop, io.run.epoch);
                 pool_stop_published = true;
@@ -2224,7 +2243,44 @@ struct Engine {
                         if constexpr (requires { io.flush_unsignaled_cqe(); }) {
                             io.flush_unsignaled_cqe();
                         }
-                        io.poll_data_tail();
+                        const bool tight_tail_poll = fast_finish_enabled() && is_sentinel_reduce() &&
+                                                     io.supports_simt_batch() && (id == 0u || reduced);
+                        if (tight_tail_poll) {
+                            const uint32_t slots_now = io.run.shape.num_block_slots;
+                            for (uint32_t tspin = 0u; tspin < 64u && !io.drained(); ++tspin) {
+                                io.poll_data_tail();
+                                if (io.transport_error() || io.drained()) break;
+                                if (id == 0u && !releases_done && total_blocks <= slots_now &&
+                                    io.load_relaxed(io.run.regions.g_end) == io.run.epoch) {
+                                    io.acquire_barrier();
+                                    if (slots_now) {
+                                        const uint32_t q = total_blocks / slots_now;
+                                        const uint32_t r = total_blocks % slots_now;
+                                        if constexpr (requires { io.bulk_store_block_free(0u, 0u, 0u); }) {
+                                            io.bulk_store_block_free(slots_now, q, r);
+                                        } else {
+                                            for (uint32_t s = 0u; s < slots_now; ++s) {
+                                                io.store_relaxed(io.run.regions.block_free, s, q + (s < r ? 1u : 0u));
+                                            }
+                                        }
+                                        final_free = slots_now;
+                                    }
+                                    final_blocks = total_blocks;
+                                    releases_done = true;
+                                }
+                                if ((tspin & 15u) == 15u &&
+                                    (io.local_stopped() ||
+                                     (workers > 1u && io.uses_aggregated_stop() &&
+                                      io.private_load_relaxed(p.any_error) == io.run.epoch))) {
+                                    break;
+                                }
+                                if constexpr (requires { io.fast_send_backoff(); }) {
+                                    io.fast_send_backoff();
+                                }
+                            }
+                        } else {
+                            io.poll_data_tail();
+                        }
                     }
                     if (io.transport_error())
                         fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());

@@ -165,8 +165,8 @@ struct Full5Options {
     uint32_t split32 = 0u;                     // 1: fuse 32-core Dispatch (16TX+16RX) + Combine (16Send+16Reduce) on AIV 32..63
     uint32_t rank_cq = 0u;                     // split32 Phase0->Phase1 rank_cq barrier (0=per_qp, 1=rank_cq)
     uint32_t shared_fixpipe_atomic = 1u;       // 1: Step C1 SharedGMM2 Fixpipe direct BF16 atomic-add to output_y (when F==1 BF16 !RMS)
-    uint32_t early_w_reduce = 0u;              // 1: Step B1 wake borrowed Pool W helpers at routed_tail_ready (~30 us before g_end)
-    uint32_t send_early_reduce = 0u;           // 1: Step B2 let S1..S15 enter Reduce before tail URMA CQE drain (per-token poll)
+    uint32_t early_w_reduce = 1u;              // 1: Step B1 wake borrowed Pool W helpers at routed_tail_ready (~30 us before g_end)
+    uint32_t send_early_reduce = 1u;           // 1: Step B2 let S1..S15 enter Reduce before tail URMA CQE drain (per-token poll)
 
     uint32_t nnodes = 1u;
     uint32_t node_rank = 0u;

@@ -113,6 +113,17 @@ inline constexpr uint32_t kFlagEarlyPoolWReduce = 1u << 14;
 // and draining local MTE, polling URMA tail CQEs per token (~1 us) so data_done
 // publishes with zero lag while hiding tail CQE wait behind Reduce work.
 inline constexpr uint32_t kFlagCombineSendEarlyReduce = 1u << 15;
+// (RunConfig::flags bits 16..25 are owned by weights/config.hpp kFlagWeightsRotate*.)
+// Optional RunConfig::flags bit 26 (Opt 1): immediately flush PIPE_FIX & publish
+// done_seq on the final Routed GMM2 -> SharedGMM2 handoff in SPSC-1W mode so
+// Combine sees g_done[s] ~4-6 us earlier without waiting for SharedGMM2's early_flush_k.
+inline constexpr uint32_t kFlagGmmTailFlushOnShared = 1u << 26;
+// Optional RunConfig::flags bit 27: enable Combine full-epoch d_end 76 KiB UB
+// WQE prebuild + single-signal gd_only OOO scan (bounded by kCombineMaxUBBytes = 220 KiB).
+inline constexpr uint32_t kFlagCombinePrebuildWqe = 1u << 27;
+// Optional RunConfig::flags bit 28: in Combine sentinel mode, emit Dispatch-style
+// RO (0x01) + 0-SO / 0-CQE unsignaled data WQEs + merged tail 0x2D fencing NOP CQE.
+inline constexpr uint32_t kFlagCombineRoUnsignaledWqe = 1u << 28;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS
 #define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 16u

@@ -478,7 +478,7 @@ struct Engine {
 
         uint64_t ready_mask[2]{};
         bool any_bad = false;
-        const bool fast_scan = blocks_cached && ((io.run.reserved & 1024u) != 0u);
+        const bool fast_scan = blocks_cached && ((io.run.flags & kFlagCombinePrebuildWqe) != 0u);
         bool probed = false;
         if constexpr (requires {
             io.probe_ooo_ready(0u, 0u, 0u, 0u, ooo_mask, ready_mask, any_bad, false);
@@ -846,7 +846,7 @@ struct Engine {
                 PreparedBlock batch[kRowBatchBlocks];
                 uint32_t count = 0u;
                 bool ooo_clean = false;
-                const bool use_fast_ooo = blocks_cached && ((io.run.reserved & 1024u) != 0u) &&
+                const bool use_fast_ooo = blocks_cached && ((io.run.flags & kFlagCombinePrebuildWqe) != 0u) &&
                                           io.supports_simt_batch();
                 if (!use_fast_ooo && next_block >= high_water) {
                     // When SIMT OOO is available, peek g_done[next_block] in 1
@@ -949,7 +949,7 @@ struct Engine {
                             mark_submitted(b);
                         }
                         rows_since_stop += total_rows;
-                        const bool fast_scan = blocks_cached && ((io.run.reserved & 1024u) != 0u);
+                        const bool fast_scan = blocks_cached && ((io.run.flags & kFlagCombinePrebuildWqe) != 0u);
                         const bool need_poll = window
                             ? (submitted % kPollEveryBlocks == 0u)
                             : (!fast_scan || pending_count >= 16u);

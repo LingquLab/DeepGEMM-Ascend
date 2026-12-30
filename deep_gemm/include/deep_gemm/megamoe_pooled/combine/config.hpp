@@ -423,10 +423,17 @@ inline constexpr uint32_t kSimtWqeOutOffset = 4736u;
 inline constexpr uint32_t kSimtWorkspaceBytes = kSimtWqeOutOffset + kSimtMaxRows * 64u;
 inline constexpr uint32_t kMeshRowCacheBytes = kRowBatchBlocks * static_cast<uint32_t>(kRowSlotBytes);
 inline constexpr uint32_t kMeshWqeOutBytes = kSimtMaxRows * 64u;
-// Full-epoch d_end UB WQE template cache (allocated only when free UB fits):
-// 1024 CLOS WQEs (64 KiB) + 448 FullMesh WQEs (28 KiB) + 256 MTE jobs (4 KiB) = 96 KiB.
-inline constexpr uint32_t kPrebuildMaxClosWqes = 1024u;
-inline constexpr uint32_t kPrebuildMaxMeshWqes = 448u;
+// Ascend 950DT (dav-3510) SIMT-hybrid kernels (kernelVfType=4) cap total
+// SIMT + dynamic UB at 224 KiB (229,376 B); keep Combine Send/Reduce UB within
+// 220 KiB (225,280 B) to leave 4 KiB headroom for static SIMT shareMem across
+// plain/light/full/profiled builds (prevents runtime EE1017 / ACL 507015).
+inline constexpr uint32_t kCombineMaxUBBytes = 220u * 1024u;
+
+// Full-epoch d_end UB WQE template cache (allocated only when <= kCombineMaxUBBytes):
+// 768 CLOS WQEs (48 KiB) + 384 FullMesh WQEs (24 KiB) + 256 MTE jobs (4 KiB) = 76 KiB.
+// H=5120, R=64: 211,584 B (206.6 KiB <= 220 KiB); H=5120, R=256: 223,872 B (218.6 KiB <= 220 KiB).
+inline constexpr uint32_t kPrebuildMaxClosWqes = 768u;
+inline constexpr uint32_t kPrebuildMaxMeshWqes = 384u;
 inline constexpr uint32_t kPrebuildMaxMteJobs = 256u;
 inline constexpr uint32_t kPrebuildClosBytes = kPrebuildMaxClosWqes * 64u;
 inline constexpr uint32_t kPrebuildMeshBytes = kPrebuildMaxMeshWqes * 64u;
@@ -477,7 +484,8 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
                     p.used += kMeshRowCacheBytes;
                     p.mesh_wqe_out = p.used;
                     p.used += kMeshWqeOutBytes;
-                    if (kPrebuildArenaBytes <= UBSizeBytes - p.used) {
+                    if (p.used <= kCombineMaxUBBytes &&
+                        kPrebuildArenaBytes <= kCombineMaxUBBytes - p.used) {
                         p.prebuild_clos = p.used;
                         p.used += kPrebuildClosBytes;
                         p.prebuild_mesh = p.used;
@@ -514,12 +522,6 @@ __aicore__ inline PeerTable peer_table(const RunConfig& run) {
     if (n <= 1u || !send_ub_plan(run.shape.hidden, run.shape.num_ranks).peers) return {};
     return {groups(n, run.flags).send, run.shape.num_ranks};
 }
-
-// Ascend 950DT (dav-3510) SIMT-hybrid kernels (kernelVfType=4) cap total
-// SIMT + dynamic UB at 224 KiB (229,376 B); keep Combine Reduce UB within
-// 220 KiB (225,280 B) to leave 4 KiB headroom for static SIMT shareMem across
-// plain/light/full/profiled builds (prevents runtime EE1017 / ACL 107000).
-inline constexpr uint32_t kCombineMaxUBBytes = 220u * 1024u;
 
 __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
                                  uint32_t forced_q = 0u) {

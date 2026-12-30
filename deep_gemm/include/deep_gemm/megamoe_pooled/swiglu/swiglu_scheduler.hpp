@@ -12,6 +12,7 @@
 #include <cstdint>
 
 #include <deep_gemm/megamoe_pooled/common.hpp>
+#include <deep_gemm/megamoe_pooled/wsg_unified_scheduler.hpp>
 
 namespace deep_gemm::megamoe_pooled::swiglu {
 
@@ -287,6 +288,83 @@ __aicore__ inline bool run_swiglu_pool_impl(
     // (runs across all pool_size workers even if some workers are inactive for small B).
     if (!emit_early_shared_blocks<MemOps, kEnableTrace>(run, local_id, pool_size, trace)) {
         return false;
+    }
+
+    // Unified 1-AIV SIMT Scheduler consumer fast path (kFlagUnifiedWsgSimtSched):
+    // Pops 1-word 64-bit (slot, gen, valid, slice_a, kind) tasks from g_private s_ring[local_id],
+    // overlaps s_done_seq retirement behind the next slice via SwigluTileEngine's deferred publish,
+    // and eliminates PlanReady/BlockDesc/GUReady/ActReady/DEnd/s_private polling & atomics.
+    if (unified_wsg_eligible(run) && local_id < kUnifiedMaxS) {
+        auto* const my_ring = unified_line_u64(
+            run.workspace_base, run.regions.g_private, kUnifiedSRingLine + local_id);
+        auto* const my_done = unified_line_u32(
+            run.workspace_base, run.regions.g_private, kUnifiedSDoneLine + local_id);
+        auto* const shutdown_sig = unified_line_u32(
+            run.workspace_base, run.regions.g_private, kUnifiedShutdownLine);
+        auto* const local_stop_sig = signal_ptr(run.workspace_base, run.regions.local_stop, 0u);
+
+        auto flush_engine_pending_u = [&]() __aicore__ {
+            if constexpr (requires { compute_slice.flush_pending(); }) {
+                compute_slice.flush_pending();
+            }
+        };
+        auto finalize_engine_u = [&]() __aicore__ {
+            if constexpr (requires { compute_slice.finalize(); }) {
+                compute_slice.finalize();
+            } else {
+                flush_engine_pending_u();
+            }
+        };
+
+        uint32_t next_seq = 1u;
+        uint32_t empty_spins = 0u;
+        while (true) {
+            const uint32_t ridx = (next_seq - 1u) & kUnifiedRingMask;
+            const uint32_t exp_ep = unified_epoch8(next_seq);
+            const uint64_t word = MemOps::load64(&my_ring[ridx]);
+            if (static_cast<uint32_t>(word >> 56u) != exp_ep) {
+                flush_engine_pending_u();
+                ++empty_spins;
+                if ((empty_spins & 15u) == 15u) {
+                    const uint32_t shut = MemOps::load32(shutdown_sig);
+                    if (shut == 2u || MemOps::load32(local_stop_sig) == ep) {
+                        finalize_engine_u();
+                        return false;
+                    }
+                    if (shut == 1u) {
+                        const uint64_t recheck = MemOps::load64(&my_ring[ridx]);
+                        if (static_cast<uint32_t>(recheck >> 56u) != exp_ep) break;
+                    }
+                }
+                MemOps::backoff(empty_spins < 32u ? 4u : 8u);
+                continue;
+            }
+            empty_spins = 0u;
+
+            UnifiedSTask st{};
+            unified_unpack_s_u64(word, st);
+            if (st.shutdown) break;
+
+            if (MemOps::load32(local_stop_sig) == ep || MemOps::load32(shutdown_sig) == 2u) {
+                finalize_engine_u();
+                return false;
+            }
+
+            const uint32_t b = (st.gen > 0u ? (st.gen - 1u) * B : 0u) + st.slot;
+            if constexpr (requires {
+                compute_slice.run_slice_with_sig(run, b, st.slot, st.gen, st.kind, st.valid, st.slice_a, my_done, next_seq);
+            }) {
+                compute_slice.run_slice_with_sig(
+                    run, b, st.slot, st.gen, st.kind, st.valid, st.slice_a, my_done, next_seq);
+            } else {
+                compute_slice(run, b, st.slot, st.gen, st.kind, st.valid, st.slice_a);
+                MemOps::barrier_ddr();
+                MemOps::store32(my_done, next_seq);
+            }
+            ++next_seq;
+        }
+        finalize_engine_u();
+        return true;
     }
 
     // Optional Half-Domain a-split (kGmmOptSwigluHalfDomA = bit 28): binds Die 0 SwiGLU workers

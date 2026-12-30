@@ -410,15 +410,23 @@ struct SwigluTileEngine {
     bool row_raw_in_use = false;
     uint32_t global_tile = 0u;
     bool pending_act = false;
+    bool pending_atomic_act = false;
     __gm__ uint32_t* pending_act_ptr = nullptr;
     uint32_t pending_act_g = 0u;
+    uint64_t pace_next_due = 0ull;
 
     __aicore__ inline void flush_pending() {
         if (!pending_act) return;
         wait<PIPE_MTE3, PIPE_S>(kMte3Retire);
         wait<PIPE_MTE2, PIPE_S>(kMte2Retire);
-        release_signal_after_pipe_s(pending_act_ptr, pending_act_g);
+        if (pending_atomic_act) {
+            DeviceMemOps::barrier_ddr();
+            (void)DeviceMemOps::atomic_add32(pending_act_ptr, 1u);
+        } else {
+            release_signal_after_pipe_s(pending_act_ptr, pending_act_g);
+        }
         pending_act = false;
+        pending_atomic_act = false;
     }
 
     __aicore__ inline void finalize() {
@@ -440,7 +448,9 @@ struct SwigluTileEngine {
         const RunConfig& run,
         uint32_t b, uint32_t s, uint32_t g,
         uint32_t kind, uint32_t valid, uint32_t a,
-        Recorder* trace = nullptr
+        Recorder* trace = nullptr,
+        __gm__ uint32_t* override_sig_ptr = nullptr,
+        uint32_t override_sig_val = 0u
     ) {
         uint64_t t_slice0 = 0ull;
         if constexpr (kEnableTrace) {
@@ -465,16 +475,32 @@ struct SwigluTileEngine {
             ((run.reserved & 4194304u) != 0u)
                 ? asc_load_l2_cache_mode::NOTALLOC_DROP
                 : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        const uint32_t act_s = (run.act_ring_slots != 0u) ? (b % run.act_ring_slots) : s;
+        const uint64_t s_pace_period = static_cast<uint64_t>(run.s_pace_period_cyc);
+        const bool fast_act_done = (override_sig_ptr == nullptr) && ((run.w_pace_flags & 32u) != 0u);
+        const bool imm_sig_flush = ((run.w_pace_flags & 32u) != 0u);
 
         auto load_gu_tile = [&](uint32_t tile_idx, uint32_t stage_idx) __aicore__ {
             const uint32_t m0 = tile_idx * kTileM;
             const uint32_t tile_m = (valid - m0) < kTileM ? (valid - m0) : kTileM;
-            const uint64_t gu_off = gu_elem_offset(s, a, m0, 0u, a_max);
+            const uint64_t gu_off = gu_elem_offset(act_s, a, m0, 0u, a_max);
+            if (s_pace_period != 0ull) {
+                if (pace_next_due == 0ull) {
+                    pace_next_due = DeviceMemOps::now_cycle() +
+                        ((static_cast<uint64_t>(a) * 37ull + static_cast<uint64_t>(s) * 19ull) % s_pace_period);
+                }
+                while (DeviceMemOps::now_cycle() < pace_next_due) {}
+            }
             copy_gm_to_ub(ub_gu[stage_idx], gu_base + gu_off,
                           tile_m, kBlockN * sizeof(bfloat16_t),
                           kBlockN * sizeof(bfloat16_t), kBlockN * sizeof(bfloat16_t),
                           gu_l2_hint);
             notify<PIPE_MTE2, PIPE_V>(kGuFull, stage_idx);
+            if (s_pace_period != 0ull) {
+                pace_next_due += s_pace_period;
+                const uint64_t now = DeviceMemOps::now_cycle();
+                if (pace_next_due < now) pace_next_due = now;
+            }
         };
 
         // Issue Row MTE2 load (if needed) immediately followed by GU Tile 0 MTE2 load BEFORE
@@ -502,6 +528,9 @@ struct SwigluTileEngine {
         // tile 0's MTE3, so PIPE_V already has row_alpha + tile 0 queued (zero bubble between
         // Slice i's last tile and Slice i+1's tile 0) while ActReady[i] still publishes ASAP.
         const uint32_t st0 = global_tile & 1u;
+        if (s_pace_period != 0ull) {
+            flush_pending();
+        }
         if (global_tile >= kNumStages) {
             wait<PIPE_V, PIPE_MTE2>(kGuEmpty, st0);
         }
@@ -587,9 +616,9 @@ struct SwigluTileEngine {
             // Store X2 and SF2 for current tile on PIPE_MTE3 using MM-003 fixed Jmax strides.
             wait<PIPE_V, PIPE_MTE3>(kOutFull, st);
             auto* const dst_x2 = reinterpret_cast<__gm__ float8_e4m3_t*>(
-                x2_base + x2_byte_offset(s, m0, a, 0u, j_max));
+                x2_base + x2_byte_offset(act_s, m0, a, 0u, j_max));
             auto* const dst_sf = reinterpret_cast<__gm__ int16_t*>(
-                sf2_base + sf2_byte_offset(s, a, 0u, m0, j_max));
+                sf2_base + sf2_byte_offset(act_s, a, 0u, m0, j_max));
 
             copy_ub_to_gm(dst_x2, ub_x2[st], tile_m, kNumOutCols, j_max, kWriteThroughShare);
             copy_ub_to_gm(dst_sf, ub_sf[st], kNumSFPairs, tile_m,
@@ -610,10 +639,20 @@ struct SwigluTileEngine {
         // until the next slice has queued its GU Tile 0 + PIPE_V (or until scheduler flushes).
         notify<PIPE_MTE3, PIPE_S>(kMte3Retire);
         notify<PIPE_MTE2, PIPE_S>(kMte2Retire);
-        const uint64_t act_idx = act_ready_flat_idx(s, a, a_max);
-        pending_act_ptr = signal_ptr(run.workspace_base, run.regions.act_ready, act_idx);
-        pending_act_g = g;
+        if (override_sig_ptr != nullptr) {
+            pending_act_ptr = override_sig_ptr;
+            pending_act_g = override_sig_val;
+            pending_atomic_act = false;
+        } else {
+            const uint64_t act_idx = act_ready_flat_idx(s, fast_act_done ? 0u : a, a_max);
+            pending_act_ptr = signal_ptr(run.workspace_base, run.regions.act_ready, act_idx);
+            pending_act_g = g;
+            pending_atomic_act = fast_act_done;
+        }
         pending_act = true;
+        if (imm_sig_flush) {
+            flush_pending();
+        }
 
         if constexpr (kEnableTrace) {
             flush_pending();
@@ -623,6 +662,15 @@ struct SwigluTileEngine {
                 trace->record(t_slice0, t_end, SwigluTraceKind::kSlice, b, a, valid);
             }
         }
+    }
+
+    __aicore__ inline void run_slice_with_sig(
+        const RunConfig& run,
+        uint32_t b, uint32_t s, uint32_t g,
+        uint32_t kind, uint32_t valid, uint32_t a,
+        __gm__ uint32_t* override_sig_ptr, uint32_t override_sig_val
+    ) {
+        run_slice<false, void>(run, b, s, g, kind, valid, a, nullptr, override_sig_ptr, override_sig_val);
     }
 
     __aicore__ inline void operator()(

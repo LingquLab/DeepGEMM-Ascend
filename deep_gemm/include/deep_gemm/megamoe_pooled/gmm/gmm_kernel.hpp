@@ -232,7 +232,9 @@ public:
         const uint64_t t0 = trace_.now();
         asc_sync_wait(PIPE_FIX, PIPE_S, pending_fix_.evt);
         asc_sync_data_barrier(DSB_DDR);
-        asc_store_dev(pending_fix_.sig_ptr, pending_fix_.value);
+        if (pending_fix_.sig_ptr != nullptr) {
+            asc_store_dev(pending_fix_.sig_ptr, pending_fix_.value);
+        }
         if (pending_fix_.done_sig != nullptr) {
             if (pending_fix_.done_val != 0u) {
                 // Atomic-free SPSC retirement store (bit 25 / bit 27): line 234 DSB_DDR already
@@ -326,6 +328,7 @@ public:
         const __gm__ int16_t* x_sf_base = nullptr;
         uint32_t x_row_stride = 0u;
         uint32_t x_sf_stride = 0u;
+        const uint32_t act_s = (cfg.act_ring_slots != 0u) ? (task.b % cfg.act_ring_slots) : task.slot;
         if (is_linear1) {
             if (is_shared) {
                 // MM-012: Shared GMM1 reads read-only Run.input_x / input_x_sf zero-copy
@@ -344,9 +347,9 @@ public:
         } else {
             // MM-003: X2 & SF2 always use physical stride Jmax even for routed blocks
             x_base = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x2,
-                                               x2_byte_offset(task.slot, 0u, 0u, 0u, Jmax));
+                                               x2_byte_offset(act_s, 0u, 0u, 0u, Jmax));
             x_sf_base = region_ptr<const int16_t>(cfg.workspace_base, cfg.regions.sf2,
-                                                  sf2_byte_offset(task.slot, 0u, 0u, 0u, Jmax));
+                                                  sf2_byte_offset(act_s, 0u, 0u, 0u, Jmax));
             x_row_stride = Jmax;
             x_sf_stride = kBlockM;  // Major::MN: [Jmax/64, 128] of int16_t
         }
@@ -392,10 +395,14 @@ public:
         if (is_linear1) {
             out_dst = region_ptr<bfloat16_t>(
                 cfg.workspace_base, cfg.regions.gu,
-                gu_elem_offset(task.slot, task.n_tile, 0u, 0u, Amax) * sizeof(bfloat16_t));
+                gu_elem_offset(act_s, task.n_tile, 0u, 0u, Amax) * sizeof(bfloat16_t));
             out_stride_elems = kBlockN;
-            ready_sig = signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
-                                   gu_ready_flat_idx(task.slot, task.n_tile, Amax));
+            // Unified 1-AIV W+S+G scheduler enqueues SwiGLU slices directly upon observing g_done_seq,
+            // eliminating all internal GUReady GM stores.
+            ready_sig = ((cfg.flags & kFlagUnifiedWsgSimtSched) != 0u)
+                            ? nullptr
+                            : signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
+                                         gu_ready_flat_idx(task.slot, task.n_tile, Amax));
         } else {
             out_dst = region_ptr<bfloat16_t>(
                 cfg.workspace_base, cfg.regions.z,
@@ -460,6 +467,17 @@ public:
         if (want_req_k < early_flush_k) want_req_k = early_flush_k;
         if (want_req_k > last_k) want_req_k = last_k;
 
+        // Unified W+S+G scheduler (kAllActReady) or w_pace_flags bit 5 (block_act_done)
+        // only stages GMM2 once all SwiGLU slices of the block retired, replacing 9 ActReady
+        // GM loads + 9 mid-K DSB_DDRs with 1 DSB_DDR.
+        const bool skip_act_ready_poll =
+            (!is_linear1) &&
+            (((task.flags & static_cast<uint32_t>(GmmTaskFlags::kAllActReady)) != 0u) ||
+             ((cfg.w_pace_flags & 32u) != 0u));
+        if (skip_act_ready_poll) {
+            asc_sync_data_barrier(DSB_DDR);
+        }
+
         // Deterministic ascending K-block loop
         for (uint32_t k_idx = 0u; k_idx < num_k; k_idx += kBlockK) {
             const uint32_t valid_k = (k_idx + kBlockK <= num_k) ? kBlockK : (num_k - k_idx);
@@ -492,7 +510,7 @@ public:
             }
 
             // 2. For GMM2, wait on ActReady[s, k_block] == task.gen before reading X2/SF2
-            if (!is_linear1) {
+            if (!is_linear1 && !skip_act_ready_poll) {
                 __gm__ uint32_t* act_sig = signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
                                                       act_ready_flat_idx(task.slot, k_block, Amax));
                 uint32_t obs = asc_load_dev(act_sig);
@@ -674,7 +692,13 @@ public:
             pending_fix_.evt = fev;
         } else {
             const uint64_t ft0 = trace_.now();
-            release_signal_after_fix(ready_sig, task.gen, static_cast<uint32_t>(fev));
+            if (ready_sig != nullptr) {
+                release_signal_after_fix(ready_sig, task.gen, static_cast<uint32_t>(fev));
+            } else {
+                asc_sync_notify(PIPE_FIX, PIPE_S, fev);
+                asc_sync_wait(PIPE_FIX, PIPE_S, fev);
+                asc_sync_data_barrier(DSB_DDR);
+            }
             trace_.record(ft0, trace_.now(), GmmTraceKind::kFixSync,
                           task.slot, task.n_tile, task.expert);
         }

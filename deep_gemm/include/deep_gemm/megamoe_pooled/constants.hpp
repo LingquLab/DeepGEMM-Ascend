@@ -94,6 +94,10 @@ inline constexpr uint32_t kFlagSwigluEmitEarlyShared = 1u << 6;
 // barrier_5 completes (all Dispatch SQ/CQ drained), cores [0, kFusedCombineSendWorkers) enter
 // Combine Send (reusing drained QPs) and remaining cores enter Combine Reduce.
 inline constexpr uint32_t kFlagFusedDispatchCombine32 = 1u << 7;
+// Optional RunConfig::flags bit 8: unify task scheduling for W (16 AIV) + S (15 AIV) + G (32 AIC)
+// onto the single borrowed GMM dispatcher AIV via a persistent 1-warp (32-lane) SIMT scheduler
+// with UB SRAM state and 1-word 64-bit SPSC rings inside g_private (zero ABI breakage).
+inline constexpr uint32_t kFlagUnifiedWsgSimtSched = 1u << 8;
 // Optional RunConfig::flags bit 12: in fused split32 mode, reuse Dispatch's
 // 7 drained intra-node TileXR FullMesh QPs (domain + 1000, owned 1:1 by
 // Combine Send workers 8..14) for intra-node Combine traffic instead of MTE

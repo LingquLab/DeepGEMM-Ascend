@@ -275,14 +275,14 @@ struct Observer : c::DeviceIO {
         const auto t0 = now();
         if (!sending) { mark(first_send, t0); sending = true; }
         uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u, mesh_count = 0u;
-        bool did_defer = false;
+        bool did_defer = false, clos_cqe = true, mesh_cqe = true;
         if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
                                           block_goals, defer_mte, did_defer,
-                                          &mesh_count, mesh_goals))
+                                          &mesh_count, mesh_goals, &clos_cqe, &mesh_cqe))
             return false;
         const uint32_t rows_sent = urma_count + mte_count + mesh_count;
         send_rows += rows_sent;
-        Base::flush_simt_pair(urma_count, mesh_count);
+        Base::flush_simt_pair(urma_count, mesh_count, clos_cqe, mesh_cqe);
         if (mte_count && !did_defer) Base::submit_simt_mte(mte_count);
         if (wt != nullptr) {
             bool any_shared = false;
@@ -631,15 +631,15 @@ struct Observer : c::DeviceIO {
         if (!sent) { mark(first_send, start); sent = true; }
         if (Base::data.staged) flush_data(1u);
         uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u, mesh_count = 0u;
-        bool did_defer = false;
+        bool did_defer = false, clos_cqe = true, mesh_cqe = true;
         if (!Base::run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
                                           block_goals, defer_mte, did_defer,
-                                          &mesh_count, mesh_goals))
+                                          &mesh_count, mesh_goals, &clos_cqe, &mesh_cqe))
             return false;
         send_rows += urma_count + mte_count + mesh_count;
         {
             const uint32_t before = Base::data.committed;
-            Base::flush_simt_pair(urma_count, mesh_count);
+            Base::flush_simt_pair(urma_count, mesh_count, clos_cqe, mesh_cqe);
             if (urma_count) record_commit(before);
         }
         const auto after_urma = now();

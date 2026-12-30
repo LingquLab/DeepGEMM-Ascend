@@ -660,6 +660,11 @@ struct Engine {
             return;
         }
         const auto reason = push_burst(slots, limit);
+        if (reason == DrainReason::tail) {
+            if constexpr (requires { io.flush_unsignaled_cqe(); }) {
+                io.flush_unsignaled_cqe();
+            }
+        }
         const bool live = !io.mte_idle();
         if (live) io.drain_mte(reason);
         if (reason == DrainReason::abort) return;
@@ -700,7 +705,12 @@ struct Engine {
             return false;
         }
         if (!data_done) {
-            if (!io.drained()) io.poll_data_tail();
+            if (!io.drained()) {
+                if constexpr (requires { io.flush_unsignaled_cqe(); }) {
+                    io.flush_unsignaled_cqe();
+                }
+                io.poll_data_tail();
+            }
             if (io.transport_error()) {
                 fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
                 return false;
@@ -1955,6 +1965,9 @@ struct Engine {
             prefetch_primed = false;
             io.finish_reduce();
             if (!io.mte_idle()) io.drain_mte(DrainReason::abort);
+            if constexpr (requires { io.flush_unsignaled_cqe(); }) {
+                io.flush_unsignaled_cqe();
+            }
             const bool ended = check_d_end();
             if (id == 0u && ended) {
                 if (abort_peer < io.run.shape.num_ranks) {
@@ -1995,7 +2008,12 @@ struct Engine {
                                    !push.active && io.mte_idle();
             if (!data_done) {
                 if (tail_wait) {
-                    if (!io.drained()) io.poll_data_tail();
+                    if (!io.drained()) {
+                        if constexpr (requires { io.flush_unsignaled_cqe(); }) {
+                            io.flush_unsignaled_cqe();
+                        }
+                        io.poll_data_tail();
+                    }
                     if (io.transport_error())
                         fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
                     else retire(step_stop_clean);

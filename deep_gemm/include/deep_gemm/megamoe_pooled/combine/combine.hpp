@@ -595,13 +595,18 @@ struct DeviceIO {
         return supports_simt_batch() && mte_ops.ub.prebuild_clos != 0u &&
                ((run.reserved & 1024u) != 0u);
     }
+    __aicore__ bool ro_unsignaled_mode() const {
+        return uses_sentinel_reduce() && ((run.reserved & 33554432u) != 0u);
+    }
 
     __aicore__ bool run_simt_prepare_batch(const PreparedBlock* batch, uint32_t count,
                                            uint32_t& total_rows, uint32_t& urma_count,
                                            uint32_t& mte_count, uint32_t* block_goals,
                                            bool defer_mte, bool& did_defer,
                                            uint32_t* mesh_count_out = nullptr,
-                                           uint32_t* mesh_goals = nullptr) {
+                                           uint32_t* mesh_goals = nullptr,
+                                           bool* clos_cqe_out = nullptr,
+                                           bool* mesh_cqe_out = nullptr) {
         did_defer = false;
         if (mesh_count_out) *mesh_count_out = 0u;
         if (!async_mte || !peers || !data.sq || data.error || !mte_ops.ub.simt ||
@@ -659,7 +664,15 @@ struct DeviceIO {
         hdr->block_count = count;
         hdr->total_rows = total_rows;
         hdr->start_head = data.head;
-        hdr->uniform16 = uniform16 ? 1u : 0u;
+        const bool ro_mode = ro_unsignaled_mode();
+        const bool clos_cqe = !ro_mode || !defer_mte || data.need_mid_cqe(total_rows);
+        const bool mesh_cqe = !ro_mode || !defer_mte || (run_mesh && mesh.need_mid_cqe(kSimtMaxRows));
+        if (clos_cqe_out) *clos_cqe_out = clos_cqe;
+        if (mesh_cqe_out) *mesh_cqe_out = mesh_cqe;
+        hdr->uniform16 = (uniform16 ? 1u : 0u) |
+                         (ro_mode ? 4u : 0u) |
+                         (clos_cqe ? 0u : 8u) |
+                         (mesh_cqe ? 0u : 16u);
         hdr->bad_flag = 0u;
         hdr->shared_atomic_y = atomic_y ? 1u : 0u;
         hdr->mesh_overflow = 0u;
@@ -756,15 +769,31 @@ struct DeviceIO {
         asc_sync_data_barrier(DSB_DDR);
     }
 
-    __aicore__ void ring_staged_simt_pair(uint32_t urma_count, uint32_t mesh_count) {
-        if (urma_count) data.ring_staged_external(urma_count);
-        if (mesh_count) mesh.ring_staged_external(mesh_count);
+    __aicore__ void ring_staged_simt_pair(uint32_t urma_count, uint32_t mesh_count,
+                                          bool clos_cqe = true, bool mesh_cqe = true) {
+        if (urma_count) data.ring_staged_external(urma_count, clos_cqe);
+        if (mesh_count) mesh.ring_staged_external(mesh_count, mesh_cqe);
     }
 
-    __aicore__ void flush_simt_pair(uint32_t urma_count, uint32_t mesh_count) {
+    __aicore__ void flush_simt_pair(uint32_t urma_count, uint32_t mesh_count,
+                                    bool clos_cqe = true, bool mesh_cqe = true) {
         if (!urma_count && !mesh_count) return;
         stage_simt_pair_to_sq(urma_count, mesh_count);
-        ring_staged_simt_pair(urma_count, mesh_count);
+        ring_staged_simt_pair(urma_count, mesh_count, clos_cqe, mesh_cqe);
+    }
+
+    __aicore__ void flush_unsignaled_cqe() {
+        const bool need_d = data.has_unsignaled();
+        const bool need_m = has_fullmesh() && mesh.has_unsignaled();
+        if (!need_d && !need_m) return;
+        ensure_mte3_non_atomic();
+        const bool staged_d = need_d && data.stage_cqe_nop_mte3();
+        const bool staged_m = need_m && mesh.stage_cqe_nop_mte3();
+        if (!staged_d && !staged_m) return;
+        fence<PIPE_MTE3, PIPE_S>(6u);
+        asc_sync_data_barrier(DSB_DDR);
+        if (staged_d) data.ring_staged_external(1u, true);
+        if (staged_m) mesh.ring_staged_external(1u, true);
     }
 
     // Build WQE templates for a chunk of up to kRowBatchBlocks Routed blocks
@@ -924,6 +953,9 @@ struct DeviceIO {
 
         const uint32_t base_issued = static_cast<uint32_t>(data.issued);
         const uint32_t mesh_base_issued = fm ? static_cast<uint32_t>(mesh.issued) : 0u;
+        const bool ro_mode = ro_unsignaled_mode();
+        const bool clos_cqe = !ro_mode || !defer_mte || data.need_mid_cqe(clos_total);
+        const bool mesh_cqe = !ro_mode || !defer_mte || (fm && mesh.need_mid_cqe(mesh_total));
         if (clos_total || mesh_total) {
             auto* ph = prebuild_pack_header();
             ph->block_count = count;
@@ -931,6 +963,12 @@ struct DeviceIO {
             ph->mesh_total = mesh_total;
             ph->clos_start_head = data.head;
             ph->mesh_start_head = fm ? mesh.head : 0u;
+            ph->clos_base_flag = ro_mode ? Queue::kRelaxOrderFlag : 0u;
+            ph->clos_last_flag = clos_cqe ? TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION
+                                          : Queue::kRelaxOrderFlag;
+            ph->mesh_base_flag = ro_mode ? Queue::kRelaxOrderFlag : 0u;
+            ph->mesh_last_flag = mesh_cqe ? TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION
+                                          : Queue::kRelaxOrderFlag;
             uint32_t cp = 0u, mp = 0u;
             ph->clos_prefix[0] = 0u;
             ph->mesh_prefix[0] = 0u;
@@ -951,7 +989,7 @@ struct DeviceIO {
                 ph, prebuild_clos_buf(), prebuild_mesh_buf(),
                 simt_wqe_out(), simt_mesh_wqe_out());
             fence<PIPE_V, PIPE_MTE3>(6u);
-            flush_simt_pair(clos_total, mesh_total);
+            flush_simt_pair(clos_total, mesh_total, clos_cqe, mesh_cqe);
         } else {
             for (uint32_t k = 0u; k < count; ++k) {
                 block_goals[k] = 0u;
@@ -998,14 +1036,14 @@ struct DeviceIO {
                                         uint32_t* block_goals, bool defer_mte = false,
                                         uint32_t* mesh_goals = nullptr) {
         uint32_t total_rows = 0u, urma_count = 0u, mte_count = 0u, mesh_count = 0u;
-        bool did_defer = false;
+        bool did_defer = false, clos_cqe = true, mesh_cqe = true;
         if (!run_simt_prepare_batch(batch, count, total_rows, urma_count, mte_count,
                                     block_goals, defer_mte, did_defer,
-                                    &mesh_count, mesh_goals))
+                                    &mesh_count, mesh_goals, &clos_cqe, &mesh_cqe))
             return false;
         // Opt 2: Flush CLOS + dedicated FullMesh WQEs via a single shared
         // PIPE_MTE3 -> PIPE_S + DSB_DDR before emitting local MTE copies.
-        flush_simt_pair(urma_count, mesh_count);
+        flush_simt_pair(urma_count, mesh_count, clos_cqe, mesh_cqe);
         if (mte_count && !did_defer) submit_simt_mte(mte_count);
         return true;
     }

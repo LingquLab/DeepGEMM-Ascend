@@ -32,11 +32,14 @@ struct Queue {
                   offsetof(TileXR::UDMASgeCtx, tokenId) == 4 && offsetof(TileXR::UDMASgeCtx, va) == 8);
     static_assert(sizeof(TileXR::UDMASqeCtx) == sizeof(CachedPeer::header));
     static_assert(sizeof(TileXR::UDMASqeCtx) + sizeof(TileXR::UDMASgeCtx) == kWqeBytes);
+    static constexpr uint32_t kRelaxOrderFlag = 0x01u;
+    static constexpr uint32_t kFencingNopCqeFlag =
+        TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION | 0x0du;  // hardware-validated Dispatch fencing NOP CQE
     __gm__ TileXR::UDMAInfo* info = nullptr;
     __gm__ TileXR::UDMAWQCtx* sq = nullptr;
     __gm__ TileXR::UDMACQCtx* cq = nullptr;
     __ubuf__ uint8_t* scratch;
-    uint32_t head = 0, committed = 0, tail = 0, cq_tail = 0, posted_cq = 0, staged = 0;
+    uint32_t head = 0, committed = 0, last_cqe_head = 0, tail = 0, cq_tail = 0, posted_cq = 0, staged = 0;
     uint32_t error = 0, qp = 0, domain = 0, device = 0, physical_sq = 0, physical_cq = 0;
     uint64_t issued = 0, retired = 0;
 
@@ -72,7 +75,7 @@ struct Queue {
             error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
         }
         TileXR::UDMADeviceQueueState mem;
-        head = committed = mem.Load(sq->headAddr);
+        head = committed = last_cqe_head = mem.Load(sq->headAddr);
         tail = mem.Load(sq->tailAddr);
         cq_tail = posted_cq = mem.Load(cq->tailAddr);
         if (head != tail) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
@@ -104,13 +107,20 @@ struct Queue {
         mem.Store(sq->wqeCntAddr, ++posted_cq);
         TileXR::UDMARingDoorbell(head, sq);
         committed = head;
+        last_cqe_head = head;
         staged = 0;
     }
 
     __aicore__ bool can_reserve_batch(uint32_t wqes, uint32_t batches) const {
         return sq && !error &&
-               (head - tail + wqes) < TileXR::TILEXR_UDMA_SQ_BB_COUNT &&
+               (head - tail + wqes + 1u) < TileXR::TILEXR_UDMA_SQ_BB_COUNT &&
                (posted_cq - cq_tail + batches) < TileXR::TILEXR_UDMA_CQ_DEPTH;
+    }
+
+    __aicore__ bool has_unsignaled() const { return sq && !error && head != last_cqe_head; }
+
+    __aicore__ bool need_mid_cqe(uint32_t add_rows) const {
+        return !sq || ((head - tail + add_rows) >= (TileXR::TILEXR_UDMA_SQ_BB_COUNT - kSimtMaxRows));
     }
 
     // Stage an externally built UB WQE slice into GM SQ via PIPE_MTE3 without
@@ -135,15 +145,41 @@ struct Queue {
         }
     }
 
-    __aicore__ void ring_staged_external(uint32_t rows) {
+    __aicore__ void ring_staged_external(uint32_t rows, bool emit_cqe = true) {
         if (!rows || error) return;
         head += rows;
         issued += rows;
+        if (emit_cqe) ++posted_cq;
         TileXR::UDMADeviceQueueState mem;
         mem.Store(sq->headAddr, head);
-        mem.Store(sq->wqeCntAddr, ++posted_cq);
+        mem.Store(sq->wqeCntAddr, posted_cq);
         TileXR::UDMARingDoorbell(head, sq);
         committed = head;
+        if (emit_cqe) last_cqe_head = head;
+    }
+
+    // Stage a single hardware-validated fencing NOP CQE (0x2D, matching Dispatch
+    // DispatchQueue::flush_cqe_nop) to retire all prior unsignaled RO WQEs.
+    __aicore__ bool stage_cqe_nop_mte3() {
+        if (error || !sq) return false;
+        if (staged) flush();
+        if (head == last_cqe_head) return false;
+        if ((head - tail) >= TileXR::TILEXR_UDMA_SQ_BB_COUNT - 1u ||
+            (posted_cq - cq_tail) >= TileXR::TILEXR_UDMA_CQ_DEPTH - 1u) {
+            return false;
+        }
+        TileXR::UDMAClearWqeScratch(scratch, kWqeBytes);
+        auto* sqe = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(scratch);
+        sqe->sqeBbIdx = head & (TileXR::TILEXR_UDMA_SQ_BB_COUNT - 1u);
+        sqe->opcode = 0x11u;  // UDMA_OPCODE_NOP
+        sqe->flag = kFencingNopCqeFlag;
+        sqe->owner = ((head & TileXR::TILEXR_UDMA_SQ_BB_COUNT) == 0u) ? 1u : 0u;
+        asc_sync_data_barrier(DSB_UB);
+        fence<PIPE_S, PIPE_MTE3>(6u);
+        const uint32_t start = committed % sq->depth;
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr + uint64_t{start} * kWqeBytes),
+            scratch, 1, kWqeBytes, static_cast<asc_store_l2_cache_mode>(12), kWqeBytes, kWqeBytes);
+        return true;
     }
 
     // Publish an externally built UB WQE slice (from SIMT VF) directly to GM SQ.
@@ -622,6 +658,8 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     const uint32_t start_head = header->start_head;
     const uint32_t uniform16 = header->uniform16 & 1u;
     const bool omit_flag = (header->uniform16 & 2u) != 0u;
+    const bool ro_all = (header->uniform16 & 4u) != 0u;
+    const bool omit_clos_cqe = (header->uniform16 & 8u) != 0u;
     const uint64_t z_base = header->z_base;
     const uint64_t z_bytes = header->z_bytes;
     const uint64_t self_return_base = header->self_return_base;
@@ -784,9 +822,14 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
             w[6] = (uint64_t{peer->local_token} << 32u) | row_bytes;
             w[7] = src;
             ++u;
-            if (!omit_flag && u == total_urma) {
-                reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
-                    TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+            if (!omit_flag) {
+                if (u == total_urma && !omit_clos_cqe) {
+                    reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
+                        TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+                } else if (ro_all) {
+                    reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
+                        Queue::kRelaxOrderFlag;
+                }
             }
         } else if (is_mte) {
             mte_jobs[m_pos].src = src;
@@ -847,6 +890,9 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_mesh_batch_v
     const uint64_t max_return_id = header->max_return_id;
 
     const auto* peer = peers + mesh_peer;
+    const bool mesh_ro_all = (header->uniform16 & 4u) != 0u;
+    const bool omit_mesh_cqe = (header->uniform16 & 16u) != 0u;
+    const bool mesh_omit_flag = (header->uniform16 & 2u) != 0u;
     constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
     constexpr uint64_t kPosMask = 0x8000ffffull;
     const uint64_t hdr0_base = peer->header[0] & ~kPosMask;
@@ -903,6 +949,10 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_mesh_batch_v
                     w[5] = peer_ret_base + offset;
                     w[6] = sge_w6;
                     w[7] = z_base + z_offset;
+                    if (mesh_ro_all && !mesh_omit_flag) {
+                        reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(
+                            mesh_wqe_out + idx * Queue::kWqeBytes)->flag = Queue::kRelaxOrderFlag;
+                    }
                 }
             }
             if (asc_ballot(local_bad)) { any_bad = true; break; }
@@ -922,7 +972,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_mesh_batch_v
         return;
     }
     if (lane == 0u) {
-        if (mesh_total && (header->uniform16 & 2u) == 0u) {
+        if (mesh_total && !mesh_omit_flag && !omit_mesh_cqe) {
             reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(
                 mesh_wqe_out + (mesh_total - 1u) * Queue::kWqeBytes)->flag =
                 TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
@@ -934,8 +984,8 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_mesh_batch_v
 
 // 192-thread (6-warp, 0 syncthreads, 0 GM loads) SIMT VF that packs up to
 // kRowBatchBlocks (12) prebuilt CLOS + FullMesh WQE slices from UB cache into
-// contiguous simt_wqe_out / simt_mesh_wqe_out, patching only w[0] (seq_head +
-// owner) and setting ORDERED_COMPLETION on the last WQE of each active queue.
+// contiguous simt_wqe_out / simt_mesh_wqe_out, patching w[0] (seq_head + owner)
+// and applying per-queue base/last SQE flags (0x01 RO / 0x22 SO|CQE).
 __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_pack_prebuilt_batch_vf(
     __ubuf__ const PrebuiltPackHeader* hdr,
     __ubuf__ const uint8_t* clos_cache,
@@ -962,10 +1012,8 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_pack_pre
         d[0] = (s[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
         d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
         d[4] = s[4]; d[5] = s[5]; d[6] = s[6]; d[7] = s[7];
-        if (tid + 1u == clos_total) {
-            reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(dst_bytes)->flag =
-                TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
-        }
+        const uint32_t f = (tid + 1u == clos_total) ? hdr->clos_last_flag : hdr->clos_base_flag;
+        if (f) reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(dst_bytes)->flag = f;
     }
 
     const uint32_t mesh_total = hdr->mesh_total;
@@ -984,10 +1032,8 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_pack_pre
         d[0] = (s[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
         d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
         d[4] = s[4]; d[5] = s[5]; d[6] = s[6]; d[7] = s[7];
-        if (tid + 1u == mesh_total) {
-            reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(dst_bytes)->flag =
-                TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
-        }
+        const uint32_t f = (tid + 1u == mesh_total) ? hdr->mesh_last_flag : hdr->mesh_base_flag;
+        if (f) reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(dst_bytes)->flag = f;
     }
 }
 #endif

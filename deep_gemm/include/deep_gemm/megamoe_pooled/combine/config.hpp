@@ -402,6 +402,7 @@ static_assert(sizeof(SimtBatchHeader) <= 640u);
 
 struct alignas(64) PrebuiltPackHeader {
     uint32_t block_count, clos_total, mesh_total, clos_start_head, mesh_start_head;
+    uint32_t clos_base_flag, clos_last_flag, mesh_base_flag, mesh_last_flag;
     uint32_t clos_src_off[kRowBatchBlocks];
     uint32_t clos_prefix[kRowBatchBlocks + 1u];
     uint32_t mesh_src_off[kRowBatchBlocks];

@@ -392,12 +392,30 @@ struct alignas(64) SimtBatchHeader {
     uint32_t row_prefix[kRowBatchBlocks + 1u];
     uint32_t bad_flag, urma_count, mte_count, shared_atomic_y;
     uint32_t block_urma_end[kRowBatchBlocks];
+    uint32_t block_mte_end[kRowBatchBlocks];
     uint32_t mesh_peer, mesh_start_head, mesh_count, mesh_overflow;
     uint32_t full_valid[kRowBatchBlocks];
     uint32_t mesh_ub_offset[kRowBatchBlocks];
     uint32_t block_mesh_end[kRowBatchBlocks];
 };
 static_assert(sizeof(SimtBatchHeader) <= 640u);
+
+struct alignas(64) PrebuiltPackHeader {
+    uint32_t block_count, clos_total, mesh_total, clos_start_head, mesh_start_head;
+    uint32_t clos_base_flag, clos_last_flag, mesh_base_flag, mesh_last_flag;
+    uint32_t clos_src_off[kRowBatchBlocks];
+    uint32_t clos_prefix[kRowBatchBlocks + 1u];
+    uint32_t mesh_src_off[kRowBatchBlocks];
+    uint32_t mesh_prefix[kRowBatchBlocks + 1u];
+};
+static_assert(sizeof(PrebuiltPackHeader) <= 640u);
+
+struct PrebuiltBlockMeta {
+    uint16_t clos_off, clos_cnt;
+    uint16_t mesh_off, mesh_cnt;
+    uint16_t mte_off, mte_cnt;
+    uint8_t valid;
+};
 
 inline constexpr uint32_t kSimtHeaderOffset = 0u;
 inline constexpr uint32_t kSimtScratchOffset = 640u;
@@ -406,14 +424,31 @@ inline constexpr uint32_t kSimtWqeOutOffset = 4736u;
 inline constexpr uint32_t kSimtWorkspaceBytes = kSimtWqeOutOffset + kSimtMaxRows * 64u;
 inline constexpr uint32_t kMeshRowCacheBytes = kRowBatchBlocks * static_cast<uint32_t>(kRowSlotBytes);
 inline constexpr uint32_t kMeshWqeOutBytes = kSimtMaxRows * 64u;
+// Ascend 950DT (dav-3510) SIMT-hybrid kernels (kernelVfType=4) cap total
+// SIMT + dynamic UB at 224 KiB (229,376 B); keep Combine Send/Reduce UB within
+// 220 KiB (225,280 B) to leave 4 KiB headroom for static SIMT shareMem across
+// plain/light/full/profiled builds (prevents runtime EE1017 / ACL 507015).
+inline constexpr uint32_t kCombineMaxUBBytes = 220u * 1024u;
+
+// Full-epoch d_end UB WQE template cache (allocated only when <= kCombineMaxUBBytes):
+// 768 CLOS WQEs (48 KiB) + 384 FullMesh WQEs (24 KiB) + 256 MTE jobs (4 KiB) = 76 KiB.
+// H=5120, R=64: 211,584 B (206.6 KiB <= 220 KiB); H=5120, R=256: 223,872 B (218.6 KiB <= 220 KiB).
+inline constexpr uint32_t kPrebuildMaxClosWqes = 768u;
+inline constexpr uint32_t kPrebuildMaxMeshWqes = 384u;
+inline constexpr uint32_t kPrebuildMaxMteJobs = 256u;
+inline constexpr uint32_t kPrebuildClosBytes = kPrebuildMaxClosWqes * 64u;
+inline constexpr uint32_t kPrebuildMeshBytes = kPrebuildMaxMeshWqes * 64u;
+inline constexpr uint32_t kPrebuildMteBytes = kPrebuildMaxMteJobs * sizeof(SimtMteJob);
+inline constexpr uint32_t kPrebuildArenaBytes = kPrebuildClosBytes + kPrebuildMeshBytes + kPrebuildMteBytes;
 static_assert(kSimtScratchOffset + (kSimtMaxRows + 48u) * sizeof(uint32_t) <= kSimtMteJobsOffset);
 static_assert(kSimtMteJobsOffset + kSimtMaxRows * sizeof(SimtMteJob) == kSimtWqeOutOffset);
 static_assert(kSimtWorkspaceBytes == 17024u && kSimtWorkspaceBytes % 64u == 0u);
 static_assert(kMeshRowCacheBytes % 64u == 0u && kMeshWqeOutBytes % 64u == 0u);
+static_assert(kPrebuildArenaBytes % 64u == 0u);
 
 struct SendUBPlan {
     uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, simt, deferred_mte;
-    uint32_t mesh_rows, mesh_wqe_out, used;
+    uint32_t mesh_rows, mesh_wqe_out, prebuild_clos, prebuild_mesh, prebuild_mte, used;
     bool ok;
 };
 __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
@@ -450,6 +485,15 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
                     p.used += kMeshRowCacheBytes;
                     p.mesh_wqe_out = p.used;
                     p.used += kMeshWqeOutBytes;
+                    if (p.used <= kCombineMaxUBBytes &&
+                        kPrebuildArenaBytes <= kCombineMaxUBBytes - p.used) {
+                        p.prebuild_clos = p.used;
+                        p.used += kPrebuildClosBytes;
+                        p.prebuild_mesh = p.used;
+                        p.used += kPrebuildMeshBytes;
+                        p.prebuild_mte = p.used;
+                        p.used += kPrebuildMteBytes;
+                    }
                 }
             }
         }
@@ -479,12 +523,6 @@ __aicore__ inline PeerTable peer_table(const RunConfig& run) {
     if (n <= 1u || !send_ub_plan(run.shape.hidden, run.shape.num_ranks).peers) return {};
     return {groups(n, run.flags).send, run.shape.num_ranks};
 }
-
-// Ascend 950DT (dav-3510) SIMT-hybrid kernels (kernelVfType=4) cap total
-// SIMT + dynamic UB at 224 KiB (229,376 B); keep Combine Reduce UB within
-// 220 KiB (225,280 B) to leave 4 KiB headroom for static SIMT shareMem across
-// plain/light/full/profiled builds (prevents runtime EE1017 / ACL 107000).
-inline constexpr uint32_t kCombineMaxUBBytes = 220u * 1024u;
 
 __aicore__ inline UBPlan ub_plan(const ShapeConfig& s, bool fp32, bool rms,
                                  uint32_t forced_q = 0u) {

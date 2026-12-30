@@ -32,11 +32,14 @@ struct Queue {
                   offsetof(TileXR::UDMASgeCtx, tokenId) == 4 && offsetof(TileXR::UDMASgeCtx, va) == 8);
     static_assert(sizeof(TileXR::UDMASqeCtx) == sizeof(CachedPeer::header));
     static_assert(sizeof(TileXR::UDMASqeCtx) + sizeof(TileXR::UDMASgeCtx) == kWqeBytes);
+    static constexpr uint32_t kRelaxOrderFlag = 0x01u;
+    static constexpr uint32_t kFencingNopCqeFlag =
+        TileXR::TILEXR_UDMA_SQE_FLAG_COMPLETION | 0x0du;  // hardware-validated Dispatch fencing NOP CQE
     __gm__ TileXR::UDMAInfo* info = nullptr;
     __gm__ TileXR::UDMAWQCtx* sq = nullptr;
     __gm__ TileXR::UDMACQCtx* cq = nullptr;
     __ubuf__ uint8_t* scratch;
-    uint32_t head = 0, committed = 0, tail = 0, cq_tail = 0, posted_cq = 0, staged = 0;
+    uint32_t head = 0, committed = 0, last_cqe_head = 0, tail = 0, cq_tail = 0, posted_cq = 0, staged = 0;
     uint32_t error = 0, qp = 0, domain = 0, device = 0, physical_sq = 0, physical_cq = 0;
     uint64_t issued = 0, retired = 0;
 
@@ -72,7 +75,7 @@ struct Queue {
             error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
         }
         TileXR::UDMADeviceQueueState mem;
-        head = committed = mem.Load(sq->headAddr);
+        head = committed = last_cqe_head = mem.Load(sq->headAddr);
         tail = mem.Load(sq->tailAddr);
         cq_tail = posted_cq = mem.Load(cq->tailAddr);
         if (head != tail) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
@@ -104,20 +107,25 @@ struct Queue {
         mem.Store(sq->wqeCntAddr, ++posted_cq);
         TileXR::UDMARingDoorbell(head, sq);
         committed = head;
+        last_cqe_head = head;
         staged = 0;
     }
 
     __aicore__ bool can_reserve_batch(uint32_t wqes, uint32_t batches) const {
         return sq && !error &&
-               (head - tail + wqes) < TileXR::TILEXR_UDMA_SQ_BB_COUNT &&
+               (head - tail + wqes + 1u) < TileXR::TILEXR_UDMA_SQ_BB_COUNT &&
                (posted_cq - cq_tail + batches) < TileXR::TILEXR_UDMA_CQ_DEPTH;
     }
 
-    // Publish an externally built UB WQE slice (from SIMT VF) directly to GM SQ.
-    // Caller must ensure staged == 0 and head == committed before calling.
-    // When pre_flagged is true, the VF already set ORDERED_COMPLETION and
-    // PIPE_V -> PIPE_MTE3 ordering was established, avoiding a PIPE_S stall.
-    __aicore__ void flush_external(__ubuf__ uint8_t* buf, uint32_t rows, bool pre_flagged = false) {
+    __aicore__ bool has_unsignaled() const { return sq && !error && head != last_cqe_head; }
+
+    __aicore__ bool need_mid_cqe(uint32_t add_rows) const {
+        return !sq || ((head - tail + add_rows) >= (TileXR::TILEXR_UDMA_SQ_BB_COUNT - kSimtMaxRows));
+    }
+
+    // Stage an externally built UB WQE slice into GM SQ via PIPE_MTE3 without
+    // fencing or ringing the Doorbell yet (enables merged dual-queue DSB_DDR).
+    __aicore__ void stage_external_mte3(__ubuf__ uint8_t* buf, uint32_t rows, bool pre_flagged = false) {
         if (!rows || error) return;
         if (!pre_flagged) {
             auto* last = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(buf + (rows - 1u) * kWqeBytes);
@@ -135,15 +143,55 @@ struct Queue {
             asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr), buf + first * kWqeBytes,
                 1, bytes, static_cast<asc_store_l2_cache_mode>(12), bytes, bytes);
         }
-        fence<PIPE_MTE3, PIPE_S>(6u);
-        asc_sync_data_barrier(DSB_DDR);
+    }
+
+    __aicore__ void ring_staged_external(uint32_t rows, bool emit_cqe = true) {
+        if (!rows || error) return;
         head += rows;
         issued += rows;
+        if (emit_cqe) ++posted_cq;
         TileXR::UDMADeviceQueueState mem;
         mem.Store(sq->headAddr, head);
-        mem.Store(sq->wqeCntAddr, ++posted_cq);
+        mem.Store(sq->wqeCntAddr, posted_cq);
         TileXR::UDMARingDoorbell(head, sq);
         committed = head;
+        if (emit_cqe) last_cqe_head = head;
+    }
+
+    // Stage a single hardware-validated fencing NOP CQE (0x2D, matching Dispatch
+    // DispatchQueue::flush_cqe_nop) to retire all prior unsignaled RO WQEs.
+    __aicore__ bool stage_cqe_nop_mte3() {
+        if (error || !sq) return false;
+        if (staged) flush();
+        if (head == last_cqe_head) return false;
+        if ((head - tail) >= TileXR::TILEXR_UDMA_SQ_BB_COUNT - 1u ||
+            (posted_cq - cq_tail) >= TileXR::TILEXR_UDMA_CQ_DEPTH - 1u) {
+            return false;
+        }
+        TileXR::UDMAClearWqeScratch(scratch, kWqeBytes);
+        auto* sqe = reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(scratch);
+        sqe->sqeBbIdx = head & (TileXR::TILEXR_UDMA_SQ_BB_COUNT - 1u);
+        sqe->opcode = 0x11u;  // UDMA_OPCODE_NOP
+        sqe->flag = kFencingNopCqeFlag;
+        sqe->owner = ((head & TileXR::TILEXR_UDMA_SQ_BB_COUNT) == 0u) ? 1u : 0u;
+        asc_sync_data_barrier(DSB_UB);
+        fence<PIPE_S, PIPE_MTE3>(6u);
+        const uint32_t start = committed % sq->depth;
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr + uint64_t{start} * kWqeBytes),
+            scratch, 1, kWqeBytes, static_cast<asc_store_l2_cache_mode>(12), kWqeBytes, kWqeBytes);
+        return true;
+    }
+
+    // Publish an externally built UB WQE slice (from SIMT VF) directly to GM SQ.
+    // Caller must ensure staged == 0 and head == committed before calling.
+    // When pre_flagged is true, the VF already set ORDERED_COMPLETION and
+    // PIPE_V -> PIPE_MTE3 ordering was established, avoiding a PIPE_S stall.
+    __aicore__ void flush_external(__ubuf__ uint8_t* buf, uint32_t rows, bool pre_flagged = false) {
+        if (!rows || error) return;
+        stage_external_mte3(buf, rows, pre_flagged);
+        fence<PIPE_MTE3, PIPE_S>(6u);
+        asc_sync_data_barrier(DSB_DDR);
+        ring_staged_external(rows);
     }
 
     // bind() has verified both fixed depths. Reserve room for the completion
@@ -506,6 +554,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_ooo_ready(
     uint32_t first_slot, uint32_t slots, uint32_t window,
     uint32_t first_gen,
     uint32_t skip0, uint32_t skip1, uint32_t skip2, uint32_t skip3,
+    uint32_t gd_only,
     __ubuf__ uint32_t* out) {
     static_assert(kOooWindow == 128u);
     constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
@@ -517,7 +566,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_ooo_ready(
         uint32_t gen = first_gen;
         if (s >= slots) { s -= slots; ++gen; }
         const uint64_t off = uint64_t{s} * kSigWords;
-        const uint32_t pr = asc_ldcg(plan_ready_base + off);
+        const uint32_t pr = gd_only ? gen : asc_ldcg(plan_ready_base + off);
         const uint32_t gd = asc_ldcg(g_done_base + off);
         if (pr > gen || gd > pr) bad = true;
         else if (pr == gen && gd == gen) ok0 = true;
@@ -527,7 +576,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_ooo_ready(
         uint32_t gen = first_gen;
         if (s >= slots) { s -= slots; ++gen; }
         const uint64_t off = uint64_t{s} * kSigWords;
-        const uint32_t pr = asc_ldcg(plan_ready_base + off);
+        const uint32_t pr = gd_only ? gen : asc_ldcg(plan_ready_base + off);
         const uint32_t gd = asc_ldcg(g_done_base + off);
         if (pr > gen || gd > pr) bad = true;
         else if (pr == gen && gd == gen) ok1 = true;
@@ -537,7 +586,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_ooo_ready(
         uint32_t gen = first_gen;
         if (s >= slots) { s -= slots; ++gen; }
         const uint64_t off = uint64_t{s} * kSigWords;
-        const uint32_t pr = asc_ldcg(plan_ready_base + off);
+        const uint32_t pr = gd_only ? gen : asc_ldcg(plan_ready_base + off);
         const uint32_t gd = asc_ldcg(g_done_base + off);
         if (pr > gen || gd > pr) bad = true;
         else if (pr == gen && gd == gen) ok2 = true;
@@ -547,7 +596,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_ooo_ready(
         uint32_t gen = first_gen;
         if (s >= slots) { s -= slots; ++gen; }
         const uint64_t off = uint64_t{s} * kSigWords;
-        const uint32_t pr = asc_ldcg(plan_ready_base + off);
+        const uint32_t pr = gd_only ? gen : asc_ldcg(plan_ready_base + off);
         const uint32_t gd = asc_ldcg(g_done_base + off);
         if (pr > gen || gd > pr) bad = true;
         else if (pr == gen && gd == gen) ok3 = true;
@@ -607,7 +656,10 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     const uint32_t num_tokens = header->num_tokens;
     const uint32_t num_topk = header->num_topk;
     const uint32_t start_head = header->start_head;
-    const uint32_t uniform16 = header->uniform16;
+    const uint32_t uniform16 = header->uniform16 & 1u;
+    const bool omit_flag = (header->uniform16 & 2u) != 0u;
+    const bool ro_all = (header->uniform16 & 4u) != 0u;
+    const bool omit_clos_cqe = (header->uniform16 & 8u) != 0u;
     const uint64_t z_base = header->z_base;
     const uint64_t z_bytes = header->z_bytes;
     const uint64_t self_return_base = header->self_return_base;
@@ -750,8 +802,11 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
     constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
     constexpr uint64_t kPosMask = 0x8000ffffull;
 
+    uint32_t m_end = 0u;
     if (tid < total_rows) {
         uint32_t u = warp_offsets[warp] + (lane ? prev_lane_incl : 0u);
+        const uint32_t m_pos = warp_mte_offsets[warp] + (lane ? prev_lane_mte : 0u);
+        m_end = m_pos + is_mte;
         if (is_urma) {
             const auto* peer = peers + src_rank;
             auto* wqe_bytes = wqe_out + u * Queue::kWqeBytes;
@@ -767,12 +822,16 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
             w[6] = (uint64_t{peer->local_token} << 32u) | row_bytes;
             w[7] = src;
             ++u;
-            if (u == total_urma) {
-                reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
-                    TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+            if (!omit_flag) {
+                if (u == total_urma && !omit_clos_cqe) {
+                    reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
+                        TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+                } else if (ro_all) {
+                    reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
+                        Queue::kRelaxOrderFlag;
+                }
             }
         } else if (is_mte) {
-            const uint32_t m_pos = warp_mte_offsets[warp] + (lane ? prev_lane_mte : 0u);
             mte_jobs[m_pos].src = src;
             mte_jobs[m_pos].dst = dst;
         }
@@ -786,6 +845,18 @@ __simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_build_se
         const uint32_t before = start_row ? urma_prefix[start_row - 1u] : 0u;
         const uint32_t after = end_row ? urma_prefix[end_row - 1u] : 0u;
         header->block_urma_end[tid] = after > before ? after : 0u;
+    }
+    if (omit_flag) {
+        asc_syncthreads();
+        if (tid < total_rows) urma_prefix[tid] = m_end;
+        asc_syncthreads();
+        if (tid < block_count) {
+            const uint32_t start_row = header->row_prefix[tid];
+            const uint32_t end_row = header->row_prefix[tid + 1u];
+            const uint32_t before = start_row ? urma_prefix[start_row - 1u] : 0u;
+            const uint32_t after = end_row ? urma_prefix[end_row - 1u] : 0u;
+            header->block_mte_end[tid] = after > before ? after : 0u;
+        }
     }
     if (tid == 0u) {
         header->bad_flag = 0u;
@@ -819,6 +890,9 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_mesh_batch_v
     const uint64_t max_return_id = header->max_return_id;
 
     const auto* peer = peers + mesh_peer;
+    const bool mesh_ro_all = (header->uniform16 & 4u) != 0u;
+    const bool omit_mesh_cqe = (header->uniform16 & 16u) != 0u;
+    const bool mesh_omit_flag = (header->uniform16 & 2u) != 0u;
     constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
     constexpr uint64_t kPosMask = 0x8000ffffull;
     const uint64_t hdr0_base = peer->header[0] & ~kPosMask;
@@ -875,6 +949,10 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_mesh_batch_v
                     w[5] = peer_ret_base + offset;
                     w[6] = sge_w6;
                     w[7] = z_base + z_offset;
+                    if (mesh_ro_all && !mesh_omit_flag) {
+                        reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(
+                            mesh_wqe_out + idx * Queue::kWqeBytes)->flag = Queue::kRelaxOrderFlag;
+                    }
                 }
             }
             if (asc_ballot(local_bad)) { any_bad = true; break; }
@@ -894,13 +972,68 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_mesh_batch_v
         return;
     }
     if (lane == 0u) {
-        if (mesh_total) {
+        if (mesh_total && !mesh_omit_flag && !omit_mesh_cqe) {
             reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(
                 mesh_wqe_out + (mesh_total - 1u) * Queue::kWqeBytes)->flag =
                 TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
         }
         header->mesh_count = mesh_total;
         header->mesh_overflow = 0u;
+    }
+}
+
+// 192-thread (6-warp, 0 syncthreads, 0 GM loads) SIMT VF that packs up to
+// kRowBatchBlocks (12) prebuilt CLOS + FullMesh WQE slices from UB cache into
+// contiguous simt_wqe_out / simt_mesh_wqe_out, patching w[0] (seq_head + owner)
+// and applying per-queue base/last SQE flags (0x01 RO / 0x22 SO|CQE).
+__simt_vf__ __aicore__ __launch_bounds__(kSimtThreads) inline void simt_pack_prebuilt_batch_vf(
+    __ubuf__ const PrebuiltPackHeader* hdr,
+    __ubuf__ const uint8_t* clos_cache,
+    __ubuf__ const uint8_t* mesh_cache,
+    __ubuf__ uint8_t* clos_out,
+    __ubuf__ uint8_t* mesh_out) {
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+    constexpr uint64_t kPosMask = 0x8000ffffull;
+
+    const uint32_t clos_total = hdr->clos_total;
+    if (tid < clos_total) {
+        const uint32_t nblk = hdr->block_count;
+        uint32_t k = 0u;
+        for (; k + 1u < nblk; ++k) {
+            if (tid < hdr->clos_prefix[k + 1u]) break;
+        }
+        const uint32_t src_idx = hdr->clos_src_off[k] + (tid - hdr->clos_prefix[k]);
+        auto* s = reinterpret_cast<__ubuf__ const uint64_t*>(clos_cache + src_idx * Queue::kWqeBytes);
+        auto* dst_bytes = clos_out + tid * Queue::kWqeBytes;
+        auto* d = reinterpret_cast<__ubuf__ uint64_t*>(dst_bytes);
+        const uint32_t seq_head = hdr->clos_start_head + tid;
+        const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
+        d[0] = (s[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
+        d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
+        d[4] = s[4]; d[5] = s[5]; d[6] = s[6]; d[7] = s[7];
+        const uint32_t f = (tid + 1u == clos_total) ? hdr->clos_last_flag : hdr->clos_base_flag;
+        if (f) reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(dst_bytes)->flag = f;
+    }
+
+    const uint32_t mesh_total = hdr->mesh_total;
+    if (tid < mesh_total) {
+        const uint32_t nblk = hdr->block_count;
+        uint32_t k = 0u;
+        for (; k + 1u < nblk; ++k) {
+            if (tid < hdr->mesh_prefix[k + 1u]) break;
+        }
+        const uint32_t src_idx = hdr->mesh_src_off[k] + (tid - hdr->mesh_prefix[k]);
+        auto* s = reinterpret_cast<__ubuf__ const uint64_t*>(mesh_cache + src_idx * Queue::kWqeBytes);
+        auto* dst_bytes = mesh_out + tid * Queue::kWqeBytes;
+        auto* d = reinterpret_cast<__ubuf__ uint64_t*>(dst_bytes);
+        const uint32_t seq_head = hdr->mesh_start_head + tid;
+        const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
+        d[0] = (s[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
+        d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
+        d[4] = s[4]; d[5] = s[5]; d[6] = s[6]; d[7] = s[7];
+        const uint32_t f = (tid + 1u == mesh_total) ? hdr->mesh_last_flag : hdr->mesh_base_flag;
+        if (f) reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(dst_bytes)->flag = f;
     }
 }
 #endif

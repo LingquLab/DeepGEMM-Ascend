@@ -1115,13 +1115,15 @@ static void test_partition_and_capacity() {
             ep16.deferred_mte == ep16.simt + c::kSimtWorkspaceBytes &&
             ep16.mesh_rows == ep16.deferred_mte + c::kDeferredMteBytes &&
             ep16.mesh_wqe_out == ep16.mesh_rows + c::kMeshRowCacheBytes &&
-            ep16.used == ep16.mesh_wqe_out + c::kMeshWqeOutBytes);
+            ep16.used == (ep16.prebuild_clos ? (ep16.prebuild_clos + c::kPrebuildArenaBytes)
+                                             : (ep16.mesh_wqe_out + c::kMeshWqeOutBytes)));
     auto ep256 = c::send_ub_plan(5120, kMaxRanks);
     REQUIRE(ep256.simt == ep256.peers + kMaxRanks * 64u &&
             ep256.deferred_mte == ep256.simt + c::kSimtWorkspaceBytes &&
             ep256.mesh_rows == ep256.deferred_mte + c::kDeferredMteBytes &&
             ep256.mesh_wqe_out == ep256.mesh_rows + c::kMeshRowCacheBytes &&
-            ep256.used == ep256.mesh_wqe_out + c::kMeshWqeOutBytes);
+            ep256.used == (ep256.prebuild_clos ? (ep256.prebuild_clos + c::kPrebuildArenaBytes)
+                                               : (ep256.mesh_wqe_out + c::kMeshWqeOutBytes)));
     auto tight = c::send_ub_plan((deep_gemm::UBSizeBytes - c::kScratchBytes) / 4u, kMaxRanks);
     REQUIRE(tight.ok && tight.stages == 2u && !tight.peers && !tight.simt);
     RunConfig single{};

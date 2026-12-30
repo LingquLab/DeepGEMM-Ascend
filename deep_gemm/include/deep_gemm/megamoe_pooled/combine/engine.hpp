@@ -390,7 +390,7 @@ struct Engine {
         const auto segment = skip_shared
             ? Segment{0u, 0u}
             : partition_block(block.valid, block.b, block.kind,
-                              id, g.send, shape.num_ranks, io.run.flags);
+                              id, g.send, shape.num_ranks, io.run.flags, io.run.reserved);
         const bool fm_routed = io.has_fullmesh() && block.kind == 0u;
         const uint32_t eff_begin = fm_routed ? 0u : segment.begin;
         const uint32_t eff_end = fm_routed ? block.valid : segment.end;
@@ -468,7 +468,7 @@ struct Engine {
             const auto segment = skip_shared
                 ? Segment{0u, 0u}
                 : partition_block(block.valid, block.b, block.kind,
-                                  id, g.send, shape.num_ranks, io.run.flags);
+                                  id, g.send, shape.num_ranks, io.run.flags, io.run.reserved);
             const bool fm = io.has_fullmesh();
             const uint32_t stride = skip_shared ? 0u
                 : (fm ? static_cast<uint32_t>(kRowSlotBytes)
@@ -585,7 +585,7 @@ struct Engine {
                 const auto segment = skip_shared
                     ? Segment{0u, 0u}
                     : partition_block(b_valid, b, b_kind,
-                                      id, g.send, shape.num_ranks, io.run.flags);
+                                      id, g.send, shape.num_ranks, io.run.flags, io.run.reserved);
                 const uint32_t stride = skip_shared ? 0u
                     : (fm ? static_cast<uint32_t>(kRowSlotBytes)
                           : (((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u));
@@ -614,7 +614,7 @@ struct Engine {
             const auto segment = skip_shared
                 ? Segment{0u, 0u}
                 : partition_block(block.valid, block.b, block.kind,
-                                  id, g.send, shape.num_ranks, io.run.flags);
+                                  id, g.send, shape.num_ranks, io.run.flags, io.run.reserved);
             const bool fm = io.has_fullmesh();
             const uint32_t stride = skip_shared ? 0u
                 : (fm ? static_cast<uint32_t>(kRowSlotBytes)
@@ -834,7 +834,7 @@ struct Engine {
                 if (already_submitted(b) || cached_block_kind[b] != 0u) continue;
                 const uint32_t b_valid = cached_block_valid[b];
                 const auto seg = partition_block(b_valid, b, 0u, id, g.send,
-                                                 shape.num_ranks, io.run.flags);
+                                                 shape.num_ranks, io.run.flags, io.run.reserved);
                 const uint32_t n = seg.end - seg.begin;
                 if (!n && !fm) {
                     prebuilt_meta[b] = {0u, 0u, 0u, 0u, 0u, 0u, 1u};

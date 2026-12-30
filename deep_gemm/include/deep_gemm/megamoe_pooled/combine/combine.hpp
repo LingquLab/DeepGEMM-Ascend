@@ -928,6 +928,8 @@ struct DeviceIO {
         if (hdr->bad_flag || hdr->mesh_overflow) return false;
 
         uint32_t prev_c = 0u, prev_m = 0u, prev_t = 0u;
+        const bool reorder_wqe = ((run.reserved & kCombineOptPrebuildWqeReorder) != 0u) &&
+                                 (run.shape.num_ranks > 8u);
         for (uint32_t k = 0u; k < count; ++k) {
             auto& mt = metas[batch[k].block];
             const uint32_t ec = hdr->block_urma_end[k];
@@ -943,7 +945,54 @@ struct DeviceIO {
             mt.mte_cnt = static_cast<uint16_t>(et ? (et - prev_t) : 0u);
             if (et) prev_t = et;
             mt.valid = 1u;
+            if (reorder_wqe && mt.clos_cnt >= 2u && mt.clos_cnt <= 32u) {
+                const uint32_t n_rows = batch[k].end - batch[k].begin;
+                auto* rows_k = reinterpret_cast<__ubuf__ const RowDesc*>(
+                    row_cache_ptr + hdr->ub_offset[k]);
+                uint32_t pri[32];
+                uint32_t ext_cnt = 0u;
+                const uint32_t self_rank = run.shape.rank;
+                const uint32_t self_node = self_rank >> 3u;
+                const uint32_t num_nodes = (run.shape.num_ranks + 7u) >> 3u;
+                const uint32_t half_nodes = num_nodes > 1u ? (num_nodes >> 1u) : 1u;
+                const uint32_t self_group = self_node / half_nodes;
+                const uint32_t rot_base = (self_node + id) % num_nodes;
+                for (uint32_t r = 0u; r < n_rows && ext_cnt < 32u; ++r) {
+                    const uint32_t sr = rows_k[r].src_rank;
+                    if (sr == self_rank) continue;
+                    const uint32_t bk = peers[sr].backend;
+                    if (bk == kMeshSkipTag || bk == kMeshBackendTag || is_mte(bk)) continue;
+                    const uint32_t dst_node = sr >> 3u;
+                    const uint32_t same_grp = ((dst_node / half_nodes) == self_group) ? 1u : 0u;
+                    const uint32_t rot_node = (dst_node + num_nodes - rot_base) % num_nodes;
+                    const uint32_t rot_rank = (sr + id) & 7u;
+                    pri[ext_cnt++] = (same_grp << 10u) | (rot_node << 4u) | rot_rank;
+                }
+                if (ext_cnt == mt.clos_cnt) {
+                    auto* base_wqe = reinterpret_cast<__ubuf__ uint64_t*>(
+                        prebuild_clos_buf() + uint32_t{mt.clos_off} * Queue::kWqeBytes);
+                    for (uint32_t i = 1u; i < ext_cnt; ++i) {
+                        const uint32_t key = pri[i];
+                        if (pri[i - 1u] <= key) continue;
+                        uint64_t tmp[8];
+                        auto* src_i = base_wqe + i * 8u;
+                        for (uint32_t w = 0u; w < 8u; ++w) tmp[w] = src_i[w];
+                        uint32_t j = i;
+                        while (j > 0u && pri[j - 1u] > key) {
+                            pri[j] = pri[j - 1u];
+                            auto* dst_j = base_wqe + j * 8u;
+                            auto* src_jm1 = base_wqe + (j - 1u) * 8u;
+                            for (uint32_t w = 0u; w < 8u; ++w) dst_j[w] = src_jm1[w];
+                            --j;
+                        }
+                        pri[j] = key;
+                        auto* dst_j = base_wqe + j * 8u;
+                        for (uint32_t w = 0u; w < 8u; ++w) dst_j[w] = tmp[w];
+                    }
+                }
+            }
         }
+        if (reorder_wqe) asc_sync_data_barrier(DSB_UB);
         clos_used += hdr->urma_count;
         if (fm) mesh_used += hdr->mesh_count;
         mte_used += hdr->mte_count;

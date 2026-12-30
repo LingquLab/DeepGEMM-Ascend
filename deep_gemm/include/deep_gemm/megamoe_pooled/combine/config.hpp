@@ -299,17 +299,16 @@ __aicore__ inline Segment partition_fullmesh(uint32_t valid, uint32_t b,
     const uint32_t off = flip ? (valid - split) : 0u;
     return {off + seg.begin, off + seg.end};
 }
-// Temporary 2x2 ablation toggles on unused SPSC-1W RunConfig::reserved bits:
-//   bit 13 (8192)     : 1:1 equal 16-QP CLOS partition under FullMesh 7x1 (replaces 4:3 weight)
-//   bit 25 (33554432) : d_end UB prebuilt CLOS WQE far-group-first + per-worker anti-incast reorder
-inline constexpr uint32_t kCombineOptEqualClos16 = 8192u;
-inline constexpr uint32_t kCombineOptPrebuildWqeReorder = 33554432u;
-
 __aicore__ inline Segment partition_block(uint32_t valid, uint32_t b, uint32_t kind,
                                           uint32_t id, uint32_t n,
-                                          uint32_t num_ranks, uint32_t flags,
-                                          uint32_t reserved = 0u) {
-    if (kind == 0u && is_combine_fullmesh(flags) && ((reserved & kCombineOptEqualClos16) == 0u)) {
+                                          uint32_t num_ranks, uint32_t flags) {
+    // Under kFlagCombineFastSendLoop (UB WQE prebuild + zero-copy scalar patch),
+    // FM_S and NonFM_S have identical software send latency (~0.75 us/batch), so
+    // 1:1 equal CLOS load across all 16 Send QPs eliminates NonFM_S's +33%
+    // cross-node overload (-12 to -14 us on 64P). Keep 4:3 partition_fullmesh
+    // only on the legacy software-bound path when FastSendLoop is disabled.
+    if (kind == 0u && is_combine_fullmesh(flags) &&
+        ((flags & kFlagCombineFastSendLoop) == 0u)) {
         return partition_fullmesh(valid, b, id, n, num_ranks);
     }
     return partition(valid, b, id, n);

@@ -390,7 +390,7 @@ struct Engine {
         const auto segment = skip_shared
             ? Segment{0u, 0u}
             : partition_block(block.valid, block.b, block.kind,
-                              id, g.send, shape.num_ranks, io.run.flags, io.run.reserved);
+                              id, g.send, shape.num_ranks, io.run.flags);
         const bool fm_routed = io.has_fullmesh() && block.kind == 0u;
         const uint32_t eff_begin = fm_routed ? 0u : segment.begin;
         const uint32_t eff_end = fm_routed ? block.valid : segment.end;
@@ -468,7 +468,7 @@ struct Engine {
             const auto segment = skip_shared
                 ? Segment{0u, 0u}
                 : partition_block(block.valid, block.b, block.kind,
-                                  id, g.send, shape.num_ranks, io.run.flags, io.run.reserved);
+                                  id, g.send, shape.num_ranks, io.run.flags);
             const bool fm = io.has_fullmesh();
             const uint32_t stride = skip_shared ? 0u
                 : (fm ? static_cast<uint32_t>(kRowSlotBytes)
@@ -585,7 +585,7 @@ struct Engine {
                 const auto segment = skip_shared
                     ? Segment{0u, 0u}
                     : partition_block(b_valid, b, b_kind,
-                                      id, g.send, shape.num_ranks, io.run.flags, io.run.reserved);
+                                      id, g.send, shape.num_ranks, io.run.flags);
                 const uint32_t stride = skip_shared ? 0u
                     : (fm ? static_cast<uint32_t>(kRowSlotBytes)
                           : (((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u));
@@ -614,7 +614,7 @@ struct Engine {
             const auto segment = skip_shared
                 ? Segment{0u, 0u}
                 : partition_block(block.valid, block.b, block.kind,
-                                  id, g.send, shape.num_ranks, io.run.flags, io.run.reserved);
+                                  id, g.send, shape.num_ranks, io.run.flags);
             const bool fm = io.has_fullmesh();
             const uint32_t stride = skip_shared ? 0u
                 : (fm ? static_cast<uint32_t>(kRowSlotBytes)
@@ -834,7 +834,7 @@ struct Engine {
                 if (already_submitted(b) || cached_block_kind[b] != 0u) continue;
                 const uint32_t b_valid = cached_block_valid[b];
                 const auto seg = partition_block(b_valid, b, 0u, id, g.send,
-                                                 shape.num_ranks, io.run.flags, io.run.reserved);
+                                                 shape.num_ranks, io.run.flags);
                 const uint32_t n = seg.end - seg.begin;
                 if (!n && !fm) {
                     prebuilt_meta[b] = {0u, 0u, 0u, 0u, 0u, 0u, 1u};
@@ -985,12 +985,29 @@ struct Engine {
                         }
                     }
                     bool any_work = false;
-                    for (uint32_t k = 0u; k < count; ++k) {
-                        const auto& item = batch[k];
-                        if (item.end > item.begin ||
-                            (io.has_fullmesh() && item.kind == 0u && item.full_valid > 0u)) {
-                            any_work = true;
-                            break;
+                    if (prebuild_ready) {
+                        bool all_prebuilt = true;
+                        for (uint32_t k = 0u; k < count; ++k) {
+                            const uint32_t b = batch[k].block;
+                            if (b >= kOooWindow || !prebuilt_meta[b].valid) {
+                                all_prebuilt = false;
+                                break;
+                            }
+                            if (prebuilt_meta[b].clos_cnt || prebuilt_meta[b].mesh_cnt ||
+                                prebuilt_meta[b].mte_cnt) {
+                                any_work = true;
+                                break;
+                            }
+                        }
+                        if (!all_prebuilt) any_work = true;
+                    } else {
+                        for (uint32_t k = 0u; k < count; ++k) {
+                            const auto& item = batch[k];
+                            if (item.end > item.begin ||
+                                (io.has_fullmesh() && item.kind == 0u && item.full_valid > 0u)) {
+                                any_work = true;
+                                break;
+                            }
                         }
                     }
                     if (!any_work) {

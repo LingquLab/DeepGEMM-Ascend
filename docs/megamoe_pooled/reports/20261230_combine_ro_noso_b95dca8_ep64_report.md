@@ -50,3 +50,16 @@
 
 ## 5. Recommended Default Configuration for Landing
 - Enable by default: **Prebuild + `gd_only` (`bit 10`) + Opt 1 (`bit 9`) + Opt 2 + S15 single `harvest_done()` + `RO 0x01 / 0-SO / tail 0x2D fencing NOP CQE` (`bit 25`)**, with **`alt_tail` (`bit 13`) OFF**.
+## 6. EP64 `--shared 0` Validation (`B=68`, `flags=0x2599c4`, 68/68 Iterations 0-Glitch)
+| Group | `--gmm-opt` | Verify (64r x 2 ep) | `all_ranks_mean` (us) | `slowest_p50` (us) | `slowest_mean` (us) | `slowest_p95` (us) | `iter_max` Range (us) | Delta vs `sh0_base` (`all / p50 / s_mean / p95`) |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| **`sh0_g1_pre_ro_noso_cold`** | `3220953059` | **PASS** (`max_rel=0.003891`, `max_abs=0.007812`) | **669.94** | **678.53** | **678.39** | **682.17** | **`[675.50, 682.17]`** | **`-4.64 / -4.45 / -4.74 / -5.10`** |
+| `sh0_g0_pre_orig_cold` | `3187398627` | — | 674.20 | 683.22 | 682.98 | 688.14 | `[679.45, 688.14]` | `-0.38 / +0.24 / -0.15 / +0.87` |
+| `sh0_base_orig_cold` | `3187397091` | — | 674.58 | 682.98 | 683.13 | 687.27 | `[680.91, 687.27]` | baseline |
+| `sh0_g1_pre_ro_noso_prof` (8r) | `3220953059` | — | **670.93** | **679.75** | **679.72** | 686.97 | `[677.13, 686.97]` | Ep10 `wall=676.26`, `g_end=600.62`, `dd-g=56.82`, `c-g=75.64`, `last_sb-g2=13.61/13.74`, 0 ovf/overlap |
+
+## 7. 64P Standalone Combine Single-Op PR Gate (`pooled_combine`)
+- **Build**: `run_combine_distributed.sh build` PASSED (`44.32 s`, `combine.o = 258,056 B`, `combine_distributed_host = 150,008 B`).
+- **64P Gate Cases** (`nnodes=8`, `tokens=1024`, `topk=6`, `hidden=5120`, `local-experts=6`, `aivs=32`, `intra-urma=mesh`, `warmup=2`, `iterations=12`, `clock-align=1`):
+  - `c64_sh0_aiv32_mesh` (`--shared 0`): **64/64 `POOLED_COMBINE_PASS`** (`fail_cnt=0`, 12/12 rounds PASS).
+  - `c64_sh1_aiv32_mesh` (`--shared 1`): **64/64 `POOLED_COMBINE_PASS`** (`fail_cnt=0`, 12/12 rounds PASS).

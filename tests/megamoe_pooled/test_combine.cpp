@@ -1115,13 +1115,16 @@ static void test_partition_and_capacity() {
             ep16.deferred_mte == ep16.simt + c::kSimtWorkspaceBytes &&
             ep16.mesh_rows == ep16.deferred_mte + c::kDeferredMteBytes &&
             ep16.mesh_wqe_out == ep16.mesh_rows + c::kMeshRowCacheBytes &&
-            ep16.used == (ep16.prebuild_clos ? (ep16.prebuild_clos + c::kPrebuildArenaBytes)
-                                             : (ep16.mesh_wqe_out + c::kMeshWqeOutBytes)));
+            ep16.peers_2p == (ep16.prebuild_clos ? (ep16.prebuild_clos + c::kPrebuildArenaBytes) : 0u) &&
+            ep16.used == (ep16.peers_2p ? (ep16.peers_2p + 1024u)
+                                        : (ep16.prebuild_clos ? (ep16.prebuild_clos + c::kPrebuildArenaBytes)
+                                                              : (ep16.mesh_wqe_out + c::kMeshWqeOutBytes))));
     auto ep256 = c::send_ub_plan(5120, kMaxRanks);
     REQUIRE(ep256.simt == ep256.peers + kMaxRanks * 64u &&
             ep256.deferred_mte == ep256.simt + c::kSimtWorkspaceBytes &&
             ep256.mesh_rows == ep256.deferred_mte + c::kDeferredMteBytes &&
             ep256.mesh_wqe_out == ep256.mesh_rows + c::kMeshRowCacheBytes &&
+            ep256.peers_2p == 0u &&
             ep256.used == (ep256.prebuild_clos ? (ep256.prebuild_clos + c::kPrebuildArenaBytes)
                                                : (ep256.mesh_wqe_out + c::kMeshWqeOutBytes)));
     auto tight = c::send_ub_plan((deep_gemm::UBSizeBytes - c::kScratchBytes) / 4u, kMaxRanks);
@@ -3060,78 +3063,80 @@ static void test_stage16d_fullmesh7x1() {
     try { c::validate(run); } catch (const std::invalid_argument&) { rejected = true; }
     REQUIRE(rejected);
 
-    // 3b. Verify 64P 24-QP CLOS (Option 1: 16:8 isolated + Option 2: Full-24 all-in) & validate().
-    for (uint32_t full24 : {0u, 1u}) {
-        uint32_t rx_all[64][32]{}, rx_inter[64][32]{};
-        for (uint32_t r = 0u; r < 64u; ++r) {
-            uint32_t tx_all[32]{}, tx_inter[32]{};
-            uint32_t w_sec_qp[16]{};
-            for (uint32_t w = 0u; w < 16u; ++w) w_sec_qp[w] = kNone;
-            bool seen_qp[32]{};
-            for (uint32_t p = 0u; p < 64u; ++p) {
-                if (p == r) continue;
-                const auto rt = c::clos24_route_for_peer(r, p, full24);
-                REQUIRE(rt.worker < 16u && rt.sq_slot <= 1u);
-                if ((r >> 3u) == (p >> 3u)) {
-                    REQUIRE(rt.is_fm == 1u && rt.sq_slot == 1u &&
-                            rt.worker == c::fullmesh_owner_for_peer(r, p) && rt.qp == (p & 7u));
-                } else {
-                    REQUIRE(rt.is_fm == 0u);
-                    if (rt.sq_slot == 0u) {
-                        REQUIRE(rt.qp == c::clos24_primary_qp(r, rt.worker, full24));
-                        REQUIRE(rt.qp < 16u);
+    // 3b. Verify 64P Token-Slot (Row-Slice) 24-QP CLOS:
+    //     - Exact 1x partition_clos24_slice coverage for every valid in [1..128], b in [0..15]
+    //     - Exact 6 rows on all 8 single-6p cores and exact 10 (6 6p + 4 2p) on all 8 dual cores
+    //       for valid=128 -> exact 96:32 (3:1 = 75%:25%) with zero rounding
+    //     - Bijective primary (0..15) & secondary (24..31) QP mappings across all 64 ranks
+    //     - SendUBPlan fits within kCombineMaxUBBytes on EP64 (with peers_2p) & EP256
+    //     - validate() accepts valid Token-Slot 24-QP table and rejects anchor 2p SQ collision
+    {
+        const auto ub64 = c::send_ub_plan(5120u, 64u);
+        REQUIRE(ub64.ok && ub64.peers_2p != 0u && ub64.used <= c::kCombineMaxUBBytes);
+        const auto ub256 = c::send_ub_plan(5120u, 256u);
+        REQUIRE(ub256.ok && ub256.used <= c::kCombineMaxUBBytes);
+
+        const uint32_t flags24 = flags | kFlagCombineClos24Qp;
+        for (uint32_t valid = 1u; valid <= kBlockM; ++valid) {
+            for (uint32_t b = 0u; b < senders; ++b) {
+                uint32_t covered = 0u, rows_6p = 0u, rows_2p = 0u;
+                uint32_t claims[kBlockM]{};
+                for (uint32_t w = 0u; w < senders; ++w) {
+                    const auto seg = c::partition_block(valid, b, 0u, w, senders, world, flags24);
+                    REQUIRE(seg.begin <= seg.end && seg.end <= valid);
+                    const uint32_t len = seg.end - seg.begin;
+                    if (c::is_clos24_dual_worker(w)) {
+                        const uint32_t r6 = c::clos24_dual_6p_rows(len, b);
+                        REQUIRE(r6 <= len);
+                        rows_6p += r6;
+                        rows_2p += (len - r6);
+                        if (valid == kBlockM) REQUIRE(len == 10u && r6 == 6u);
                     } else {
-                        REQUIRE(rt.worker != 0u && !(rt.worker >= 8u && rt.worker <= 14u));
-                        REQUIRE(rt.qp >= 24u && rt.qp < 32u);
-                        if (w_sec_qp[rt.worker] == kNone) w_sec_qp[rt.worker] = rt.qp;
-                        else REQUIRE(w_sec_qp[rt.worker] == rt.qp);
+                        rows_6p += len;
+                        if (valid == kBlockM) REQUIRE(len == 6u);
                     }
-                    seen_qp[rt.qp] = true;
-                    ++tx_all[rt.qp];
-                    ++rx_all[p][rt.qp];
-                    if ((r >> 5u) != (p >> 5u)) {
-                        ++tx_inter[rt.qp];
-                        ++rx_inter[p][rt.qp];
+                    for (uint32_t m = seg.begin; m < seg.end; ++m) {
+                        ++claims[m];
+                        ++covered;
                     }
                 }
-            }
-            for (uint32_t q = 0u; q < 16u; ++q) REQUIRE(seen_qp[q]);
-            for (uint32_t q = 24u; q < 32u; ++q) REQUIRE(seen_qp[q]);
-            if (full24 == 0u) {
-                for (uint32_t q = 0u; q < 12u; ++q) REQUIRE(tx_inter[q] == 2u && tx_all[q] == 2u);
-                for (uint32_t q = 12u; q < 16u; ++q) REQUIRE(tx_inter[q] == 0u && tx_all[q] >= 4u && tx_all[q] <= 5u);
-                for (uint32_t q = 24u; q < 28u; ++q) REQUIRE(tx_inter[q] == 0u && tx_all[q] >= 1u && tx_all[q] <= 2u);
-                for (uint32_t q = 28u; q < 32u; ++q) REQUIRE(tx_inter[q] == 2u && tx_all[q] == 2u);
-            } else {
-                for (uint32_t q = 0u; q < 16u; ++q) REQUIRE(tx_inter[q] >= 1u && tx_inter[q] <= 2u && tx_all[q] >= 2u && tx_all[q] <= 3u);
-                for (uint32_t q = 24u; q < 32u; ++q) REQUIRE(tx_inter[q] == 1u && tx_all[q] >= 1u && tx_all[q] <= 2u);
+                REQUIRE(covered == valid && rows_6p + rows_2p == valid);
+                for (uint32_t m = 0u; m < valid; ++m) REQUIRE(claims[m] == 1u);
+                if (valid == kBlockM) REQUIRE(rows_6p == 96u && rows_2p == 32u);
             }
         }
-        for (uint32_t p = 0u; p < 64u; ++p) {
-            if (full24 == 0u) {
-                for (uint32_t q = 0u; q < 12u; ++q) REQUIRE(rx_inter[p][q] >= 1u && rx_inter[p][q] <= 3u);
-                for (uint32_t q = 28u; q < 32u; ++q) REQUIRE(rx_inter[p][q] == 2u);
-            } else {
-                for (uint32_t q = 0u; q < 16u; ++q) REQUIRE(rx_inter[p][q] >= 1u && rx_inter[p][q] <= 2u);
-                for (uint32_t q = 24u; q < 32u; ++q) REQUIRE(rx_inter[p][q] == 1u);
+        for (uint32_t r = 0u; r < 64u; ++r) {
+            bool seen_p[16]{}, seen_s[8]{};
+            const uint32_t anchor = c::clos24_anchor_peer(r);
+            REQUIRE(anchor != r && (anchor >> 3u) == (r >> 3u));
+            for (uint32_t w = 0u; w < 16u; ++w) {
+                const uint32_t pq = c::clos24_primary_qp(r, w);
+                REQUIRE(pq < 16u && !seen_p[pq]);
+                seen_p[pq] = true;
+                if (c::is_clos24_dual_worker(w)) {
+                    const uint32_t sq = c::clos24_secondary_qp(r, w);
+                    REQUIRE(sq >= 24u && sq < 32u && !seen_s[sq - 24u]);
+                    seen_s[sq - 24u] = true;
+                }
             }
         }
+
         RunConfig run24 = run;
-        run24.flags = flags | kFlagCombineClos24Qp;
-        if (full24) run24.reserved |= c::kCombineOptClos24Full;
+        run24.flags = flags24;
+        const uint32_t anchor_2p = c::clos24_anchor_peer(self);
         std::vector<CommChannelDesc> chans24;
         for (uint32_t peer = 0u; peer < world; ++peer) {
             if (peer == self) continue;
             const bool same_node = (peer >> 3u) == (self >> 3u);
             const uint32_t fm_owner = same_node ? c::fullmesh_owner_for_peer(self, peer) : kNone;
-            const auto rt24 = c::clos24_route_for_peer(self, peer, full24);
             for (uint32_t entry = 0u; entry <= senders; ++entry) {
                 const bool is_abort = (entry == senders);
                 const bool use_mesh = !is_abort && same_node && (entry == fm_owner);
-                const bool use_2p = !is_abort && !rt24.is_fm && (entry == rt24.worker) && (rt24.sq_slot == 1u);
+                const bool use_2p = !is_abort && c::is_clos24_dual_worker(entry) && (peer == anchor_2p);
                 const uint32_t qp = is_abort ? 16u
                     : (use_mesh ? (100u + (peer & 7u))
-                       : (use_2p ? static_cast<uint32_t>(rt24.qp) : c::clos24_primary_qp(self, entry, full24)));
+                       : (use_2p ? c::clos24_secondary_qp(self, entry)
+                                 : c::clos24_primary_qp(self, entry)));
                 CommChannelDesc cd{};
                 cd.owner_pool = static_cast<uint32_t>(PoolId::kC);
                 cd.backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
@@ -3166,7 +3171,7 @@ static void test_stage16d_fullmesh7x1() {
         bool rejected24 = false;
         for (auto& cd : chans24) {
             if (cd.domain_id == 0u && cd.physical_sq_id >= 24u) {
-                cd.physical_sq_id = c::clos24_primary_qp(self, cd.owner_worker_id, full24);
+                cd.physical_sq_id = c::clos24_primary_qp(self, cd.owner_worker_id);
                 break;
             }
         }

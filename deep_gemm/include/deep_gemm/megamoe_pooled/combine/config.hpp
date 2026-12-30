@@ -128,93 +128,33 @@ __aicore__ inline uint32_t fullmesh_owner_for_peer(uint32_t self_rank, uint32_t 
     return delta ? (8u + (delta - 1u)) : kNone;
 }
 
-// Temporary ablation selector on unused SPSC-1W RunConfig::reserved bit 13:
-//   0 (--combine-clos24 1): Option 1 (16:8 isolated: 12x6p+4x2p pure Inter + 4x6p+4x2p pure Intra)
-//   1 (--combine-clos24 2): Option 2 (Full-24 all-in: all 16x6p + 8x2p carry Inter & Intra at 3:1)
-inline constexpr uint32_t kCombineOptClos24Full = 8192u;
-
-// 64P 24-QP CLOS + 7-QP FullMesh (31 SQs) deterministic router:
-//   full24 == 0 (Option 1, 16:8 isolated):
-//     QP  0..11 = pure inter-cab 6p (24 peers/rank, exact TX 2/2, RX 1..3)
-//     QP 12..15 = pure intra-cab 6p (18 peers/rank, exact TX 4..5, RX 4..5)
-//     QP 24..27 = pure intra-cab 2p ( 6 peers/rank, exact TX 1..2, RX 1..2)
-//     QP 28..31 = pure inter-cab 2p ( 8 peers/rank, exact TX 2/2, RX 2/2)
-//   full24 != 0 (Option 2, Full-24 all-in):
-//     QP  0..15 = all 16x 6p carry 1..2 inter + 1..2 intra (2..3 total/QP; INTER TX/RX 1..2)
-//     QP 24..31 = all  8x 2p carry EXACT 1 inter + 0..1 intra (1..2 total/QP; INTER TX/RX 1/1!)
-struct Clos24Route {
-    uint8_t worker;   // owning Send worker in [0..15]
-    uint8_t sq_slot;  // 0 = primary data (6p), 1 = secondary mesh (2p or FullMesh)
-    uint8_t is_fm;    // 1 = intra-node FullMesh (domain + 1000), 0 = CLOS (domain)
-    uint8_t qp;       // physical QP in [0..15], [24..31], or [0..7] (mesh_info)
-};
-__aicore__ inline Clos24Route clos24_route_for_peer(uint32_t self_rank, uint32_t peer,
-                                                    uint32_t full24 = 0u) {
-    if ((self_rank >> 3u) == (peer >> 3u)) {
-        const uint32_t delta = ((peer & 7u) + 8u - (self_rank & 7u)) & 7u;
-        return {static_cast<uint8_t>(delta ? (8u + (delta - 1u)) : 0u),
-                1u, 1u, static_cast<uint8_t>(peer & 7u)};
-    }
-    if (full24 != 0u) {
-        constexpr uint8_t kOpt2W2p[8] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 15u};
-        if ((self_rank >> 5u) != (peer >> 5u)) {
-            const uint32_t y = ((peer & 31u) + self_rank) & 31u;
-            if ((y & 3u) == 0u) {
-                const uint32_t q2 = (y >> 2u) & 7u;
-                return {kOpt2W2p[q2], 1u, 0u, static_cast<uint8_t>(24u + ((q2 + self_rank) & 7u))};
-            }
-            const uint32_t idx6 = (y >> 2u) * 3u + ((y & 3u) - 1u);
-            const uint32_t q6 = idx6 & 15u;
-            return {static_cast<uint8_t>(q6), 0u, 0u,
-                    static_cast<uint8_t>((q6 + self_rank * 5u) & 15u)};
-        }
-        const uint32_t r_n = (self_rank >> 3u) & 3u;
-        const uint32_t p_n = (peer >> 3u) & 3u;
-        const uint32_t dn = ((p_n + 4u - r_n) & 3u) - 1u;
-        const uint32_t lane = ((peer & 7u) + (self_rank & 7u) + r_n) & 7u;
-        if ((lane & 3u) == 0u) {
-            const uint32_t q2 = (dn * 2u + (lane >> 2u)) & 7u;
-            return {kOpt2W2p[q2], 1u, 0u, static_cast<uint8_t>(24u + ((q2 + self_rank) & 7u))};
-        }
-        const uint32_t idx6 = dn * 6u + (lane >> 2u) * 3u + ((lane & 3u) - 1u);
-        const uint32_t q6 = (idx6 + 8u) & 15u;
-        return {static_cast<uint8_t>(q6), 0u, 0u,
-                static_cast<uint8_t>((q6 + self_rank * 5u) & 15u)};
-    }
-    constexpr uint8_t kInter6pW[12] = {0u, 5u, 6u, 7u, 15u, 8u, 9u, 10u, 11u, 12u, 13u, 14u};
-    constexpr uint8_t kIntra6pW[4]  = {1u, 2u, 3u, 4u};
-    constexpr uint8_t kInter2pW[4]  = {1u, 2u, 3u, 4u};
-    constexpr uint8_t kIntra2pW[4]  = {5u, 6u, 7u, 15u};
-    if ((self_rank >> 5u) != (peer >> 5u)) {
-        const uint32_t y = ((peer & 31u) + self_rank) & 31u;
-        if ((y & 3u) == 0u) {
-            const uint32_t q2 = (y >> 2u) & 3u;
-            return {kInter2pW[q2], 1u, 0u, static_cast<uint8_t>(28u + ((q2 + self_rank) & 3u))};
-        }
-        const uint32_t idx6 = (y >> 2u) * 3u + ((y & 3u) - 1u);
-        const uint32_t q6 = idx6 >= 12u ? (idx6 - 12u) : idx6;
-        return {kInter6pW[q6], 0u, 0u, static_cast<uint8_t>((q6 + self_rank * 5u) % 12u)};
-    }
-    const uint32_t r_n = (self_rank >> 3u) & 3u;
-    const uint32_t p_n = (peer >> 3u) & 3u;
-    const uint32_t dn = ((p_n + 4u - r_n) & 3u) - 1u;
-    const uint32_t lane = ((peer & 7u) + (self_rank & 7u) + r_n) & 7u;
-    if ((lane & 3u) == 0u) {
-        const uint32_t q2 = (dn * 2u + (lane >> 2u)) & 3u;
-        return {kIntra2pW[q2], 1u, 0u, static_cast<uint8_t>(24u + ((q2 + self_rank) & 3u))};
-    }
-    const uint32_t idx6 = dn * 6u + (lane >> 2u) * 3u + ((lane & 3u) - 1u);
-    const uint32_t q6 = idx6 & 3u;
-    return {kIntra6pW[q6], 0u, 0u, static_cast<uint8_t>(12u + ((q6 + self_rank) & 3u))};
+// 64P Token-Slot (Row-Slice) 24-QP CLOS + 7-QP FullMesh (31 SQs):
+//   - Group 1 (8 cores: S0 + FM_S [8..14]): 1x 6-port CLOS QP, 6 rows/128-row block (3/64)
+//   - Group 2 (8 cores: NonFM_S [1..7,15]): 1x 6-port CLOS QP (6 rows) + 1x 2-port CLOS QP (4 rows)
+//   - Total: 16x 6p [0..15] = 96 rows (75.000%, exact 6.000/QP) + 8x 2p [24..31] = 32 rows (25.000%, exact 4.000/QP)
+//   - Every QP averages uniformly over all 56 cross-node peers (zero integer rounding, zero peer-skew).
+__aicore__ inline bool is_clos24_dual_worker(uint32_t id) {
+    return (id >= 1u && id <= 7u) || (id == 15u);
 }
-__aicore__ inline uint32_t clos24_primary_qp(uint32_t self_rank, uint32_t worker,
-                                             uint32_t full24 = 0u) {
-    if (worker >= 16u) return 0u;
-    if (full24 != 0u) return (worker + self_rank * 5u) & 15u;
-    constexpr uint8_t kIsIntra[16] = {0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    constexpr uint8_t kLane6[16]   = {0, 0, 1, 2, 3, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 4};
-    if (kIsIntra[worker]) return 12u + ((kLane6[worker] + self_rank) & 3u);
-    return (kLane6[worker] + self_rank * 5u) % 12u;
+__aicore__ inline uint32_t clos24_dual_lane(uint32_t id) {
+    return id == 15u ? 7u : (id - 1u);
+}
+__aicore__ inline uint32_t clos24_single_lane(uint32_t id) {
+    return id == 0u ? 0u : (id - 7u);
+}
+__aicore__ inline uint32_t clos24_primary_qp(uint32_t self_rank, uint32_t worker) {
+    return (worker + self_rank) & 15u;
+}
+__aicore__ inline uint32_t clos24_secondary_qp(uint32_t self_rank, uint32_t worker) {
+    return 24u + ((clos24_dual_lane(worker) + self_rank) & 7u);
+}
+// Unused same-node peer slot on NonFM_S dual workers [1..7, 15] carrying the
+// 2-port CLOS QP descriptor (same TileXR UDMAInfo domain, disjoint SQ/CQ [24..31]).
+__aicore__ inline uint32_t clos24_anchor_peer(uint32_t self_rank) {
+    return (self_rank & ~7u) | ((self_rank + 1u) & 7u);
+}
+__aicore__ inline uint32_t clos24_dual_6p_rows(uint32_t len, uint32_t b) {
+    return (len * 3u + ((b & 1u) ? 4u : 0u)) / 5u;
 }
 __aicore__ inline uint32_t effective_pool_size(const RunConfig& run) {
     if (is_fused_dc32(run)) {
@@ -395,9 +335,27 @@ __aicore__ inline Segment partition_fullmesh(uint32_t valid, uint32_t b,
     const uint32_t off = flip ? (valid - split) : 0u;
     return {off + seg.begin, off + seg.end};
 }
+__aicore__ inline Segment partition_clos24_slice(uint32_t valid, uint32_t b, uint32_t id) {
+    if (!valid || id >= 16u) return {0u, 0u};
+    // Exact 3:5 group weight (8 single-6p cores * 3 = 24, 8 dual 6p+2p cores * 5 = 40, sum = 64).
+    // On valid = 128: split = 48 (6 rows/core) + 80 (10 rows/core -> 6 rows 6p + 4 rows 2p).
+    const uint32_t split = (valid * 24u + ((b * 23u) & 63u)) >> 6u;
+    const bool flip = (b & 1u) != 0u;
+    if (!is_clos24_dual_worker(id)) {
+        const auto seg = partition(split, b, clos24_single_lane(id), 8u);
+        const uint32_t off = flip ? (valid - split) : 0u;
+        return {off + seg.begin, off + seg.end};
+    }
+    const auto seg = partition(valid - split, b, clos24_dual_lane(id), 8u);
+    const uint32_t off = flip ? 0u : split;
+    return {off + seg.begin, off + seg.end};
+}
 __aicore__ inline Segment partition_block(uint32_t valid, uint32_t b, uint32_t kind,
                                           uint32_t id, uint32_t n,
                                           uint32_t num_ranks, uint32_t flags) {
+    if (kind == 0u && n == 16u && is_combine_clos24(flags)) {
+        return partition_clos24_slice(valid, b, id);
+    }
     // Under kFlagCombineFastSendLoop (UB WQE prebuild + zero-copy scalar patch),
     // FM_S and NonFM_S have identical software send latency (~0.75 us/batch), so
     // 1:1 equal CLOS load across all 16 Send QPs eliminates NonFM_S's +33%
@@ -551,7 +509,7 @@ static_assert(kPrebuildArenaBytes % 64u == 0u);
 
 struct SendUBPlan {
     uint32_t row_bytes, stride, buffer[kMaxSendMteStages], stages, peers, simt, deferred_mte;
-    uint32_t mesh_rows, mesh_wqe_out, prebuild_clos, prebuild_mesh, prebuild_mte, used;
+    uint32_t mesh_rows, mesh_wqe_out, prebuild_clos, prebuild_mesh, prebuild_mte, peers_2p, used;
     bool ok;
 };
 __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) {
@@ -596,6 +554,10 @@ __aicore__ inline SendUBPlan send_ub_plan(uint32_t hidden, uint32_t ranks = 1u) 
                         p.used += kPrebuildMeshBytes;
                         p.prebuild_mte = p.used;
                         p.used += kPrebuildMteBytes;
+                        if (peer_bytes <= kCombineMaxUBBytes - p.used) {
+                            p.peers_2p = p.used;
+                            p.used += static_cast<uint32_t>(peer_bytes);
+                        }
                     }
                 }
             }
@@ -828,8 +790,8 @@ inline void validate(const RunConfig& run) {
     const bool clos24 = is_combine_clos24(run);
     if (fullmesh && (s.num_ranks <= 8u || g.send < 15u || !send_ub_plan(s.hidden, s.num_ranks).mesh_wqe_out))
         throw std::invalid_argument("Combine FullMesh 7x1 requires >=15 senders, >8 ranks, and UB capacity");
-    if (clos24 && (s.num_ranks != 64u || g.send != 16u))
-        throw std::invalid_argument("Combine 24-QP CLOS requires world=64 and 16 Send workers");
+    if (clos24 && (s.num_ranks != 64u || g.send != 16u || !send_ub_plan(s.hidden, s.num_ranks).peers_2p))
+        throw std::invalid_argument("Combine 24-QP CLOS requires world=64, 16 Send workers, and peers_2p UB");
     RemoteRegion peer_return[kMaxRanks]{}, peer_ready[kMaxRanks]{};
     const uint64_t control_bytes = uint64_t{s.num_ranks} * kSignalStrideBytes;
     for (uint32_t worker = 0; worker < g.send; ++worker) {
@@ -871,13 +833,11 @@ inline void validate(const RunConfig& run) {
                     !registered_source(c, run.workspace_base + run.regions.c_send_staging.offset +
                         uint64_t{worker} * kSignalStrideBytes, 4))
                     throw std::invalid_argument("Combine Z/epoch source registration");
-                const uint32_t clos24_full = (run.reserved & kCombineOptClos24Full) ? 1u : 0u;
-                const Clos24Route rt24 = clos24 ? clos24_route_for_peer(s.rank, peer, clos24_full) : Clos24Route{};
                 const bool is_fm_peer = fullmesh &&
                     ((peer >> 3u) == (s.rank >> 3u)) &&
                     (worker == fullmesh_owner_for_peer(s.rank, peer));
-                const bool is_2p_peer = clos24 && !rt24.is_fm &&
-                    (worker == rt24.worker) && (rt24.sq_slot == 1u);
+                const bool is_2p_peer = clos24 && is_clos24_dual_worker(worker) &&
+                    (peer == clos24_anchor_peer(s.rank));
                 if (is_fm_peer) {
                     if (mesh_queue || (queue && c.domain_id == queue->domain_id))
                         throw std::invalid_argument("Combine FullMesh QP must use distinct domain");

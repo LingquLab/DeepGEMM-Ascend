@@ -258,7 +258,7 @@ struct Queue {
     __aicore__ bool build_peers(const RunConfig& run, const Channels& channels,
                                 __ubuf__ CachedPeer* cache, uint32_t* binding = nullptr,
                                 Queue* mesh_out = nullptr, uint32_t* mesh_peer_out = nullptr,
-                                uint32_t worker_id = kNone) {
+                                uint32_t worker_id = kNone, __ubuf__ CachedPeer* cache_2p = nullptr) {
         if (mesh_peer_out) *mesh_peer_out = kNone;
         if (binding) {
             *binding = kNone;
@@ -271,12 +271,25 @@ struct Queue {
         const uint64_t ctrl_bytes = uint64_t{run.shape.num_ranks} * kSignalStrideBytes;
         constexpr auto urma = static_cast<uint32_t>(CommBackend::kTileXrUrma);
         const bool use_fullmesh = is_combine_fullmesh(run);
-        const bool use_clos24 = is_combine_clos24(run) && worker_id < 16u;
+        const bool use_clos24_dual = is_combine_clos24(run) &&
+                                     is_clos24_dual_worker(worker_id) &&
+                                     mesh_out != nullptr && cache_2p != nullptr;
         const uint32_t self_rank = run.shape.rank;
         const uint32_t self_node = self_rank >> 3u;
+        const uint32_t anchor_2p = use_clos24_dual ? clos24_anchor_peer(self_rank) : kNone;
+        if (use_clos24_dual) {
+            // Bind secondary 2-port CLOS QP [24..31] from the unused same-node anchor slot
+            // before filling per-peer 2p WQE headers across all 56 cross-node peers.
+            const auto* ac = channels.get(anchor_2p, false);
+            if (!ac || ac->peer_rank != anchor_2p || is_mte(ac->backend) ||
+                !registered_source(*ac, z, run.regions.z.bytes) ||
+                !mesh_out->bind(*ac)) {
+                return false;
+            }
+        }
         uint32_t primary_domain = 0u;
         bool has_primary_domain = false;
-        if (use_fullmesh && !use_clos24) {
+        if (use_fullmesh) {
             for (uint32_t k = 0; k < run.shape.num_ranks; ++k) {
                 if (k == self_rank || (k >> 3u) == self_node) continue;
                 const auto* c = channels.get(k, false);
@@ -297,29 +310,29 @@ struct Queue {
             cache[k].backend = c->backend;
             uint64_t ctrl_base = 0;
             bool ctrl_ok = remote_address(*c, true, 0, ctrl_bytes, ctrl_base);
-            if (use_clos24) {
-                const uint32_t full24 = (run.reserved & kCombineOptClos24Full) ? 1u : 0u;
-                const Clos24Route rt24 = clos24_route_for_peer(self_rank, k, full24);
-                if (worker_id != rt24.worker) {
+            if (use_clos24_dual) {
+                cache_2p[k].return_base = base;
+                cache_2p[k].backend = c->backend;
+                const bool same_node = (k >> 3u) == self_node;
+                if (same_node) {
                     cache[k].backend = kMeshSkipTag;
+                    cache_2p[k].backend = kMeshSkipTag;
                 } else if (!is_mte(c->backend)) {
                     if (!registered_source(*c, z, run.regions.z.bytes)) return false;
-                    if (rt24.sq_slot == 1u) {
-                        if (!mesh_out || !mesh_out->cache_header(*c, cache + k)) return false;
-                        if (rt24.is_fm && mesh_peer_out) {
-                            if (*mesh_peer_out != kNone) return false;
-                            *mesh_peer_out = k;
-                        }
-                        cache[k].backend = kMeshBackendTag;
-                    } else {
-                        if (!cache_header(*c, cache + k)) return false;
-                        if (binding && *binding == kNone) *binding = k + 1u;
+                    if (!cache_header(*c, cache + k)) return false;
+                    if (binding && *binding == kNone) *binding = k + 1u;
+                    for (uint32_t w = 0u; w < 5u; ++w) cache_2p[k].header[w] = 0u;
+                    cache_2p[k].local_token = mesh_out->sq->localTokenId;
+                    if (!mesh_out->fill_header(*c, reinterpret_cast<__ubuf__ uint8_t*>(cache_2p[k].header),
+                                               cache_2p[k].return_base, 0u)) {
+                        return false;
                     }
                     if (ctrl_ok && (!run.regions.c_send_staging.bytes ||
                                     !registered_source(*c, staging, run.regions.c_send_staging.bytes)))
                         ctrl_ok = false;
                 }
                 cache[k].header[5] = ctrl_ok ? ctrl_base : 0u;
+                cache_2p[k].header[5] = ctrl_ok ? ctrl_base : 0u;
                 continue;
             }
             const bool same_node = (k >> 3u) == self_node;
@@ -1031,17 +1044,18 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_mesh_batch_v
     }
 }
 
-// 32-thread (1-warp) unified peer-filtered SIMT VF for 24-QP CLOS + 7-QP FullMesh
-// Combine (kFlagCombineClos24Qp). Scans full_valid rows per block from mesh_rows
-// with zero syncthreads and zero UB scratch, routing each row by peers[src_rank].backend:
-//   - kTileXrUrma     -> primary 6-port CLOS queue (clos_wqe_out)
-//   - kMeshBackendTag -> secondary queue: 2-port CLOS on w in {1..7,15}, FullMesh on w in {8..14}
-//   - self_rank inside [seg_begin, seg_end) (or shared block) -> local MTE (mte_jobs)
-//   - kMeshSkipTag    -> owned by another Send worker (skipped)
-__simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_clos24_batch_vf(
+// 32-thread (1-warp) SIMT VF for Token-Slot 24-QP dual-CLOS workers (NonFM_S
+// [1..7, 15]). Scans only the worker's compact slice (10 rows/block) from
+// kRowCacheOffset with zero syncthreads and zero UB scratch, routing:
+//   - local_i < header->full_valid[k] (6 rows) -> primary 6p CLOS (peers -> clos_wqe_out)
+//   - local_i >= header->full_valid[k] (4 rows) -> secondary 2p CLOS (peers_2p -> mesh_wqe_out)
+//   - self_rank / shared block -> local MTE (mte_jobs)
+//   - kMeshSkipTag (same-node peers owned by FM_S) -> skipped
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_clos24_slice_vf(
     __ubuf__ SimtBatchHeader* header,
-    __ubuf__ const uint8_t* mesh_rows,
+    __ubuf__ const uint8_t* row_cache,
     __ubuf__ const CachedPeer* peers,
+    __ubuf__ const CachedPeer* peers_2p,
     __ubuf__ SimtMteJob* mte_jobs,
     __ubuf__ uint8_t* clos_wqe_out,
     __ubuf__ uint8_t* mesh_wqe_out,
@@ -1087,17 +1101,15 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_clos24_batch
         const bool shared = header->kind[k] != 0u;
         const uint32_t seg_begin = header->begin[k];
         const uint32_t seg_len = header->row_prefix[k + 1u] - header->row_prefix[k];
-        const uint32_t seg_end = seg_begin + seg_len;
-        const uint32_t scan_len = shared ? seg_len : header->full_valid[k];
+        const uint32_t split_6p = shared ? seg_len : header->full_valid[k];
         const uint64_t slot_base = uint64_t{header->slot[k]} * kBlockM;
-        auto* rows = reinterpret_cast<__ubuf__ const RowDesc*>(
-            mesh_rows + (shared ? header->ub_offset[k] : header->mesh_ub_offset[k]));
+        auto* rows = reinterpret_cast<__ubuf__ const RowDesc*>(row_cache + header->ub_offset[k]);
         uint32_t blk_clos = 0u, blk_mesh = 0u, blk_mte = 0u;
 
-        for (uint32_t base = 0u; base < scan_len; base += 32u) {
+        for (uint32_t base = 0u; base < seg_len; base += 32u) {
             const uint32_t local_i = base + lane;
-            const bool active = local_i < scan_len;
-            const uint32_t m = shared ? (seg_begin + local_i) : local_i;
+            const bool active = local_i < seg_len;
+            const uint32_t m = seg_begin + local_i;
             bool is_clos = false;
             bool is_mesh = false;
             bool is_mte = false;
@@ -1108,52 +1120,45 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_clos24_batch
 
             if (active) {
                 src_rank = rows[local_i].src_rank;
-                if (src_rank >= num_ranks) {
+                const uint32_t token = rows[local_i].token;
+                const uint32_t topk_pos = rows[local_i].topk_pos;
+                const uint32_t return_id = rows[local_i].return_id;
+                const bool bad_route = src_rank >= num_ranks || token >= max_tokens ||
+                    (src_rank == self_rank && token >= num_tokens) ||
+                    (shared ? (src_rank != self_rank || topk_pos != kNone || return_id != kNone)
+                            : (topk_pos >= num_topk || return_id >= max_return_id));
+                if (bad_route) {
                     local_bad = true;
-                } else if (shared) {
-                    is_mte = true;
-                } else if (src_rank == self_rank) {
-                    if (m >= seg_begin && m < seg_end) is_mte = true;
                 } else {
-                    const uint32_t bk = peers[src_rank].backend;
-                    if (bk == kMeshSkipTag) {
-                        // Owned by another worker.
-                    } else if (bk == kMeshBackendTag) {
-                        is_mesh = true;
-                    } else if (bk == static_cast<uint32_t>(CommBackend::kMte) ||
-                               bk == static_cast<uint32_t>(CommBackend::kLocalCopy)) {
-                        is_mte = true;
-                    } else {
-                        is_clos = true;
-                    }
-                }
-                if (is_clos || is_mesh || is_mte) {
-                    const uint32_t token = rows[local_i].token;
-                    const uint32_t topk_pos = rows[local_i].topk_pos;
-                    const uint32_t return_id = rows[local_i].return_id;
-                    const bool bad_route = token >= max_tokens ||
-                        (src_rank == self_rank && token >= num_tokens) ||
-                        (shared ? (src_rank != self_rank || topk_pos != kNone || return_id != kNone)
-                                : (topk_pos >= num_topk || return_id >= max_return_id));
-                    if (bad_route) {
+                    const uint64_t z_offset = (slot_base + m) * row_bytes;
+                    const uint64_t offset = shared
+                        ? (uint64_t{token} * (shared_atomic_y ? row_bytes : return_row_stride))
+                        : (uint64_t{return_id} * return_row_stride);
+                    const uint64_t dst_cap = shared ? shared_out_bytes : return_bytes;
+                    if (z_offset > z_bytes || row_bytes > z_bytes - z_offset ||
+                        offset > dst_cap || row_bytes > dst_cap - offset) {
                         local_bad = true;
                     } else {
-                        const uint64_t z_offset = (slot_base + m) * row_bytes;
-                        const uint64_t offset = shared
-                            ? (uint64_t{token} * (shared_atomic_y ? row_bytes : return_row_stride))
-                            : (uint64_t{return_id} * return_row_stride);
-                        const uint64_t dst_cap = shared ? shared_out_bytes : return_bytes;
-                        if (z_offset > z_bytes || row_bytes > z_bytes - z_offset ||
-                            offset > dst_cap || row_bytes > dst_cap - offset) {
-                            local_bad = true;
+                        src = z_base + z_offset;
+                        if (shared) {
+                            dst = (shared_out_base + offset) | uint64_t{shared_atomic_y};
+                            is_mte = true;
+                        } else if (src_rank == self_rank) {
+                            dst = self_return_base + offset;
+                            is_mte = true;
                         } else {
-                            src = z_base + z_offset;
-                            if (shared) {
-                                dst = (shared_out_base + offset) | uint64_t{shared_atomic_y};
-                            } else if (src_rank == self_rank) {
-                                dst = self_return_base + offset;
+                            const auto* peer = peers + src_rank;
+                            dst = peer->return_base + return_bank_off + offset;
+                            const uint32_t bk = peer->backend;
+                            if (bk == kMeshSkipTag || bk == kMeshBackendTag) {
+                                // Owned by FM_S worker.
+                            } else if (bk == static_cast<uint32_t>(CommBackend::kMte) ||
+                                       bk == static_cast<uint32_t>(CommBackend::kLocalCopy)) {
+                                is_mte = true;
+                            } else if (local_i < split_6p) {
+                                is_clos = true;
                             } else {
-                                dst = peers[src_rank].return_base + return_bank_off + offset;
+                                is_mesh = true;
                             }
                         }
                     }
@@ -1196,7 +1201,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_clos24_batch
                 if (mesh_total + n_m > max_mesh) { overflow = true; break; }
                 if (is_mesh) {
                     const uint32_t idx = mesh_total + __popc(mesh_mask & lower);
-                    const auto* peer = peers + src_rank;
+                    const auto* peer = peers_2p + src_rank;
                     auto* wqe_bytes = mesh_wqe_out + idx * Queue::kWqeBytes;
                     auto* w = reinterpret_cast<__ubuf__ uint64_t*>(wqe_bytes);
                     const uint32_t seq_head = mesh_start_head + idx;

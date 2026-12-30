@@ -91,8 +91,14 @@ def parse_args(argv=None):
                         help="1 = flush 256 MiB HBM buffer before each benchmark launch")
     parser.add_argument("--profile", type=int, choices=(0, 1), default=0,
                         help="1 = run unified 5-pool (D+W+G+S+C) hardware cycle profiler on final iteration")
-    parser.add_argument("--gmm-opt", type=int, default=3220953059,
-                        help="bitmask: 1=deferred_fix, 2=l2_evict, 4=auto_l2_keep_z, 8=disable_aiv_disp(AIC0), 16=w_alt1x1, 32=w_half_e2+, 64=w_wait_dend_e4+, 128=w_quarter_e23_w1e2_half, 256=legacy_gmm2_sched, 512=opt1_rt_g2_tail_flush, 1024=combine_prebuild_gd_only, 2048=w_skip_expand(verify0), 4096=routed_over_shared, 8192=gmm1_cap4, 16384=w_full_smooth, 32768=skip_mte2_retire, 65536=balanced_dc32_poolmap, 131072=w_half_domain_n, 262144=g_strict_half_domain, 524288=parity_split_n, 1048576=g_routed_strict_only, 2097152=g_soft_tail_steal, 4194304=swiglu_gu_drop, 8388608=w_store_last_victim, 16777216=w_simt_barrier, 33554432=combine_ro_noso_tail_nop, 67108864=g_safe_weight_drop, 134217728=g_spsc_1word64_d3, 268435456=swiglu_half_a, 536870912=auto_l2_znac_stealnak, 1073741824=w_ring2, 2147483648=w_ring3 (default 3220953059)")
+    parser.add_argument("--gmm-opt", type=int, default=3187397091,
+                        help="bitmask: 1=deferred_fix, 2=l2_evict, 4=auto_l2_keep_z, 8=disable_aiv_disp(AIC0), 16=w_alt1x1, 32=w_half_e2+, 64=w_wait_dend_e4+, 128=w_quarter_e23_w1e2_half, 256=legacy_gmm2_sched, 512=no_aic_self_start, 1024=no_zero_delay_shared, 2048=w_skip_expand(verify0), 4096=routed_over_shared, 8192=gmm1_cap4, 16384=w_full_smooth, 32768=skip_mte2_retire, 65536=balanced_dc32_poolmap, 131072=w_half_domain_n, 262144=g_strict_half_domain, 524288=parity_split_n, 1048576=g_routed_strict_only, 2097152=g_soft_tail_steal, 4194304=swiglu_gu_drop, 8388608=w_store_last_victim, 16777216=w_simt_barrier, 33554432=legacy_spsc, 67108864=g_safe_weight_drop, 134217728=g_spsc_1word64_d3, 268435456=swiglu_half_a, 536870912=auto_l2_znac_stealnak, 1073741824=w_ring2, 2147483648=w_ring3 (default 3187397091)")
+    parser.add_argument("--gmm-tail-flush", type=int, choices=(0, 1), default=None,
+                        help="override Opt 1 Routed->Shared immediate Fixpipe flush (host default 1)")
+    parser.add_argument("--combine-prebuild", type=int, choices=(0, 1), default=None,
+                        help="override Combine full-epoch UB WQE prebuild + gd_only scan (host default 1)")
+    parser.add_argument("--combine-ro-noso", type=int, choices=(0, 1), default=None,
+                        help="override Combine sentinel RO 0x01 + 0-SO + tail 0x2D NOP CQE (host default 1)")
     parser.add_argument("--w-rotate", type=int, choices=(0, 4, 8), default=8,
                         help="Pool W half-domain baton-relay rotation: 0=off, 4=4-AIV active, 8=8-AIV active (default 8)")
     parser.add_argument("--w-rotate-gran", type=int, default=2,
@@ -248,6 +254,12 @@ def launch_plan(args, resolved_profile_dir=None):
             cmd.append("--force-urma")
         if args.combine_intra is not None:
             cmd.extend(["--combine-intra", args.combine_intra])
+        if args.gmm_tail_flush is not None:
+            cmd.extend(["--gmm-tail-flush", str(args.gmm_tail_flush)])
+        if args.combine_prebuild is not None:
+            cmd.extend(["--combine-prebuild", str(args.combine_prebuild)])
+        if args.combine_ro_noso is not None:
+            cmd.extend(["--combine-ro-noso", str(args.combine_ro_noso)])
 
         if args.msprof_dir is not None:
             prof_out = args.msprof_dir / f"rank_{global_rank}"

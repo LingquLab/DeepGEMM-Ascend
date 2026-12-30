@@ -3231,11 +3231,11 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_worker(
             MemOps::barrier_ddr();
             MemOps::store32(done_ptr, seq);
         } else {
-            // Opt 1 (bit 9 = 512): immediately flush PIPE_FIX & publish done_seq on
-            // the final Routed GMM2 -> SharedGMM2 handoff so Combine sees g_done[s]
-            // ~4-6 us earlier without waiting for SharedGMM2's early_flush_k.
+            // Opt 1 (kFlagGmmTailFlushOnShared): immediately flush PIPE_FIX & publish
+            // done_seq on the final Routed GMM2 -> SharedGMM2 handoff so Combine sees
+            // g_done[s] ~4-6 us earlier without waiting for SharedGMM2's early_flush_k.
             const bool flush_rt_g2_tail =
-                ((cfg.reserved & 512u) != 0u) &&
+                ((cfg.flags & kFlagGmmTailFlushOnShared) != 0u) &&
                 (task.layer == 2u) &&
                 (task.kind == static_cast<uint32_t>(BlockKind::kRouted)) &&
                 (cur_task.kind == static_cast<uint32_t>(BlockKind::kShared));

@@ -99,7 +99,7 @@ class Full5LauncherTest(unittest.TestCase):
         args_def = launcher.parse_args(["--nnodes", "1", "--local-ranks", "1", "--dry-run"])
         plan_def = launcher.launch_plan(args_def)
         argv_def = plan_def["processes"][0]["argv"]
-        self.assertEqual(argv_def[argv_def.index("--gmm-opt") + 1], "3220953059")
+        self.assertEqual(argv_def[argv_def.index("--gmm-opt") + 1], "3187397091")
         self.assertEqual(argv_def[argv_def.index("--w-rotate") + 1], "8")
         self.assertEqual(argv_def[argv_def.index("--w-rotate-gran") + 1], "2")
 

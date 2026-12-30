@@ -593,10 +593,10 @@ struct DeviceIO {
     }
     __aicore__ bool supports_prebuild_cache() const {
         return supports_simt_batch() && mte_ops.ub.prebuild_clos != 0u &&
-               ((run.reserved & 1024u) != 0u);
+               ((run.flags & kFlagCombinePrebuildWqe) != 0u);
     }
     __aicore__ bool ro_unsignaled_mode() const {
-        return uses_sentinel_reduce() && ((run.reserved & 33554432u) != 0u);
+        return uses_sentinel_reduce() && ((run.flags & kFlagCombineRoUnsignaledWqe) != 0u);
     }
 
     __aicore__ bool run_simt_prepare_batch(const PreparedBlock* batch, uint32_t count,

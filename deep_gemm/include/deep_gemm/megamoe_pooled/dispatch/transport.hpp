@@ -730,12 +730,6 @@ void vf_build_dispatch_fast_wqes(
 inline constexpr asc_store_l2_cache_mode kWriteThroughShare =
     static_cast<asc_store_l2_cache_mode>(12);
 
-// Pure Write-Back L2 (high retention) for routed X1/SF1 writes (consumed by on-chip GMM1 AIC).
-inline constexpr asc_store_l2_cache_mode kSplit32X1StoreMode =
-    asc_store_l2_cache_mode::NORMAL_LAST_VICTIM;
-
-struct Split32UninitTag {};
-
 template <pipe_t From, pipe_t To>
 __aicore__ __forceinline__ void pipe_fence(uint32_t event_id = 0u) {
     const PipeEvent<From, To> ev{event_id};
@@ -1069,8 +1063,7 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
     RowArrPtr row_src,
     RowArrPtr row_token,
     RowArrPtr row_payload_seq, __ubuf__ const uint32_t* segment_end = nullptr, uint32_t dst_row = 0u,
-    bool flat_inbox_seq = false,
-    asc_store_l2_cache_mode x1_store_mode = kSplit32X1StoreMode
+    bool flat_inbox_seq = false
 ) {
     const uint32_t H = run.shape.hidden;
     const uint32_t r = run.shape.rank;
@@ -1119,9 +1112,9 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
             }
             const auto l2_ld = from_inbox ? asc_load_l2_cache_mode::NOTALLOC_DROP
                                           : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
-            mte_copy_bytes(ub_base, src_x, x1_slot_base + static_cast<uint64_t>(m) * H, H, l2_ld, x1_store_mode);
+            mte_copy_bytes(ub_base, src_x, x1_slot_base + static_cast<uint64_t>(m) * H, H, l2_ld, kWriteThroughShare);
             mte_copy_bytes(ub_base, src_sf, sf1_slot_base + static_cast<uint64_t>(m) * sf_bytes, sf_bytes,
-                           l2_ld, x1_store_mode);
+                           l2_ld, kWriteThroughShare);
         }
         return m;
     }
@@ -1177,10 +1170,10 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
             ring.handoff(in_st);
             asc_copy_ub2gm_align(
                 reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(x1_slot_base + uint64_t{m} * H)),
-                ub_st, pack_len, H, x1_store_mode, H, row_stride);
+                ub_st, pack_len, H, kWriteThroughShare, H, row_stride);
             asc_copy_ub2gm_align(
                 reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(sf1_slot_base + uint64_t{m} * sf_bytes)),
-                ub_st + H, pack_len, sf_bytes, x1_store_mode, sf_bytes, row_stride);
+                ub_st + H, pack_len, sf_bytes, kWriteThroughShare, sf_bytes, row_stride);
             ring.release(in_st);
             m += pack_len;
         }
@@ -1246,9 +1239,9 @@ __aicore__ inline uint32_t mte_copy_routed_block_payload(
         const uint32_t x_bytes = pack_len * H;
         const uint32_t scale_bytes = pack_len * sf_bytes;
         copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(x1_slot_base + uint64_t{m} * H)),
-                      ub_x, 1u, x_bytes, x_bytes, x1_store_mode);
+                      ub_x, 1u, x_bytes, x_bytes, kWriteThroughShare);
         copy_ub_to_gm(reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(sf1_slot_base + uint64_t{m} * sf_bytes)),
-                      ub_sf, 1u, scale_bytes, scale_bytes, x1_store_mode);
+                      ub_sf, 1u, scale_bytes, scale_bytes, kWriteThroughShare);
         ring.release(in_st);
         m += pack_len;
     }
@@ -1292,9 +1285,6 @@ struct DispatchQueue {
     __aicore__ DispatchQueue() = default;
     __aicore__ explicit DispatchQueue(__ubuf__ uint8_t* ub_scratch)
         : scratch(ub_scratch) {}
-    // Minimal constructor for Split32 hot path: bind() overwrites all remaining fields before use.
-    __aicore__ explicit DispatchQueue(Split32UninitTag) : sq(nullptr), error(0u) {}
-    __aicore__ void set_scratch(__ubuf__ uint8_t* ub_scratch) { scratch = ub_scratch; }
 
     __aicore__ bool is_bound() const { return sq != nullptr; }
     __aicore__ bool matches(const CommChannelDesc& desc) const {
@@ -1367,9 +1357,10 @@ struct DispatchQueue {
                     sq_head_addr = f_shead;
                     sq_wqe_cnt_addr = f_swqe;
                     local_token_hi = f_tok;
-                    staged = 0u;
-                    peer_cache_gm = f_pc;
-                    has_fast_cache = (f_pc != 0u);
+                    if (f_pc != 0u) {
+                        peer_cache_gm = f_pc;
+                        has_fast_cache = true;
+                    }
                     TileXR::UDMADeviceQueueState mem;
                     head = committed = last_cqe_head = mem.Load(f_shead);
                     tail = mem.Load(f_stail);
@@ -1605,8 +1596,6 @@ struct DispatchQueue {
     static constexpr uint32_t kOrderedCompletionFlags = 0u;
     __aicore__ DispatchQueue() = default;
     __aicore__ explicit DispatchQueue(__ubuf__ uint8_t*) {}
-    __aicore__ explicit DispatchQueue(Split32UninitTag) : error(0u) {}
-    __aicore__ void set_scratch(__ubuf__ uint8_t*) {}
     __aicore__ bool is_bound() const { return false; }
     __aicore__ bool matches(const CommChannelDesc&) const { return false; }
     __aicore__ uint32_t sq_depth() const { return 0u; }

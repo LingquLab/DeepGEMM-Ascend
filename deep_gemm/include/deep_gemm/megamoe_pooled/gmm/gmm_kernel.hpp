@@ -652,6 +652,8 @@ public:
                             } else {
                                 asc_set_atomic_none();
                             }
+                            asc_sync_notify(PIPE_S, PIPE_FIX, static_cast<event_t>(7u));
+                            asc_sync_wait(PIPE_S, PIPE_FIX, static_cast<event_t>(7u));
                             atomic_bf16_active_ = direct_shared_atomic_y;
                         }
                     }

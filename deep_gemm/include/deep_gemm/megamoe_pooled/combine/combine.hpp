@@ -380,11 +380,17 @@ struct DeviceIO {
         ready_out = false;
         return false;
     }
+    __aicore__ void ensure_mte3_non_atomic() {
+        mte_ops.ensure_non_atomic();
+        reducer.ensure_non_atomic();
+    }
     __aicore__ void flush_ready() {
+        ensure_mte3_non_atomic();
         data.flush();
         if (has_fullmesh()) mesh.flush();
     }
     __aicore__ uint32_t service() {
+        ensure_mte3_non_atomic();
         data.flush();
         if (has_fullmesh()) mesh.flush();
         control.flush();
@@ -434,6 +440,7 @@ struct DeviceIO {
             if (why != DrainReason::abort) {
                 const uint32_t bytes = run.shape.hidden * 2u;
                 auto* jobs = deferred_mte_jobs();
+                reducer.ensure_non_atomic();
                 for (uint32_t i = 0u; i < count; ++i) {
                     if ((jobs[i].dst & 1ull) != 0u && !wait_output_y_zero_ready()) continue;
                     mte.submit(jobs[i].src, jobs[i].dst, bytes);
@@ -443,13 +450,21 @@ struct DeviceIO {
         mte.drain();
     }
     __aicore__ void flush_data(uint32_t threshold) {
+        if (data.staged >= threshold || (has_fullmesh() && mesh.staged >= threshold)) {
+            ensure_mte3_non_atomic();
+        }
         if (data.staged >= threshold) data.flush();
         if (has_fullmesh() && mesh.staged >= threshold) mesh.flush();
     }
     __aicore__ void send_mte(uint64_t source, uint64_t destination, uint32_t bytes) {
         if ((destination & 1ull) != 0u && !wait_output_y_zero_ready()) return;
-        if (async_mte) mte.submit(source, destination, bytes);
-        else mte_copy(source, destination & ~1ull, bytes);
+        if (async_mte) {
+            reducer.ensure_non_atomic();
+            mte.submit(source, destination, bytes);
+        } else {
+            ensure_mte3_non_atomic();
+            mte_copy(source, destination & ~1ull, bytes);
+        }
     }
 
     __aicore__ __gm__ const CommChannelDesc* channel(uint32_t peer, bool abort) const {
@@ -467,14 +482,19 @@ struct DeviceIO {
             if (control_word && !remote_address(*c, true, offset, 32u, destination)) {
                 configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
             }
-            if (control_word) mte_copy(source, destination, 32u);
-            else send_mte(source, destination, bytes);
+            if (control_word) {
+                ensure_mte3_non_atomic();
+                mte_copy(source, destination, 32u);
+            } else {
+                send_mte(source, destination, bytes);
+            }
             goal = 0;
             return true;
         }
         if (!registered_source(*c, source, bytes)) {
             configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
         }
+        ensure_mte3_non_atomic();
         return abort ? control.write(*c, source, destination, bytes, goal) :
                        data.write(*c, source, destination, bytes, goal);
     }
@@ -519,12 +539,16 @@ struct DeviceIO {
         const uint64_t destination = peer->return_base + offset;
         if (peer->backend == kMeshSkipTag) return true;
         if (peer->backend == kMeshBackendTag) {
+            ensure_mte3_non_atomic();
             uint64_t mg = 0u;
             const bool ok = mesh.write_cached(peer, source, destination, bytes, mg);
             if (mesh_goal) *mesh_goal = mg;
             return ok;
         }
-        if (!is_mte(peer->backend)) return data.write_cached(peer, source, destination, bytes, goal);
+        if (!is_mte(peer->backend)) {
+            ensure_mte3_non_atomic();
+            return data.write_cached(peer, source, destination, bytes, goal);
+        }
         send_mte(source, destination, bytes);
         return true;
     }
@@ -573,6 +597,7 @@ struct DeviceIO {
         }
         const bool run_mesh = fm && any_routed;
         if ((!total_rows && !run_mesh) || total_rows > kSimtMaxRows) return false;
+        if (data.staged || (run_mesh && mesh.staged)) ensure_mte3_non_atomic();
         if (data.staged) data.flush();
         if (run_mesh && mesh.staged) mesh.flush();
         // Single-batch single-doorbell: one CQE covers the entire SIMT batch.
@@ -680,17 +705,20 @@ struct DeviceIO {
 
     __aicore__ void flush_simt_urma(uint32_t urma_count) {
         if (!urma_count) return;
+        ensure_mte3_non_atomic();
         data.flush_external(simt_wqe_out(), urma_count, true);
     }
 
     __aicore__ void flush_simt_mesh(uint32_t mesh_count) {
         if (!mesh_count) return;
+        ensure_mte3_non_atomic();
         mesh.flush_external(simt_mesh_wqe_out(), mesh_count, true);
     }
 
     __aicore__ void submit_simt_mte(uint32_t mte_count) {
         const uint32_t bytes = run.shape.hidden * 2u;
         auto* jobs = simt_mte_jobs();
+        if (mte_count) reducer.ensure_non_atomic();
         for (uint32_t i = 0u; i < mte_count; ++i) {
             if ((jobs[i].dst & 1ull) != 0u && !wait_output_y_zero_ready()) continue;
             mte.submit(jobs[i].src, jobs[i].dst, bytes);
@@ -728,6 +756,7 @@ struct DeviceIO {
             const uint64_t ctrl_base = entry->header[5];
             if (ctrl_base) {
                 const uint64_t dst = ctrl_base + offset;
+                ensure_mte3_non_atomic();
                 if (entry->backend == kMeshBackendTag) {
                     return mesh.write_cached(entry, source, dst, 4u, goal);
                 }

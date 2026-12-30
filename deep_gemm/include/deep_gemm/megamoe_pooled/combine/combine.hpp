@@ -968,7 +968,10 @@ struct DeviceIO {
                 for (uint32_t k = 0u; k < count; ++k) {
                     const auto& mt = metas[batch[k].block];
                     for (uint32_t j = 0u; j < mt.mte_cnt; ++j) {
-                        dst_jobs[pos++] = src_jobs[mt.mte_off + j];
+                        const uint32_t idx = mt.mte_off + j;
+                        dst_jobs[pos].src = src_jobs[idx].src;
+                        dst_jobs[pos].dst = src_jobs[idx].dst;
+                        ++pos;
                     }
                 }
                 deferred_mte_count += mte_total;
@@ -978,9 +981,11 @@ struct DeviceIO {
                 for (uint32_t k = 0u; k < count; ++k) {
                     const auto& mt = metas[batch[k].block];
                     for (uint32_t j = 0u; j < mt.mte_cnt; ++j) {
-                        const auto job = src_jobs[mt.mte_off + j];
-                        if ((job.dst & 1ull) != 0u && !wait_output_y_zero_ready()) continue;
-                        mte.submit(job.src, job.dst, bytes);
+                        const uint32_t idx = mt.mte_off + j;
+                        const uint64_t job_src = src_jobs[idx].src;
+                        const uint64_t job_dst = src_jobs[idx].dst;
+                        if ((job_dst & 1ull) != 0u && !wait_output_y_zero_ready()) continue;
+                        mte.submit(job_src, job_dst, bytes);
                     }
                 }
             }

@@ -46,9 +46,12 @@ __aicore__ inline bool batch_metadata(const RunConfig& run) {
 
 // All ranks must agree. Use 4-row expert-wave Ready batches (batch_rows = 4) instead of 16,
 // letting T=128 send 2-expert waves (e0..e1 -> e2..e3 -> e4..e5) across all peers first.
+// Optional RunConfig::flags bit 5: shrink Dispatch send batch from 16 to 4 rows
+// (legacy non-split32 Dispatch only; in fused split32 mode bit 5 is kFlagCombineClos24Qp).
 inline constexpr uint32_t kFlagSmallBatch4 = 1u << 5;
 __aicore__ inline bool small_batch4(const RunConfig& run) {
-    return (run.flags & kFlagSmallBatch4) != 0u;
+    return ((run.flags & kFlagFusedDispatchCombine32) == 0u) &&
+           ((run.flags & kFlagSmallBatch4) != 0u);
 }
 __aicore__ inline uint32_t effective_batch_shift(const RunConfig& run) {
     return small_batch4(run) ? 2u : 4u;

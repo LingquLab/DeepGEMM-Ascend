@@ -82,6 +82,12 @@ inline constexpr uint32_t kWeightLayers = 2u;
 inline constexpr uint32_t kAllPoolsMask = (1u << kNumPools) - 1u;
 inline constexpr uint64_t kSwigluPrivateSyncBytes = kSignalStrideBytes;  // 128 B (MM-017 / S-V2-01)
 
+// Optional RunConfig::flags bit 5 (scoped to fused split32 + FullMesh 7x1, where
+// non-split32 Dispatch kFlagSmallBatch4 is unused): enable 24-QP CLOS Combine
+// (16x 6-port [0..15] + 8x 2-port [24..31] + 7x FullMesh = 31 SQs) with strict
+// intra-cabinet vs inter-cabinet QP isolation and zero extra UB.
+inline constexpr uint32_t kFlagCombineClos24Qp = 1u << 5;
+
 // Optional RunConfig::flags bit 6: delegate Stage 1b early zero-copy shared block emission
 // (b in [0, early_shared_blocks), g = 1) from Pool D (Dispatch) to Pool S (SwiGLU), so Pool D
 // starts route scanning & network TX at t = 0 while idle Pool S cores publish BlockDesc/RowDesc

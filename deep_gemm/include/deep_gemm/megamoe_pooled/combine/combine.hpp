@@ -22,6 +22,8 @@ struct DeviceIO {
     Queue data{0u}, control{kQueueBytes}, mesh{kQueueBytes};
     uint32_t mesh_peer = kNone;
     bool use_fullmesh_ = false;
+    bool use_clos24_ = false;
+    bool use_mesh_q_ = false;
     MteRowOps mte_ops;
     SegmentMte<MteRowOps> mte;
     bool async_mte;
@@ -59,9 +61,11 @@ struct DeviceIO {
                 return;
             }
         }
-        if (data.build_peers(run, peer_channels, cache, nullptr, &mesh, &mesh_peer)) {
+        if (data.build_peers(run, peer_channels, cache, nullptr, &mesh, &mesh_peer, id)) {
             peers = cache;
-            use_fullmesh_ = (mesh_peer != kNone && mesh.sq != nullptr && mte_ops.ub.mesh_wqe_out != 0u);
+            use_clos24_ = is_combine_clos24(run) && mte_ops.ub.mesh_wqe_out != 0u;
+            use_fullmesh_ = !use_clos24_ && (mesh_peer != kNone && mesh.sq != nullptr && mte_ops.ub.mesh_wqe_out != 0u);
+            use_mesh_q_ = (use_fullmesh_ || use_clos24_) && (mesh.sq != nullptr && mte_ops.ub.mesh_wqe_out != 0u);
         }
         else configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
     }
@@ -75,7 +79,7 @@ struct DeviceIO {
     __aicore__ void fast_send_backoff() const { DeviceMemOps::backoff(128u); }
     __aicore__ void reduce_tail_backoff() const { DeviceMemOps::backoff(500u); }
     __aicore__ bool has_pending_cq() const {
-        return data.can_poll() || (has_fullmesh() && mesh.can_poll());
+        return data.can_poll() || (has_mesh_queue() && mesh.can_poll());
     }
     __aicore__ void bulk_store_block_free(uint32_t slots, uint32_t q, uint32_t r) {
         if (!slots) return;
@@ -349,15 +353,16 @@ struct DeviceIO {
         publish_pool_error(run, PoolId::kC, static_cast<ErrorCode>(e.code),
             static_cast<ObjectKind>(e.object_kind), e.object_id, e.expected, e.observed);
     }
-    __aicore__ bool has_fullmesh() const { return use_fullmesh_; }
+    __aicore__ bool has_fullmesh() const { return use_fullmesh_ || use_clos24_; }
+    __aicore__ bool has_mesh_queue() const { return use_mesh_q_; }
     __aicore__ uint32_t poll_data() {
         uint32_t polls = poll_completions(data);
-        if (has_fullmesh()) polls += poll_completions(mesh);
+        if (has_mesh_queue()) polls += poll_completions(mesh);
         return polls;
     }
     __aicore__ uint32_t poll_data_tail() {
         uint32_t polls = poll_completions(data, 32u);
-        if (has_fullmesh()) polls += poll_completions(mesh, 32u);
+        if (has_mesh_queue()) polls += poll_completions(mesh, 32u);
         return polls;
     }
     __aicore__ uint32_t staged_data() const { return data.staged + mesh.staged; }
@@ -416,12 +421,12 @@ struct DeviceIO {
     __aicore__ void flush_ready() {
         ensure_mte3_non_atomic();
         data.flush();
-        if (has_fullmesh()) mesh.flush();
+        if (has_mesh_queue()) mesh.flush();
     }
     __aicore__ uint32_t service() {
         ensure_mte3_non_atomic();
         data.flush();
-        if (has_fullmesh()) mesh.flush();
+        if (has_mesh_queue()) mesh.flush();
         control.flush();
         const uint32_t polls = poll_data();
         return polls + poll_completions(control);
@@ -435,7 +440,7 @@ struct DeviceIO {
                (!mesh_goal || static_cast<uint32_t>(mesh.retired) >= mesh_goal);
     }
     __aicore__ bool drained() const {
-        return mte_idle() && data.drained() && (!has_fullmesh() || mesh.drained()) && control.drained();
+        return mte_idle() && data.drained() && (!has_mesh_queue() || mesh.drained()) && control.drained();
     }
     __aicore__ __ubuf__ SimtMteJob* deferred_mte_jobs() const {
         return reinterpret_cast<__ubuf__ SimtMteJob*>(
@@ -479,11 +484,11 @@ struct DeviceIO {
         mte.drain();
     }
     __aicore__ void flush_data(uint32_t threshold) {
-        if (data.staged >= threshold || (has_fullmesh() && mesh.staged >= threshold)) {
+        if (data.staged >= threshold || (has_mesh_queue() && mesh.staged >= threshold)) {
             ensure_mte3_non_atomic();
         }
         if (data.staged >= threshold) data.flush();
-        if (has_fullmesh() && mesh.staged >= threshold) mesh.flush();
+        if (has_mesh_queue() && mesh.staged >= threshold) mesh.flush();
     }
     __aicore__ void send_mte(uint64_t source, uint64_t destination, uint32_t bytes) {
         if ((destination & 1ull) != 0u && !wait_output_y_zero_ready()) return;
@@ -533,7 +538,11 @@ struct DeviceIO {
         if (mesh_goal) *mesh_goal = 0u;
         const bool in_seg = (m >= seg_begin && m < seg_end);
         if (!in_seg) {
-            if (!has_fullmesh() || shared || row.src_rank != mesh_peer) return true;
+            if (use_clos24_) {
+                if (shared || row.src_rank == run.shape.rank) return true;
+            } else if (!use_fullmesh_ || shared || row.src_rank != mesh_peer) {
+                return true;
+            }
         }
         const uint64_t z_offset = z_tile_byte_offset(s, m, 0, run.shape.hidden);
         const uint64_t source = run.workspace_base + run.regions.z.offset + z_offset;
@@ -639,7 +648,8 @@ struct DeviceIO {
         if (!async_mte || !peers || !data.sq || data.error || !mte_ops.ub.simt ||
             !count || count > kRowBatchBlocks) return false;
         const bool fm = has_fullmesh();
-        if (fm && mesh.error) return false;
+        const bool mesh_q = has_mesh_queue();
+        if (mesh_q && mesh.error) return false;
         total_rows = 0u;
         bool uniform16 = true;
         bool any_routed = false;
@@ -649,13 +659,15 @@ struct DeviceIO {
             if (batch[k].kind == 0u) any_routed = true;
             total_rows += n;
         }
-        const bool run_mesh = fm && any_routed;
-        if ((!total_rows && !run_mesh) || total_rows > kSimtMaxRows) return false;
+        const bool run_mesh = mesh_q && any_routed;
+        const bool run_clos24 = use_clos24_ && any_routed;
+        if ((!total_rows && !run_mesh && !run_clos24) || total_rows > kSimtMaxRows) return false;
         if (data.staged || (run_mesh && mesh.staged)) ensure_mte3_non_atomic();
         if (data.staged) data.flush();
         if (run_mesh && mesh.staged) mesh.flush();
         // Single-batch single-doorbell: one CQE covers the entire SIMT batch.
-        if (!data.can_reserve_batch(total_rows ? total_rows : 1u, 1u)) return false;
+        const uint32_t clos_reserve = run_clos24 ? kSimtMaxRows : (total_rows ? total_rows : 1u);
+        if (!data.can_reserve_batch(clos_reserve, 1u)) return false;
         if (run_mesh && !mesh.can_reserve_batch(kSimtMaxRows, 1u)) return false;
 
         did_defer = defer_mte && mte_ops.ub.deferred_mte &&
@@ -692,7 +704,7 @@ struct DeviceIO {
         hdr->total_rows = total_rows;
         hdr->start_head = data.head;
         const bool ro_mode = ro_unsignaled_mode();
-        const bool clos_cqe = !ro_mode || !defer_mte || data.need_mid_cqe(total_rows);
+        const bool clos_cqe = !ro_mode || !defer_mte || data.need_mid_cqe(clos_reserve);
         const bool mesh_cqe = !ro_mode || !defer_mte || (run_mesh && mesh.need_mid_cqe(kSimtMaxRows));
         if (clos_cqe_out) *clos_cqe_out = clos_cqe;
         if (mesh_cqe_out) *mesh_cqe_out = mesh_cqe;
@@ -703,9 +715,9 @@ struct DeviceIO {
         hdr->bad_flag = 0u;
         hdr->shared_atomic_y = atomic_y ? 1u : 0u;
         hdr->mesh_overflow = 0u;
-        if (run_mesh) {
+        if (run_mesh || run_clos24) {
             hdr->mesh_peer = mesh_peer;
-            hdr->mesh_start_head = mesh.head;
+            hdr->mesh_start_head = run_mesh ? mesh.head : 0u;
             hdr->mesh_count = 0u;
         }
         uint32_t prefix = 0u;
@@ -717,7 +729,7 @@ struct DeviceIO {
             hdr->ub_offset[k] = (fm && batch[k].kind == 0u)
                 ? (batch[k].ub_offset + batch[k].begin * static_cast<uint32_t>(sizeof(RowDesc)))
                 : batch[k].ub_offset;
-            if (run_mesh) {
+            if (run_mesh || run_clos24) {
                 hdr->full_valid[k] = batch[k].full_valid;
                 hdr->mesh_ub_offset[k] = batch[k].ub_offset;
             }
@@ -732,12 +744,19 @@ struct DeviceIO {
         fence<PIPE_S, PIPE_V>(7u);
         auto* row_cache_ptr = reinterpret_cast<__ubuf__ const uint8_t*>(
             static_cast<uintptr_t>(fm ? mte_ops.ub.mesh_rows : kRowCacheOffset));
-        asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),
-            hdr, row_cache_ptr, peers, simt_scratch(), mte_dst, simt_wqe_out());
-        if (run_mesh) {
-            asc_sync_pipe(PIPE_V);
-            asc_vf_call<simt_build_mesh_batch_vf>(cce::dim3(32u),
-                hdr, row_cache_ptr, peers, simt_mesh_wqe_out());
+        if (run_clos24) {
+            const uint32_t max_mte = did_defer ? (kMaxDeferredMteJobs - deferred_mte_count) : kSimtMaxRows;
+            asc_vf_call<simt_build_clos24_batch_vf>(cce::dim3(32u),
+                hdr, row_cache_ptr, peers, mte_dst, simt_wqe_out(), simt_mesh_wqe_out(),
+                kSimtMaxRows, run_mesh ? kSimtMaxRows : 0u, max_mte);
+        } else {
+            asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),
+                hdr, row_cache_ptr, peers, simt_scratch(), mte_dst, simt_wqe_out());
+            if (run_mesh) {
+                asc_sync_pipe(PIPE_V);
+                asc_vf_call<simt_build_mesh_batch_vf>(cce::dim3(32u),
+                    hdr, row_cache_ptr, peers, simt_mesh_wqe_out());
+            }
         }
         fence<PIPE_V, PIPE_MTE3>(6u);
         fence<PIPE_V, PIPE_S>(7u);
@@ -811,7 +830,7 @@ struct DeviceIO {
 
     __aicore__ void flush_unsignaled_cqe() {
         const bool need_d = data.has_unsignaled();
-        const bool need_m = has_fullmesh() && mesh.has_unsignaled();
+        const bool need_m = has_mesh_queue() && mesh.has_unsignaled();
         if (!need_d && !need_m) return;
         ensure_mte3_non_atomic();
         const bool staged_d = need_d && data.stage_cqe_nop_mte3();
@@ -834,7 +853,8 @@ struct DeviceIO {
             return false;
         }
         const bool fm = has_fullmesh();
-        if (fm && mesh.error) { wait_rows_batch(); return false; }
+        const bool mesh_q = has_mesh_queue();
+        if (mesh_q && mesh.error) { wait_rows_batch(); return false; }
         uint32_t total_rows = 0u;
         bool uniform16 = true;
         for (uint32_t k = 0u; k < count; ++k) {
@@ -843,7 +863,13 @@ struct DeviceIO {
             if (n != 16u) uniform16 = false;
             total_rows += n;
         }
-        if ((!total_rows && !fm) || total_rows > kSimtMaxRows ||
+        if (use_clos24_) {
+            if (clos_used >= kPrebuildMaxClosWqes || mte_used >= kPrebuildMaxMteJobs ||
+                (mesh_q && mesh_used >= kPrebuildMaxMeshWqes)) {
+                wait_rows_batch();
+                return false;
+            }
+        } else if ((!total_rows && !fm) || total_rows > kSimtMaxRows ||
             clos_used + total_rows > kPrebuildMaxClosWqes ||
             mte_used + total_rows > kPrebuildMaxMteJobs ||
             (fm && mesh_used + kSimtMaxRows > kPrebuildMaxMeshWqes)) {
@@ -912,15 +938,26 @@ struct DeviceIO {
         fence<PIPE_S, PIPE_V>(7u);
         auto* row_cache_ptr = reinterpret_cast<__ubuf__ const uint8_t*>(
             static_cast<uintptr_t>(fm ? mte_ops.ub.mesh_rows : kRowCacheOffset));
-        asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),
-            hdr, row_cache_ptr, peers, simt_scratch(),
-            prebuild_mte_buf() + mte_used,
-            prebuild_clos_buf() + clos_used * Queue::kWqeBytes);
-        if (fm) {
-            asc_sync_pipe(PIPE_V);
-            asc_vf_call<simt_build_mesh_batch_vf>(cce::dim3(32u),
+        if (use_clos24_) {
+            asc_vf_call<simt_build_clos24_batch_vf>(cce::dim3(32u),
                 hdr, row_cache_ptr, peers,
-                prebuild_mesh_buf() + mesh_used * Queue::kWqeBytes);
+                prebuild_mte_buf() + mte_used,
+                prebuild_clos_buf() + clos_used * Queue::kWqeBytes,
+                prebuild_mesh_buf() + mesh_used * Queue::kWqeBytes,
+                kPrebuildMaxClosWqes - clos_used,
+                mesh_q ? (kPrebuildMaxMeshWqes - mesh_used) : 0u,
+                kPrebuildMaxMteJobs - mte_used);
+        } else {
+            asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),
+                hdr, row_cache_ptr, peers, simt_scratch(),
+                prebuild_mte_buf() + mte_used,
+                prebuild_clos_buf() + clos_used * Queue::kWqeBytes);
+            if (fm) {
+                asc_sync_pipe(PIPE_V);
+                asc_vf_call<simt_build_mesh_batch_vf>(cce::dim3(32u),
+                    hdr, row_cache_ptr, peers,
+                    prebuild_mesh_buf() + mesh_used * Queue::kWqeBytes);
+            }
         }
         fence<PIPE_V, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
@@ -931,7 +968,7 @@ struct DeviceIO {
         for (uint32_t k = 0u; k < count; ++k) {
             auto& mt = metas[batch[k].block];
             const uint32_t ec = hdr->block_urma_end[k];
-            const uint32_t em = fm ? hdr->block_mesh_end[k] : 0u;
+            const uint32_t em = mesh_q ? hdr->block_mesh_end[k] : 0u;
             const uint32_t et = hdr->block_mte_end[k];
             mt.clos_off = static_cast<uint16_t>(clos_used + prev_c);
             mt.clos_cnt = static_cast<uint16_t>(ec ? (ec - prev_c) : 0u);
@@ -945,7 +982,7 @@ struct DeviceIO {
             mt.valid = 1u;
         }
         clos_used += hdr->urma_count;
-        if (fm) mesh_used += hdr->mesh_count;
+        if (mesh_q) mesh_used += hdr->mesh_count;
         mte_used += hdr->mte_count;
         return true;
     }
@@ -960,7 +997,7 @@ struct DeviceIO {
                                         uint32_t* rows_sent_out = nullptr) {
         if (!async_mte || !data.sq || data.error || !mte_ops.ub.prebuild_clos ||
             !count || count > kRowBatchBlocks) return false;
-        const bool fm = has_fullmesh();
+        const bool fm = has_mesh_queue();
         if (fm && mesh.error) return false;
 
         uint32_t clos_total = 0u, mesh_total = 0u, mte_total = 0u;

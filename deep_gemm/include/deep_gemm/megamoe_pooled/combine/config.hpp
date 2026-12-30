@@ -114,11 +114,77 @@ __aicore__ inline bool is_combine_fullmesh(uint32_t flags) {
 __aicore__ inline bool is_combine_fullmesh(const RunConfig& run) {
     return is_combine_fullmesh(run.flags);
 }
+__aicore__ inline bool is_combine_clos24(uint32_t flags) {
+    return is_fused_dc32(flags) && is_combine_fullmesh(flags) &&
+           ((flags & kFlagCombineClos24Qp) != 0u);
+}
+__aicore__ inline bool is_combine_clos24(const RunConfig& run) {
+    return is_combine_clos24(run.flags);
+}
 // Matches Split32 Dispatch's 7 FullMesh QP owner mapping (workers 8..14):
 //   fm_lane = w - 8, fm_peer = (self & ~7) | (((self & 7) + 1 + fm_lane) & 7).
 __aicore__ inline uint32_t fullmesh_owner_for_peer(uint32_t self_rank, uint32_t peer) {
     const uint32_t delta = ((peer & 7u) + 8u - (self_rank & 7u)) & 7u;
     return delta ? (8u + (delta - 1u)) : kNone;
+}
+
+// 64P 24-QP CLOS + 7-QP FullMesh (31 SQs, Dispatch Split32 symmetric) router:
+//   S0 (w=0)          : sq0 = inter-cab 6p (q6=0)                         [1 SQ; control=Abort QP 16]
+//   w=1..4  (4 NonFM) : sq0 = intra-cab 6p (q6=0..3), sq1 = inter-cab 2p (q2=0..3)
+//   w=5..7,15 (4 NonFM): sq0 = inter-cab 6p (q6=1..4), sq1 = intra-cab 2p (q2=0..3)
+//   w=8..11 (4 FM_S)  : sq0 = intra-cab 6p (q6=4..7), sq1 = FullMesh (lane 0..3)
+//   w=12..14 (3 FM_S) : sq0 = inter-cab 6p (q6=5..7), sq1 = FullMesh (lane 4..6)
+// Strict intra/inter-cabinet physical QP isolation:
+//   QP  0.. 7 = intra-cab 6p (18 peers/rank, TX 2..3, RX 1..3)
+//   QP  8..15 = inter-cab 6p (24 peers/rank, exact TX 3/3, RX 3/3)
+//   QP 24..27 = intra-cab 2p ( 6 peers/rank, exact TX 1..2, RX 1..2)
+//   QP 28..31 = inter-cab 2p ( 8 peers/rank, exact TX 2/2, RX 2/2)
+struct Clos24Route {
+    uint8_t worker;   // owning Send worker in [0..15]
+    uint8_t sq_slot;  // 0 = primary data (6p), 1 = secondary mesh (2p or FullMesh)
+    uint8_t is_fm;    // 1 = intra-node FullMesh (domain + 1000), 0 = CLOS (domain)
+    uint8_t qp;       // physical QP in [0..15], [24..31], or [0..7] (mesh_info)
+};
+__aicore__ inline Clos24Route clos24_route_for_peer(uint32_t self_rank, uint32_t peer) {
+    constexpr uint8_t kInter6pW[8] = {0u, 5u, 6u, 7u, 15u, 12u, 13u, 14u};
+    constexpr uint8_t kIntra6pW[8] = {1u, 2u, 3u, 4u, 8u, 9u, 10u, 11u};
+    constexpr uint8_t kInter2pW[4] = {1u, 2u, 3u, 4u};
+    constexpr uint8_t kIntra2pW[4] = {5u, 6u, 7u, 15u};
+    if ((self_rank >> 3u) == (peer >> 3u)) {
+        const uint32_t delta = ((peer & 7u) + 8u - (self_rank & 7u)) & 7u;
+        return {static_cast<uint8_t>(delta ? (8u + (delta - 1u)) : 0u),
+                1u, 1u, static_cast<uint8_t>(peer & 7u)};
+    }
+    if ((self_rank >> 5u) != (peer >> 5u)) {
+        const uint32_t y = ((peer & 31u) + self_rank) & 31u;
+        if ((y & 3u) == 0u) {
+            const uint32_t q2 = (y >> 2u) & 3u;
+            return {kInter2pW[q2], 1u, 0u, static_cast<uint8_t>(28u + ((q2 + self_rank) & 3u))};
+        }
+        const uint32_t idx6 = (y >> 2u) * 3u + ((y & 3u) - 1u);
+        const uint32_t q6 = idx6 & 7u;
+        return {kInter6pW[q6], 0u, 0u, static_cast<uint8_t>(8u + ((q6 + self_rank) & 7u))};
+    }
+    const uint32_t r_n = (self_rank >> 3u) & 3u;
+    const uint32_t p_n = (peer >> 3u) & 3u;
+    const uint32_t dn = ((p_n + 4u - r_n) & 3u) - 1u;
+    const uint32_t lane = ((peer & 7u) + (self_rank & 7u) + r_n) & 7u;
+    if ((lane & 3u) == 0u) {
+        const uint32_t idx2 = dn * 2u + (lane >> 2u);
+        const uint32_t q2 = idx2 & 3u;
+        return {kIntra2pW[q2], 1u, 0u, static_cast<uint8_t>(24u + ((q2 + self_rank) & 3u))};
+    }
+    const uint32_t idx6 = dn * 6u + (lane >> 2u) * 3u + ((lane & 3u) - 1u);
+    const uint32_t q6 = idx6 & 7u;
+    return {kIntra6pW[q6], 0u, 0u, static_cast<uint8_t>((q6 + self_rank) & 7u)};
+}
+__aicore__ inline uint32_t clos24_primary_qp(uint32_t self_rank, uint32_t worker) {
+    // Inverse of kIntra6pW / kInter6pW: maps worker in [0..15] -> primary 6p QP in [0..15].
+    constexpr uint8_t kIsInter[16] = {1, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1};
+    constexpr uint8_t kLane6[16]   = {0, 0, 1, 2, 3, 1, 2, 3, 4, 5, 6, 7, 5, 6, 7, 4};
+    if (worker >= 16u) return 0u;
+    const uint32_t base = kIsInter[worker] ? 8u : 0u;
+    return base + ((kLane6[worker] + self_rank) & 7u);
 }
 __aicore__ inline uint32_t effective_pool_size(const RunConfig& run) {
     if (is_fused_dc32(run)) {
@@ -729,8 +795,11 @@ inline void validate(const RunConfig& run) {
         throw std::invalid_argument("Combine output/RMS parameters");
     const auto* channels = reinterpret_cast<const CommChannelDesc*>(run.comm_channels_ptr);
     const bool fullmesh = is_combine_fullmesh(run);
+    const bool clos24 = is_combine_clos24(run);
     if (fullmesh && (s.num_ranks <= 8u || g.send < 15u || !send_ub_plan(s.hidden, s.num_ranks).mesh_wqe_out))
         throw std::invalid_argument("Combine FullMesh 7x1 requires >=15 senders, >8 ranks, and UB capacity");
+    if (clos24 && (s.num_ranks != 64u || g.send != 16u))
+        throw std::invalid_argument("Combine 24-QP CLOS requires world=64 and 16 Send workers");
     RemoteRegion peer_return[kMaxRanks]{}, peer_ready[kMaxRanks]{};
     const uint64_t control_bytes = uint64_t{s.num_ranks} * kSignalStrideBytes;
     for (uint32_t worker = 0; worker < g.send; ++worker) {
@@ -772,18 +841,37 @@ inline void validate(const RunConfig& run) {
                     !registered_source(c, run.workspace_base + run.regions.c_send_staging.offset +
                         uint64_t{worker} * kSignalStrideBytes, 4))
                     throw std::invalid_argument("Combine Z/epoch source registration");
+                const Clos24Route rt24 = clos24 ? clos24_route_for_peer(s.rank, peer) : Clos24Route{};
                 const bool is_fm_peer = fullmesh &&
                     ((peer >> 3u) == (s.rank >> 3u)) &&
                     (worker == fullmesh_owner_for_peer(s.rank, peer));
+                const bool is_2p_peer = clos24 && !rt24.is_fm &&
+                    (worker == rt24.worker) && (rt24.sq_slot == 1u);
                 if (is_fm_peer) {
                     if (mesh_queue || (queue && c.domain_id == queue->domain_id))
                         throw std::invalid_argument("Combine FullMesh QP must use distinct domain");
                     mesh_queue = channel;
+                } else if (is_2p_peer) {
+                    if (mesh_queue && !same_queue(*mesh_queue, c))
+                        throw std::invalid_argument("Combine 24-QP secondary 2p SQ/CQ mismatch");
+                    if (queue && (c.domain_id != queue->domain_id ||
+                                  c.physical_sq_id == queue->physical_sq_id ||
+                                  c.physical_cq_id == queue->physical_cq_id))
+                        throw std::invalid_argument("Combine 24-QP secondary 2p must be disjoint from primary 6p");
+                    mesh_queue = channel;
                 } else {
                     if (queue && !same_queue(*queue, c))
                         throw std::invalid_argument("Combine Send data QP or SQ depth mismatch");
-                    if (mesh_queue && c.domain_id == mesh_queue->domain_id)
-                        throw std::invalid_argument("Combine FullMesh QP domain conflicts with CLOS");
+                    if (mesh_queue) {
+                        if (clos24 && worker != 0u && !(worker >= 8u && worker <= 14u)) {
+                            if (c.domain_id != mesh_queue->domain_id ||
+                                c.physical_sq_id == mesh_queue->physical_sq_id ||
+                                c.physical_cq_id == mesh_queue->physical_cq_id)
+                                throw std::invalid_argument("Combine 24-QP primary 6p conflicts with secondary 2p");
+                        } else if (c.domain_id == mesh_queue->domain_id) {
+                            throw std::invalid_argument("Combine FullMesh QP domain conflicts with CLOS");
+                        }
+                    }
                     queue = channel;
                 }
             }

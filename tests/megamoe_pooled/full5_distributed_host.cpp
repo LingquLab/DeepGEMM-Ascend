@@ -173,6 +173,7 @@ struct Full5Options {
     uint32_t combine_reduce_safe = 1u;         // 1: Combine Reduce safe fallback to 4B probe + finer tail chunking (bit 29)
     uint32_t combine_fast_send = 1u;           // 1: Combine Send g_done_bitmap tight wait + single-block scalar WQE patch (bit 30)
     uint32_t combine_fast_finish = 1u;         // 1: Combine S0 SIMT block_free + lean finish + final-block Routed GMM2 flush (bit 31)
+    uint32_t combine_clos24 = 0u;              // 1: Combine 24-QP CLOS (16x6p + 8x2p + 7xFM = 31 SQs, intra/inter-cab isolated, bit 5)
 
     uint32_t nnodes = 1u;
     uint32_t node_rank = 0u;
@@ -357,6 +358,7 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--combine-reduce-safe") o.combine_reduce_safe = parse_u32(v);
         else if (k == "--combine-fast-send") o.combine_fast_send = parse_u32(v);
         else if (k == "--combine-fast-finish") o.combine_fast_finish = parse_u32(v);
+        else if (k == "--combine-clos24") o.combine_clos24 = parse_u32(v);
         else if (k == "--clock-align-mode") o.clock_align_mode = v;
         else if (k == "--nnodes") o.nnodes = parse_u32(v);
         else if (k == "--node-rank") o.node_rank = parse_u32(v);
@@ -1504,7 +1506,14 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         }
         const bool c_mixed = (o.qp_ports == "auto");
         const uint32_t c_six = c_mixed ? (senders - senders / 4u) : senders;
-        const uint32_t c_abort_qp = 16u;  // six-port, disjoint from [0..15] and [24..27]
+        const uint32_t c_abort_qp = 16u;  // six-port, disjoint from [0..15] and [24..31]
+        const bool use_clos24 = (o.combine_clos24 != 0u) && (c_intra == "mesh") &&
+                                (world == 64u) && (senders == 16u) && c_mixed;
+        if (o.combine_clos24 != 0u) {
+            require(use_clos24,
+                    "--combine-clos24 1 requires --split32 1 --combine-intra mesh --qp-ports auto world=64 senders=16");
+            run.flags |= p::kFlagCombineClos24Qp;
+        }
         auto combine_fused_qp = [&](uint32_t entry) -> uint32_t {
             const uint32_t slot = (entry + rank) % senders;
             return (slot < c_six) ? slot : (24u + (slot - c_six));
@@ -1516,6 +1525,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             const bool use_fm_peer = same_node_peer && (c_intra == "mesh");
             const uint32_t fm_owner = use_fm_peer ? c::fullmesh_owner_for_peer(rank, peer) : p::kNone;
             const uint32_t fm_qp = peer & 7u;
+            const c::Clos24Route rt24 = use_clos24 ? c::clos24_route_for_peer(rank, peer) : c::Clos24Route{};
             const auto& remote_reg = registry->regions[peer];
             const uint64_t remote_raw_mte = reinterpret_cast<uintptr_t>(args.peerMems[peer]);
             const uint64_t remote_raw_urma = reinterpret_cast<uintptr_t>(remote_reg.base);
@@ -1525,7 +1535,13 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             for (uint32_t entry = 0u; entry <= senders; ++entry) {
                 const bool is_abort = (entry == senders);
                 const bool use_mesh_qp = !is_abort && use_fm_peer && (entry == fm_owner);
-                const uint32_t qp = is_abort ? c_abort_qp : (use_mesh_qp ? fm_qp : combine_fused_qp(entry));
+                const bool use_2p_qp = !is_abort && use_clos24 && !rt24.is_fm &&
+                                       (entry == rt24.worker) && (rt24.sq_slot == 1u);
+                const uint32_t qp = is_abort ? c_abort_qp
+                    : (use_mesh_qp ? fm_qp
+                       : (use_2p_qp ? static_cast<uint32_t>(rt24.qp)
+                          : (use_clos24 ? c::clos24_primary_qp(rank, entry)
+                             : combine_fused_qp(entry))));
                 p::CommChannelDesc cd{};
                 cd.owner_pool = static_cast<uint32_t>(p::PoolId::kC);
                 cd.backend = static_cast<uint32_t>(use_mte ? p::CommBackend::kMte : p::CommBackend::kTileXrUrma);
@@ -2013,13 +2029,13 @@ void execute(Runtime& rt, const Full5Options& o) {
     const uint32_t E = world * o.local_experts;
 
     // Cross-rank launch contract check before interpreting any remote regions.
-    const std::array<uint64_t, 33> contract{
+    const std::array<uint64_t, 34> contract{
         o.nnodes, o.local_ranks, o.tokens, Tmax, o.local_experts, o.topk, o.shared, o.hidden,
         o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc, o.verify, o.warmup, o.iterations,
         o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms},
         uint64_t{o.qp_ports == "six"}, o.split32, o.rank_cq, o.shared_fixpipe_atomic,
         o.gmm_tail_flush, o.combine_prebuild, o.combine_ro_noso,
-        o.combine_reduce_safe, o.combine_fast_send, o.combine_fast_finish};
+        o.combine_reduce_safe, o.combine_fast_send, o.combine_fast_finish, o.combine_clos24};
     for (const auto& peer : rt.gather(contract)) {
         require(peer == contract, "rank configuration mismatch across cluster");
     }

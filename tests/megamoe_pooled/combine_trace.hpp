@@ -685,7 +685,7 @@ struct Observer : c::DeviceIO {
         const auto before = Base::data.cq_tail;
         const auto start = now();
         const auto attempts = c::poll_completions(Base::data, budget);
-        if (Base::has_fullmesh()) (void)c::poll_completions(Base::mesh, budget);
+        if (Base::has_mesh_queue()) (void)c::poll_completions(Base::mesh, budget);
         if (!attempts) return;
         const uint32_t retired = Base::data.cq_tail - before;
         polls += attempts;
@@ -713,7 +713,7 @@ struct Observer : c::DeviceIO {
             const auto start = now();
             const auto committed = Base::data.committed;
             Base::data.flush();
-            if (Base::has_fullmesh()) Base::mesh.flush();
+            if (Base::has_mesh_queue()) Base::mesh.flush();
             record_commit(committed);
             Base::control.flush();
             count_polls(false);

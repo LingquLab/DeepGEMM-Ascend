@@ -940,6 +940,14 @@ struct MteRowOps {
                 asc_store_l2_cache_mode::NOTALLOC_CLEAN);
         }
     }
+    __aicore__ void ensure_non_atomic() {
+        if (atomic_bf16) {
+            asc_sync_pipe(PIPE_MTE3);
+            asc_set_atomic_none();
+            fence<PIPE_S, PIPE_MTE3>(5u);
+            atomic_bf16 = false;
+        }
+    }
     __aicore__ void signal_reuse(uint32_t stage) {
         deep_gemm::notify<PIPE_MTE3, PIPE_MTE2>(PipeEvent<PIPE_MTE3, PIPE_MTE2>{stage});
     }

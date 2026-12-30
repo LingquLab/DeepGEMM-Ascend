@@ -381,10 +381,12 @@ struct DeviceIO {
         return false;
     }
     __aicore__ void flush_ready() {
+        mte_ops.ensure_non_atomic();
         data.flush();
         if (has_fullmesh()) mesh.flush();
     }
     __aicore__ uint32_t service() {
+        mte_ops.ensure_non_atomic();
         data.flush();
         if (has_fullmesh()) mesh.flush();
         control.flush();
@@ -440,8 +442,8 @@ struct DeviceIO {
         mte.drain();
     }
     __aicore__ void flush_data(uint32_t threshold) {
-        if (data.staged >= threshold) data.flush();
-        if (has_fullmesh() && mesh.staged >= threshold) mesh.flush();
+        if (data.staged >= threshold) { mte_ops.ensure_non_atomic(); data.flush(); }
+        if (has_fullmesh() && mesh.staged >= threshold) { mte_ops.ensure_non_atomic(); mesh.flush(); }
     }
     __aicore__ void send_mte(uint64_t source, uint64_t destination, uint32_t bytes) {
         if ((destination & 1ull) != 0u && !wait_output_y_zero_ready()) return;
@@ -464,7 +466,7 @@ struct DeviceIO {
             if (control_word && !remote_address(*c, true, offset, 32u, destination)) {
                 configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
             }
-            if (control_word) mte_copy(source, destination, 32u);
+            if (control_word) { mte_ops.ensure_non_atomic(); mte_copy(source, destination, 32u); }
             else send_mte(source, destination, bytes);
             goal = 0;
             return true;
@@ -570,8 +572,8 @@ struct DeviceIO {
         }
         const bool run_mesh = fm && any_routed;
         if ((!total_rows && !run_mesh) || total_rows > kSimtMaxRows) return false;
-        if (data.staged) data.flush();
-        if (run_mesh && mesh.staged) mesh.flush();
+        if (data.staged) { mte_ops.ensure_non_atomic(); data.flush(); }
+        if (run_mesh && mesh.staged) { mte_ops.ensure_non_atomic(); mesh.flush(); }
         // Single-batch single-doorbell: one CQE covers the entire SIMT batch.
         if (!data.can_reserve_batch(total_rows ? total_rows : 1u, 1u)) return false;
         if (run_mesh && !mesh.can_reserve_batch(kSimtMaxRows, 1u)) return false;
@@ -677,11 +679,13 @@ struct DeviceIO {
 
     __aicore__ void flush_simt_urma(uint32_t urma_count) {
         if (!urma_count) return;
+        mte_ops.ensure_non_atomic();
         data.flush_external(simt_wqe_out(), urma_count, true);
     }
 
     __aicore__ void flush_simt_mesh(uint32_t mesh_count) {
         if (!mesh_count) return;
+        mte_ops.ensure_non_atomic();
         mesh.flush_external(simt_mesh_wqe_out(), mesh_count, true);
     }
 
@@ -729,6 +733,7 @@ struct DeviceIO {
                     return mesh.write_cached(entry, source, dst, 4u, goal);
                 }
                 if (is_mte(entry->backend)) {
+                    mte_ops.ensure_non_atomic();
                     mte_copy(source, dst, 32u);
                     return true;
                 }

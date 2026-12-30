@@ -285,7 +285,7 @@ struct Reducer {
                 for (uint32_t t = tok_begin; t < tok_end; ++t) {
                     copy_ub_to_gm(y_base + uint64_t{t} * run.shape.hidden, zero_row,
                                   1, run.shape.hidden, row_bytes,
-                                  asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                                  asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
                 }
             }
         } else if (run.shape.num_shared_experts && run.regions.shared_out.bytes > 0u) {

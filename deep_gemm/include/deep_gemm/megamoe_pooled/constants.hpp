@@ -99,6 +99,20 @@ inline constexpr uint32_t kFlagFusedDispatchCombine32 = 1u << 7;
 // Combine Send workers 8..14) for intra-node Combine traffic instead of MTE
 // or shared CLOS QPs (zero IPC peerMems dependency, dedicated intra-node link).
 inline constexpr uint32_t kFlagCombineFullmesh7x1 = 1u << 12;
+// Optional RunConfig::flags bit 13 (Step C1): when Stage 18 BF16 shared atomic-y
+// is active (F==1, BF16, !RMSNorm, sentinel Reduce), Pool G SharedGMM2 writes
+// directly to output_y via Fixpipe (copy_l0c_to_gm + asc_set_atomic_add_bfloat)
+// once Combine finishes output_y zeroing, eliminating Combine's Z->output_y copy.
+inline constexpr uint32_t kFlagGmmDirectSharedAtomicY = 1u << 13;
+// Optional RunConfig::flags bit 14 (Step B1): wake borrowed Pool W Reduce helpers
+// when Pool G enters pure local SharedGMM2 tail (routed_tail_ready == epoch,
+// ~30 us before g_end) instead of waiting for g_end.
+inline constexpr uint32_t kFlagEarlyPoolWReduce = 1u << 14;
+// Optional RunConfig::flags bit 15 (Step B2 / Fixed P0): in sentinel mode, let
+// S1..S15 enter dynamic Reduce immediately after submitting their last block
+// and draining local MTE, polling URMA tail CQEs per token (~1 us) so data_done
+// publishes with zero lag while hiding tail CQE wait behind Reduce work.
+inline constexpr uint32_t kFlagCombineSendEarlyReduce = 1u << 15;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS
 #define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 16u

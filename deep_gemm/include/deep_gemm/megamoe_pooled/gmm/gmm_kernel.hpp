@@ -209,6 +209,8 @@ private:
     uint32_t l0b_stage_idx_ = 0u;
     bool wait_before_l0a_load_ = true;
     uint32_t fix_evt_toggle_ = 0u;
+    bool atomic_bf16_active_ = false;
+    bool y_zero_seen_ = false;
     PendingFix pending_fix_{};
     ShapeCache shape_cache_{};
 
@@ -276,6 +278,11 @@ public:
 
     __aicore__ inline void finish() {
         flush_pending();
+        if (atomic_bf16_active_) {
+            asc_sync_pipe(PIPE_FIX);
+            asc_set_atomic_none();
+            atomic_bf16_active_ = false;
+        }
         trace_.flush_count();
         asc_sync_pipe(PIPE_ALL);
     }
@@ -287,6 +294,25 @@ public:
     ) {
         const bool is_shared = (task.kind == static_cast<uint32_t>(BlockKind::kShared));
         const bool is_linear1 = (task.layer == 1u);
+        const bool direct_shared_atomic_y =
+            !is_linear1 && is_shared &&
+            ((cfg.flags & kFlagGmmDirectSharedAtomicY) != 0u) &&
+            !cfg.output_is_fp32 && !cfg.enable_rms_norm && cfg.output_y != 0u;
+
+        // Step C1: Ensure Combine native R workers finished zeroing output_y before
+        // issuing the first Fixpipe BF16 atomic-add into output_y (normally already
+        // done at ~325 us, ~250+ us before SharedGMM2 starts -> zero wait).
+        if (direct_shared_atomic_y && !y_zero_seen_) {
+            auto* yz = output_y_zero_ready_ptr(cfg.workspace_base, cfg.regions);
+            while (asc_load_dev(yz) != cfg.epoch) {
+                if (should_abort()) {
+                    flush_pending();
+                    return;
+                }
+            }
+            asc_sync_data_barrier(DSB_DDR);
+            y_zero_seen_ = true;
+        }
 
         // Only flush a deferred GMM1 GUReady up front if this GMM2 task consumes the SAME block slot
         // (avoids stalling SwiGLU->ActReady on our own block while keeping cross-block/same-layer Fixpipe overlapped).
@@ -396,6 +422,12 @@ public:
             out_stride_elems = kBlockN;
             ready_sig = signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
                                    gu_ready_flat_idx(task.slot, task.n_tile, Amax));
+        } else if (direct_shared_atomic_y) {
+            out_dst = reinterpret_cast<__gm__ bfloat16_t*>(static_cast<uintptr_t>(cfg.output_y)) +
+                      static_cast<uint64_t>(task.first) * H + static_cast<uint64_t>(task.n_tile) * kBlockN;
+            out_stride_elems = H;
+            ready_sig = signal_ptr(cfg.workspace_base, cfg.regions.z_ready,
+                                   z_ready_flat_idx(task.slot, task.n_tile, O));
         } else {
             out_dst = region_ptr<bfloat16_t>(
                 cfg.workspace_base, cfg.regions.z,
@@ -438,7 +470,9 @@ public:
             (cfg.gmm_dynamic_l2_evict != 0u && is_linear1)
                 ? asc_store_l2_cache_mode::NORMAL_LAST_VICTIM
                 : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
-        if (!is_linear1 && auto_l2 && !keep_z_fv) {
+        if (direct_shared_atomic_y) {
+            out_l2_hint = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
+        } else if (!is_linear1 && auto_l2 && !keep_z_fv) {
             out_l2_hint = asc_store_l2_cache_mode::NOTALLOC_CLEAN;
         }
 
@@ -607,8 +641,19 @@ public:
                     if (!is_last_k) continue;
 
                     // Flush previous tile's deferred Fixpipe publish right before issuing new Fixpipe stores
-                    if (n_idx == 0u && pending_fix_.active) {
-                        flush_pending();
+                    if (n_idx == 0u) {
+                        if (pending_fix_.active) {
+                            flush_pending();
+                        }
+                        if (direct_shared_atomic_y != atomic_bf16_active_) {
+                            asc_sync_pipe(PIPE_FIX);
+                            if (direct_shared_atomic_y) {
+                                asc_set_atomic_add_bfloat();
+                            } else {
+                                asc_set_atomic_none();
+                            }
+                            atomic_bf16_active_ = direct_shared_atomic_y;
+                        }
                     }
                     copy_l0c_to_gm(out_dst + n_idx, l0c_mad, valid_m, kMadN, out_stride_elems, out_l2_hint);
                 }

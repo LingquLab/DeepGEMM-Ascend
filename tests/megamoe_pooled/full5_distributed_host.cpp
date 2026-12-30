@@ -164,6 +164,9 @@ struct Full5Options {
 
     uint32_t split32 = 0u;                     // 1: fuse 32-core Dispatch (16TX+16RX) + Combine (16Send+16Reduce) on AIV 32..63
     uint32_t rank_cq = 0u;                     // split32 Phase0->Phase1 rank_cq barrier (0=per_qp, 1=rank_cq)
+    uint32_t shared_fixpipe_atomic = 1u;       // 1: Step C1 SharedGMM2 Fixpipe direct BF16 atomic-add to output_y (when F==1 BF16 !RMS)
+    uint32_t early_w_reduce = 1u;              // 1: Step B1 wake borrowed Pool W helpers at routed_tail_ready (~30 us before g_end)
+    uint32_t send_early_reduce = 1u;           // 1: Step B2 let S1..S15 enter Reduce before tail URMA CQE drain (per-token poll)
 
     uint32_t nnodes = 1u;
     uint32_t node_rank = 0u;
@@ -339,6 +342,9 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--send-order") o.send_order = v;
         else if (k == "--split32") o.split32 = parse_u32(v);
         else if (k == "--rank-cq") o.rank_cq = parse_u32(v);
+        else if (k == "--shared-fixpipe-atomic") o.shared_fixpipe_atomic = parse_u32(v);
+        else if (k == "--early-w-reduce") o.early_w_reduce = parse_u32(v);
+        else if (k == "--send-early-reduce") o.send_early_reduce = parse_u32(v);
         else if (k == "--clock-align-mode") o.clock_align_mode = v;
         else if (k == "--nnodes") o.nnodes = parse_u32(v);
         else if (k == "--node-rank") o.node_rank = parse_u32(v);
@@ -1993,11 +1999,11 @@ void execute(Runtime& rt, const Full5Options& o) {
     const uint32_t E = world * o.local_experts;
 
     // Cross-rank launch contract check before interpreting any remote regions.
-    const std::array<uint64_t, 26> contract{
+    const std::array<uint64_t, 27> contract{
         o.nnodes, o.local_ranks, o.tokens, Tmax, o.local_experts, o.topk, o.shared, o.hidden,
         o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc, o.verify, o.warmup, o.iterations,
         o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms},
-        uint64_t{o.qp_ports == "six"}, o.split32, o.rank_cq};
+        uint64_t{o.qp_ports == "six"}, o.split32, o.rank_cq, o.shared_fixpipe_atomic};
     for (const auto& peer : rt.gather(contract)) {
         require(peer == contract, "rank configuration mismatch across cluster");
     }
@@ -2027,6 +2033,19 @@ void execute(Runtime& rt, const Full5Options& o) {
     run.gmm_deferred_fix_publish = (o.gmm_opt & 1u) ? 1u : 0u;
     run.gmm_dynamic_l2_evict = (o.gmm_opt & 2u) ? 1u : 0u;
     run.reserved = o.gmm_opt & ~3u;
+    const uint32_t total_c_for_flags = c::full5_combine_total_workers(run);
+    if (o.shared_fixpipe_atomic != 0u &&
+        c::shared_atomic_y_eligible(run, total_c_for_flags)) {
+        run.flags |= p::kFlagGmmDirectSharedAtomicY;
+    }
+    if (o.early_w_reduce != 0u &&
+        (run.flags & p::kFlagGmmDirectSharedAtomicY) != 0u) {
+        run.flags |= p::kFlagEarlyPoolWReduce;
+    }
+    if (o.send_early_reduce != 0u &&
+        c::sentinel_reduce_eligible(run, total_c_for_flags)) {
+        run.flags |= p::kFlagCombineSendEarlyReduce;
+    }
 
     const auto d_priv = d::recommended_dispatch_private_sizes(
         run.shape, false, 0u, 0u, 0u, d::kDefaultPayloadBatchRows, 0u, p::kMaxAIVCores, fused);

@@ -288,7 +288,7 @@ struct Observer : c::DeviceIO {
         if (wt != nullptr) {
             bool any_shared = false;
             for (uint32_t k = 0u; k < count; ++k) {
-                if (batch[k].kind != 0u) { any_shared = true; break; }
+                if (batch[k].kind != 0u && batch[k].end > batch[k].begin) { any_shared = true; break; }
             }
             emit_event(t0, now(),
                        any_shared ? CombineTraceKind::kSendShared : CombineTraceKind::kSendBatch,
@@ -303,9 +303,9 @@ struct Observer : c::DeviceIO {
         if (wt != nullptr) emit_event(t0, now(), CombineTraceKind::kDrainMte, static_cast<uint32_t>(why), 0u);
     }
     __aicore__ void poll_data_tail() {
-        const auto t0 = wt != nullptr ? now() : 0u;
+        const auto t0 = (wt != nullptr && !reducing) ? now() : 0u;
         Base::poll_data_tail();
-        if (wt != nullptr) {
+        if (wt != nullptr && !reducing) {
             const auto t1 = now();
             if (!tail_wait_active) {
                 tail_wait_active = true;
@@ -386,7 +386,7 @@ struct Observer : c::DeviceIO {
         if (wt != nullptr) emit_event(t0, now(), CombineTraceKind::kPreArrivalWait, 1u, 1u);
     }
     __aicore__ void start_reduce() {
-        if (!reducing) { mark(first_reduce, now()); reducing = true; }
+        if (!reducing) { flush_tail_wait(); mark(first_reduce, now()); reducing = true; }
     }
     __aicore__ void prefetch(uint32_t stage, uint32_t token, const uint32_t* ids, uint32_t count) {
         flush_reduce_waits();
@@ -442,9 +442,12 @@ struct Observer : c::DeviceIO {
             notify_done_tick = now();
             mark(notify_done, notify_done_tick);
             if (wt != nullptr) {
-                const uint64_t span_begin = reducing ? reduce_done_tick : data_done_tick;
+                const uint64_t span_begin = data_done_tick ? data_done_tick
+                                                           : (reducing ? reduce_done_tick : 0u);
                 if (span_begin && notify_done_tick >= span_begin)
                     emit_event(span_begin, notify_done_tick, CombineTraceKind::kNotifyReady, 0u, 0u);
+                if (reduce_step_t0 != 0u && notify_done_tick > reduce_step_t0)
+                    reduce_step_t0 = notify_done_tick;
             }
         } else if (index < Base::p.errors) {
             flush_reduce_waits();

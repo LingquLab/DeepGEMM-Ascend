@@ -2278,7 +2278,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
         if (q >= kJobPoolCap && jobs[jidx].active != 0u) return false;
         const bool is_routed = (blk_kind[s] == static_cast<uint8_t>(BlockKind::kRouted));
         const uint32_t num_tiles = (layer == 1u) ? (is_routed ? A_routed : A_shared) : O;
-        const uint32_t parity_key = is_routed ? static_cast<uint32_t>(blk_expert[s]) : blk_b[s];
+        const uint32_t parity_key = blk_b[s];
         const uint32_t split_n = dual_half ? half_domain_split_n(num_tiles, parity_key, parity_alt)
                                            : (dom_cnt[0] > 0u ? num_tiles : 0u);
 

@@ -1550,8 +1550,14 @@ struct Engine {
         const uint32_t headroom = max_pending_after - sentinel_pending_count;
         const uint32_t free_slots = kSentinelPendingWindow - sentinel_pending_count;
         uint32_t cap = headroom < free_slots ? headroom : free_slots;
-        const uint32_t meta_cap = sentinel_meta_max_tokens(io.run.shape.num_topk);
-        if (cap > meta_cap) cap = meta_cap;
+        bool full_cached = false;
+        if constexpr (requires { io.has_full_sentinel_meta(); }) {
+            full_cached = io.has_full_sentinel_meta();
+        }
+        if (!full_cached) {
+            const uint32_t meta_cap = sentinel_meta_max_tokens(io.run.shape.num_topk);
+            if (cap > meta_cap) cap = meta_cap;
+        }
         if (req > cap) req = cap;
         if (!req) return true;
         const uint32_t begin = io.private_atomic_add(p.all_rank_ready, req);
@@ -1560,13 +1566,18 @@ struct Engine {
             return true;
         }
         const uint32_t count = (T - begin < req) ? (T - begin) : req;
-        io.prepare_sentinel_meta(begin, count);
+        if (!full_cached) io.prepare_sentinel_meta(begin, count);
         const auto& shape = io.run.shape;
         auto* cache = io.sentinel_cache();
         bool ok = true;
         for (uint32_t i = 0u; i < count; ++i) {
             const uint32_t tok = begin + i;
-            const uint32_t mask = io.sentinel_expect_cached(i);
+            uint32_t mask = 0u;
+            if constexpr (requires { io.full_sentinel_expect(0u); }) {
+                mask = full_cached ? io.full_sentinel_expect(tok) : io.sentinel_expect_cached(i);
+            } else {
+                mask = io.sentinel_expect_cached(i);
+            }
             if (shape.num_topk < 32u && mask >> shape.num_topk) {
                 fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, tok, 0, mask);
                 ok = false;
@@ -1580,7 +1591,12 @@ struct Engine {
             uint32_t cnt = 0u;
             for (uint32_t k = 0u; k < shape.num_topk; ++k) {
                 if (!(mask & (uint32_t{1} << k))) continue;
-                const uint32_t u = io.sentinel_mapping_cached(i, k);
+                uint32_t u = 0u;
+                if constexpr (requires { io.full_sentinel_mapping(0u, 0u); }) {
+                    u = full_cached ? io.full_sentinel_mapping(tok, k) : io.sentinel_mapping_cached(i, k);
+                } else {
+                    u = io.sentinel_mapping_cached(i, k);
+                }
                 if (u >= uint64_t{shape.num_topk} * shape.num_max_tokens_per_rank) {
                     fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kReturnSlot, tok, 0, u);
                     ok = false;
@@ -1593,7 +1609,7 @@ struct Engine {
             sentinel_pending_mask |= uint64_t{1} << idx;
             ++sentinel_pending_count;
         }
-        io.finish_token_meta();
+        if (!full_cached) io.finish_token_meta();
         if (begin + count >= T) sentinel_dyn_exhausted = true;
         return ok;
     }
@@ -1624,12 +1640,18 @@ struct Engine {
                     // of the inactive bank at W_end, so skip reset_inactive_bank and
                     // claim a light 8-token initial chunk (zero hoarding).
                     sentinel_ever_hit = true;
+                    if constexpr (requires { io.preload_full_sentinel_meta(); }) {
+                        io.preload_full_sentinel_meta();
+                    }
                     if (!sentinel_dyn_exhausted &&
                         !claim_sentinel_dynamic_chunk(false, kSentinelDynMinTailChunk))
                         return false;
                 } else {
                     const uint32_t reset_workers = sentinel_reset_workers(run, workers);
                     io.reset_inactive_bank(id - g.send, reset_workers);
+                    if constexpr (requires { io.preload_full_sentinel_meta(); }) {
+                        io.preload_full_sentinel_meta();
+                    }
                     // Claim initial 16-token chunk [0..255) right at W_end so all
                     // native R0..R15 monitor earliest-arriving tokens with anchor probing.
                     if (!sentinel_dyn_exhausted &&
@@ -1642,6 +1664,9 @@ struct Engine {
                 // and a single unbroken post-C_NotifyReady 3-stage pipeline!
                 // Under Step B2 (send_early_reduce before data_done), start with a light
                 // 8-token chunk (same as W helpers) to avoid hoarding unready tokens.
+                if constexpr (requires { io.preload_full_sentinel_meta(); }) {
+                    io.preload_full_sentinel_meta();
+                }
                 const uint32_t init_cap =
                     ((send_early_reduce_enabled() && !data_done) || reduce_safe_stream_enabled())
                         ? kSentinelDynMinTailChunk
@@ -1894,17 +1919,21 @@ struct Engine {
                     if (!safe_stream) return;
                 }
             } else {
-                // Pre-data_done early streaming on R: keep <=24 tokens in bits 0..31
-                // (never hoard extra chunks). Before the first arrival (W_end..first hit),
-                // probe only 1 anchor (F>=1) or 4 anchors (F==0) every ~10 us to eliminate
-                // the +2.65 us G_end polling tax; once the first token hits (or G ends),
-                // probe all pending tokens via 1-warp SIMT and stream continuously.
-                if (sentinel_pending_count <= kSentinelDynMinTailChunk && !sentinel_dyn_exhausted) {
-                    if (!claim_sentinel_dynamic_chunk(
-                            false, kSentinelDynEarlyChunkTokens + kSentinelDynMinTailChunk))
+                // Pre-data_done early streaming on R/W/S: keep <=24 tokens in bits 0..31
+                // (never hoard extra chunks). Under kFlagCombineReduceSafeStream, stay
+                // inside reduce_sentinel() across back-to-back hit bursts (up to 8 iters)
+                // to avoid exiting to Engine::step() between consecutive C_ReduceHit bursts.
+                const uint32_t max_pre_iters = reduce_safe_stream_enabled() ? 8u : 1u;
+                for (uint32_t pre_it = 0u; pre_it < max_pre_iters; ++pre_it) {
+                    if (sentinel_pending_count <= kSentinelDynMinTailChunk && !sentinel_dyn_exhausted) {
+                        if (!claim_sentinel_dynamic_chunk(
+                                false, kSentinelDynEarlyChunkTokens + kSentinelDynMinTailChunk))
+                            return;
+                    }
+                    if (sentinel_pending_mask == 0ull) {
+                        if (sentinel_dyn_exhausted) break;
                         return;
-                }
-                if (sentinel_pending_mask != 0ull) {
+                    }
                     const bool g_ended = (io.load_relaxed(run.regions.g_end) == run.epoch);
                     uint64_t probe_mask = sentinel_pending_mask;
                     if (!sentinel_ever_hit && !g_ended) {
@@ -1947,6 +1976,16 @@ struct Engine {
                         if (ready_mask != 0ull) {
                             run_sentinel_batch(ready_mask, shift, false, false);
                         }
+                        if (sentinel_pending_mask == 0ull && sentinel_dyn_exhausted) break;
+                        if (pre_it + 1u < max_pre_iters) {
+                            if (io.local_stopped(true)) return;
+                            if (is_sender && send_early_reduce_enabled() && (!data_done || !notified)) {
+                                poll_tail_send_finish();
+                                if (failed || data_done) return;
+                            }
+                            continue;
+                        }
+                        return;
                     } else {
                         if (!sentinel_ever_hit && !g_ended) {
                             io.sentinel_pre_arrival_backoff();

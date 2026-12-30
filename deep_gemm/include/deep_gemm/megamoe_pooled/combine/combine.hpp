@@ -27,9 +27,11 @@ struct DeviceIO {
     bool async_mte;
     bool rows_mte2_pending = false;
     bool output_y_zero_seen = false;
+    bool full_sentinel_meta_cached = false;
     uint32_t deferred_mte_count = 0u;
     __ubuf__ CachedPeer* peers = nullptr;
     uint32_t first_row = 0, row_base_offset = kRowCacheOffset, meta_map_offset = 0, sentinel_meta_map_offset = 0;
+    uint32_t full_expect_offset = 0u, full_map_offset = 0u;
     Reducer reducer;
     uint32_t configuration_error = 0;
 
@@ -1196,6 +1198,46 @@ struct DeviceIO {
     __aicore__ uint32_t sentinel_mapping_cached(uint32_t i, uint32_t k) const {
         return reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(sentinel_meta_map_offset))[
             i * run.shape.num_topk + k];
+    }
+    // One-shot preload of the entire read-only expect_mask + return_map table
+    // into idle Reduce UB tail [reducer.ub.used, kCombineMaxUBBytes) at
+    // init_sentinel_state (W_end / routed_tail_ready / tail_wait). Eliminates
+    // all hot-path C_ClaimMeta MTE2 transfers and PIPE_MTE2->PIPE_S stalls.
+    __aicore__ bool preload_full_sentinel_meta() {
+        if (full_sentinel_meta_cached) return true;
+        if (((run.flags & kFlagCombineReduceSafeStream) == 0u) || !async_mte || !reducer.ub.ok) return false;
+        const uint32_t T = run.shape.num_tokens;
+        if (!T) return false;
+        const uint32_t mask_bytes = T * static_cast<uint32_t>(sizeof(uint32_t));
+        const uint32_t mask_stride = (mask_bytes + 31u) & ~31u;
+        const uint32_t map_bytes = T * run.shape.num_topk * static_cast<uint32_t>(sizeof(uint32_t));
+        const uint32_t map_stride = (map_bytes + 31u) & ~31u;
+        const uint32_t base = (reducer.ub.used + 31u) & ~31u;
+        if (uint64_t{base} + mask_stride + map_stride > kCombineMaxUBBytes) return false;
+        wait_rows_batch();
+        full_expect_offset = base;
+        full_map_offset = base + mask_stride;
+        auto* mask_src = region_ptr<uint32_t>(run.workspace_base, run.regions.expect_mask);
+        auto* map_src = region_ptr<uint32_t>(run.workspace_base, run.regions.return_map);
+        auto* mask_dst = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(full_expect_offset));
+        auto* map_dst = reinterpret_cast<__ubuf__ uint8_t*>(static_cast<uintptr_t>(full_map_offset));
+        fence<PIPE_S, PIPE_MTE2>(7u);
+        asc_copy_gm2ub_align(mask_dst, reinterpret_cast<__gm__ uint8_t*>(mask_src), 1, mask_bytes, 0, 0,
+            false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, mask_bytes, mask_stride);
+        asc_copy_gm2ub_align(map_dst, reinterpret_cast<__gm__ uint8_t*>(map_src), 1, map_bytes, 0, 0,
+            false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, map_bytes, map_stride);
+        fence<PIPE_MTE2, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        full_sentinel_meta_cached = true;
+        return true;
+    }
+    __aicore__ bool has_full_sentinel_meta() const { return full_sentinel_meta_cached; }
+    __aicore__ uint32_t full_sentinel_expect(uint32_t tok) const {
+        return reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(full_expect_offset))[tok];
+    }
+    __aicore__ uint32_t full_sentinel_mapping(uint32_t tok, uint32_t k) const {
+        return reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(full_map_offset))[
+            tok * run.shape.num_topk + k];
     }
     __aicore__ bool probe_sentinel_mask(uint64_t pending_mask, uint64_t& ready_mask) const {
         ready_mask = 0u;

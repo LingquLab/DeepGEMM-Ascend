@@ -3060,131 +3060,119 @@ static void test_stage16d_fullmesh7x1() {
     try { c::validate(run); } catch (const std::invalid_argument&) { rejected = true; }
     REQUIRE(rejected);
 
-    // 3b. Verify 64P 24-QP CLOS + 7-QP FullMesh (31 SQs) routing invariants & validate().
-    uint32_t rx_inter6[64][8]{}, rx_inter2[64][4]{}, rx_intra6[64][8]{}, rx_intra2[64][4]{};
-    for (uint32_t r = 0u; r < 64u; ++r) {
-        uint32_t tx_inter6[8]{}, tx_inter2[4]{}, tx_intra6[8]{}, tx_intra2[4]{};
-        uint32_t w_sec_qp[16]{};
-        for (uint32_t w = 0u; w < 16u; ++w) w_sec_qp[w] = kNone;
-        bool seen_qp[32]{};
-        for (uint32_t p = 0u; p < 64u; ++p) {
-            if (p == r) continue;
-            const auto rt = c::clos24_route_for_peer(r, p);
-            REQUIRE(rt.worker < 16u && rt.sq_slot <= 1u);
-            if ((r >> 3u) == (p >> 3u)) {
-                REQUIRE(rt.is_fm == 1u && rt.sq_slot == 1u &&
-                        rt.worker == c::fullmesh_owner_for_peer(r, p) && rt.qp == (p & 7u));
-            } else {
-                REQUIRE(rt.is_fm == 0u);
-                if (rt.sq_slot == 0u) {
-                    REQUIRE(rt.qp == c::clos24_primary_qp(r, rt.worker));
-                    REQUIRE(rt.qp < 16u);
+    // 3b. Verify 64P 24-QP CLOS (Option 1: 16:8 isolated + Option 2: Full-24 all-in) & validate().
+    for (uint32_t full24 : {0u, 1u}) {
+        uint32_t rx_all[64][32]{}, rx_inter[64][32]{};
+        for (uint32_t r = 0u; r < 64u; ++r) {
+            uint32_t tx_all[32]{}, tx_inter[32]{};
+            uint32_t w_sec_qp[16]{};
+            for (uint32_t w = 0u; w < 16u; ++w) w_sec_qp[w] = kNone;
+            bool seen_qp[32]{};
+            for (uint32_t p = 0u; p < 64u; ++p) {
+                if (p == r) continue;
+                const auto rt = c::clos24_route_for_peer(r, p, full24);
+                REQUIRE(rt.worker < 16u && rt.sq_slot <= 1u);
+                if ((r >> 3u) == (p >> 3u)) {
+                    REQUIRE(rt.is_fm == 1u && rt.sq_slot == 1u &&
+                            rt.worker == c::fullmesh_owner_for_peer(r, p) && rt.qp == (p & 7u));
                 } else {
-                    REQUIRE(rt.worker != 0u && !(rt.worker >= 8u && rt.worker <= 14u));
-                    REQUIRE(rt.qp >= 24u && rt.qp < 32u);
-                    if (w_sec_qp[rt.worker] == kNone) w_sec_qp[rt.worker] = rt.qp;
-                    else REQUIRE(w_sec_qp[rt.worker] == rt.qp);
-                }
-                seen_qp[rt.qp] = true;
-                if ((r >> 5u) != (p >> 5u)) {
+                    REQUIRE(rt.is_fm == 0u);
                     if (rt.sq_slot == 0u) {
-                        REQUIRE(rt.qp >= 8u && rt.qp < 16u);
-                        ++tx_inter6[rt.qp - 8u];
-                        ++rx_inter6[p][rt.qp - 8u];
+                        REQUIRE(rt.qp == c::clos24_primary_qp(r, rt.worker, full24));
+                        REQUIRE(rt.qp < 16u);
                     } else {
-                        REQUIRE(rt.qp >= 28u && rt.qp < 32u);
-                        ++tx_inter2[rt.qp - 28u];
-                        ++rx_inter2[p][rt.qp - 28u];
+                        REQUIRE(rt.worker != 0u && !(rt.worker >= 8u && rt.worker <= 14u));
+                        REQUIRE(rt.qp >= 24u && rt.qp < 32u);
+                        if (w_sec_qp[rt.worker] == kNone) w_sec_qp[rt.worker] = rt.qp;
+                        else REQUIRE(w_sec_qp[rt.worker] == rt.qp);
                     }
-                } else {
-                    if (rt.sq_slot == 0u) {
-                        REQUIRE(rt.qp < 8u);
-                        ++tx_intra6[rt.qp];
-                        ++rx_intra6[p][rt.qp];
-                    } else {
-                        REQUIRE(rt.qp >= 24u && rt.qp < 28u);
-                        ++tx_intra2[rt.qp - 24u];
-                        ++rx_intra2[p][rt.qp - 24u];
+                    seen_qp[rt.qp] = true;
+                    ++tx_all[rt.qp];
+                    ++rx_all[p][rt.qp];
+                    if ((r >> 5u) != (p >> 5u)) {
+                        ++tx_inter[rt.qp];
+                        ++rx_inter[p][rt.qp];
                     }
                 }
             }
+            for (uint32_t q = 0u; q < 16u; ++q) REQUIRE(seen_qp[q]);
+            for (uint32_t q = 24u; q < 32u; ++q) REQUIRE(seen_qp[q]);
+            if (full24 == 0u) {
+                for (uint32_t q = 0u; q < 12u; ++q) REQUIRE(tx_inter[q] == 2u && tx_all[q] == 2u);
+                for (uint32_t q = 12u; q < 16u; ++q) REQUIRE(tx_inter[q] == 0u && tx_all[q] >= 4u && tx_all[q] <= 5u);
+                for (uint32_t q = 24u; q < 28u; ++q) REQUIRE(tx_inter[q] == 0u && tx_all[q] >= 1u && tx_all[q] <= 2u);
+                for (uint32_t q = 28u; q < 32u; ++q) REQUIRE(tx_inter[q] == 2u && tx_all[q] == 2u);
+            } else {
+                for (uint32_t q = 0u; q < 16u; ++q) REQUIRE(tx_inter[q] >= 1u && tx_inter[q] <= 2u && tx_all[q] >= 2u && tx_all[q] <= 3u);
+                for (uint32_t q = 24u; q < 32u; ++q) REQUIRE(tx_inter[q] == 1u && tx_all[q] >= 1u && tx_all[q] <= 2u);
+            }
         }
-        for (uint32_t q = 0u; q < 16u; ++q) REQUIRE(seen_qp[q]);
-        for (uint32_t q = 24u; q < 32u; ++q) REQUIRE(seen_qp[q]);
-        for (uint32_t q = 0u; q < 8u; ++q) {
-            REQUIRE(tx_inter6[q] == 3u);
-            REQUIRE(tx_intra6[q] >= 2u && tx_intra6[q] <= 3u);
+        for (uint32_t p = 0u; p < 64u; ++p) {
+            if (full24 == 0u) {
+                for (uint32_t q = 0u; q < 12u; ++q) REQUIRE(rx_inter[p][q] >= 1u && rx_inter[p][q] <= 3u);
+                for (uint32_t q = 28u; q < 32u; ++q) REQUIRE(rx_inter[p][q] == 2u);
+            } else {
+                for (uint32_t q = 0u; q < 16u; ++q) REQUIRE(rx_inter[p][q] >= 1u && rx_inter[p][q] <= 2u);
+                for (uint32_t q = 24u; q < 32u; ++q) REQUIRE(rx_inter[p][q] == 1u);
+            }
         }
-        for (uint32_t q = 0u; q < 4u; ++q) {
-            REQUIRE(tx_inter2[q] == 2u);
-            REQUIRE(tx_intra2[q] >= 1u && tx_intra2[q] <= 2u);
+        RunConfig run24 = run;
+        run24.flags = flags | kFlagCombineClos24Qp;
+        if (full24) run24.reserved |= c::kCombineOptClos24Full;
+        std::vector<CommChannelDesc> chans24;
+        for (uint32_t peer = 0u; peer < world; ++peer) {
+            if (peer == self) continue;
+            const bool same_node = (peer >> 3u) == (self >> 3u);
+            const uint32_t fm_owner = same_node ? c::fullmesh_owner_for_peer(self, peer) : kNone;
+            const auto rt24 = c::clos24_route_for_peer(self, peer, full24);
+            for (uint32_t entry = 0u; entry <= senders; ++entry) {
+                const bool is_abort = (entry == senders);
+                const bool use_mesh = !is_abort && same_node && (entry == fm_owner);
+                const bool use_2p = !is_abort && !rt24.is_fm && (entry == rt24.worker) && (rt24.sq_slot == 1u);
+                const uint32_t qp = is_abort ? 16u
+                    : (use_mesh ? (100u + (peer & 7u))
+                       : (use_2p ? static_cast<uint32_t>(rt24.qp) : c::clos24_primary_qp(self, entry, full24)));
+                CommChannelDesc cd{};
+                cd.owner_pool = static_cast<uint32_t>(PoolId::kC);
+                cd.backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
+                cd.direction = static_cast<uint32_t>(is_abort ? CommDirection::kAbortControl
+                                                              : CommDirection::kCombineReturn);
+                cd.owner_worker_id = is_abort ? 0u : entry;
+                cd.peer_rank = peer;
+                cd.device_id = self & 7u;
+                cd.domain_id = use_mesh ? 1000u : 0u;
+                cd.physical_sq_id = qp;
+                cd.physical_cq_id = qp;
+                cd.queue_depth = 4096u;
+                cd.channel_handle = 0xdeadbeef0000ull + entry * 64u + peer;
+                cd.explicit_payload_base = 1u;
+                cd.local_reg_base = run24.workspace_base;
+                cd.local_reg_bytes = run24.workspace_bytes;
+                cd.local_src_offset = 0u;
+                cd.local_src_bytes = run24.workspace_bytes;
+                cd.remote_reg_base = 0x400000000ull + uint64_t{peer} * 0x40000000ull;
+                cd.remote_reg_bytes = run24.workspace_bytes;
+                cd.remote_active_offset = run24.regions.return_buf.offset;
+                cd.remote_active_bytes = run24.regions.return_buf.bytes;
+                const auto& ctrl_reg = is_abort ? run24.regions.peer_abort : run24.regions.c_return_ctrl;
+                cd.remote_ctrl_offset = ctrl_reg.offset;
+                cd.remote_ctrl_bytes = ctrl_reg.bytes;
+                chans24.push_back(cd);
+            }
         }
+        run24.comm_channels_ptr = reinterpret_cast<uintptr_t>(chans24.data());
+        run24.num_comm_channels = static_cast<uint32_t>(chans24.size());
+        c::validate(run24);
+        bool rejected24 = false;
+        for (auto& cd : chans24) {
+            if (cd.domain_id == 0u && cd.physical_sq_id >= 24u) {
+                cd.physical_sq_id = c::clos24_primary_qp(self, cd.owner_worker_id, full24);
+                break;
+            }
+        }
+        try { c::validate(run24); } catch (const std::invalid_argument&) { rejected24 = true; }
+        REQUIRE(rejected24);
     }
-    for (uint32_t p = 0u; p < 64u; ++p) {
-        for (uint32_t q = 0u; q < 8u; ++q) {
-            REQUIRE(rx_inter6[p][q] == 3u);
-            REQUIRE(rx_intra6[p][q] >= 1u && rx_intra6[p][q] <= 3u);
-        }
-        for (uint32_t q = 0u; q < 4u; ++q) {
-            REQUIRE(rx_inter2[p][q] == 2u);
-            REQUIRE(rx_intra2[p][q] >= 1u && rx_intra2[p][q] <= 2u);
-        }
-    }
-    RunConfig run24 = run;
-    run24.flags = flags | kFlagCombineClos24Qp;
-    std::vector<CommChannelDesc> chans24;
-    for (uint32_t peer = 0u; peer < world; ++peer) {
-        if (peer == self) continue;
-        const bool same_node = (peer >> 3u) == (self >> 3u);
-        const uint32_t fm_owner = same_node ? c::fullmesh_owner_for_peer(self, peer) : kNone;
-        const auto rt24 = c::clos24_route_for_peer(self, peer);
-        for (uint32_t entry = 0u; entry <= senders; ++entry) {
-            const bool is_abort = (entry == senders);
-            const bool use_mesh = !is_abort && same_node && (entry == fm_owner);
-            const bool use_2p = !is_abort && !rt24.is_fm && (entry == rt24.worker) && (rt24.sq_slot == 1u);
-            const uint32_t qp = is_abort ? 16u
-                : (use_mesh ? (100u + (peer & 7u))
-                   : (use_2p ? static_cast<uint32_t>(rt24.qp) : c::clos24_primary_qp(self, entry)));
-            CommChannelDesc cd{};
-            cd.owner_pool = static_cast<uint32_t>(PoolId::kC);
-            cd.backend = static_cast<uint32_t>(CommBackend::kTileXrUrma);
-            cd.direction = static_cast<uint32_t>(is_abort ? CommDirection::kAbortControl
-                                                          : CommDirection::kCombineReturn);
-            cd.owner_worker_id = is_abort ? 0u : entry;
-            cd.peer_rank = peer;
-            cd.device_id = self & 7u;
-            cd.domain_id = use_mesh ? 1000u : 0u;
-            cd.physical_sq_id = qp;
-            cd.physical_cq_id = qp;
-            cd.queue_depth = 4096u;
-            cd.channel_handle = 0xdeadbeef0000ull + entry * 64u + peer;
-            cd.explicit_payload_base = 1u;
-            cd.local_reg_base = run24.workspace_base;
-            cd.local_reg_bytes = run24.workspace_bytes;
-            cd.local_src_offset = 0u;
-            cd.local_src_bytes = run24.workspace_bytes;
-            cd.remote_reg_base = 0x400000000ull + uint64_t{peer} * 0x40000000ull;
-            cd.remote_reg_bytes = run24.workspace_bytes;
-            cd.remote_active_offset = run24.regions.return_buf.offset;
-            cd.remote_active_bytes = run24.regions.return_buf.bytes;
-            const auto& ctrl_reg = is_abort ? run24.regions.peer_abort : run24.regions.c_return_ctrl;
-            cd.remote_ctrl_offset = ctrl_reg.offset;
-            cd.remote_ctrl_bytes = ctrl_reg.bytes;
-            chans24.push_back(cd);
-        }
-    }
-    run24.comm_channels_ptr = reinterpret_cast<uintptr_t>(chans24.data());
-    run24.num_comm_channels = static_cast<uint32_t>(chans24.size());
-    c::validate(run24);
-    bool rejected24 = false;
-    for (auto& cd : chans24) {
-        if (cd.domain_id == 0u && cd.physical_sq_id >= 24u) {
-            cd.physical_sq_id = c::clos24_primary_qp(self, cd.owner_worker_id);
-            break;
-        }
-    }
-    try { c::validate(run24); } catch (const std::invalid_argument&) { rejected24 = true; }
-    REQUIRE(rejected24);
 
     // 4. Exhaustive Stage 16E 4:3 weighted FullMesh partition coverage + load-balance check:
     //    - Exact 1x coverage for every valid in [1..128], every block rotation b in [0..15]

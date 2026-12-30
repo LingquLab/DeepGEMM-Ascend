@@ -298,7 +298,8 @@ struct Queue {
             uint64_t ctrl_base = 0;
             bool ctrl_ok = remote_address(*c, true, 0, ctrl_bytes, ctrl_base);
             if (use_clos24) {
-                const Clos24Route rt24 = clos24_route_for_peer(self_rank, k);
+                const uint32_t full24 = (run.reserved & kCombineOptClos24Full) ? 1u : 0u;
+                const Clos24Route rt24 = clos24_route_for_peer(self_rank, k, full24);
                 if (worker_id != rt24.worker) {
                     cache[k].backend = kMeshSkipTag;
                 } else if (!is_mte(c->backend)) {

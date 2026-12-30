@@ -128,33 +128,63 @@ __aicore__ inline uint32_t fullmesh_owner_for_peer(uint32_t self_rank, uint32_t 
     return delta ? (8u + (delta - 1u)) : kNone;
 }
 
-// 64P 24-QP CLOS + 7-QP FullMesh (31 SQs, Dispatch Split32 symmetric) router:
-//   S0 (w=0)          : sq0 = inter-cab 6p (q6=0)                         [1 SQ; control=Abort QP 16]
-//   w=1..4  (4 NonFM) : sq0 = intra-cab 6p (q6=0..3), sq1 = inter-cab 2p (q2=0..3)
-//   w=5..7,15 (4 NonFM): sq0 = inter-cab 6p (q6=1..4), sq1 = intra-cab 2p (q2=0..3)
-//   w=8..11 (4 FM_S)  : sq0 = intra-cab 6p (q6=4..7), sq1 = FullMesh (lane 0..3)
-//   w=12..14 (3 FM_S) : sq0 = inter-cab 6p (q6=5..7), sq1 = FullMesh (lane 4..6)
-// Strict intra/inter-cabinet physical QP isolation:
-//   QP  0.. 7 = intra-cab 6p (18 peers/rank, TX 2..3, RX 1..3)
-//   QP  8..15 = inter-cab 6p (24 peers/rank, exact TX 3/3, RX 3/3)
-//   QP 24..27 = intra-cab 2p ( 6 peers/rank, exact TX 1..2, RX 1..2)
-//   QP 28..31 = inter-cab 2p ( 8 peers/rank, exact TX 2/2, RX 2/2)
+// Temporary ablation selector on unused SPSC-1W RunConfig::reserved bit 13:
+//   0 (--combine-clos24 1): Option 1 (16:8 isolated: 12x6p+4x2p pure Inter + 4x6p+4x2p pure Intra)
+//   1 (--combine-clos24 2): Option 2 (Full-24 all-in: all 16x6p + 8x2p carry Inter & Intra at 3:1)
+inline constexpr uint32_t kCombineOptClos24Full = 8192u;
+
+// 64P 24-QP CLOS + 7-QP FullMesh (31 SQs) deterministic router:
+//   full24 == 0 (Option 1, 16:8 isolated):
+//     QP  0..11 = pure inter-cab 6p (24 peers/rank, exact TX 2/2, RX 1..3)
+//     QP 12..15 = pure intra-cab 6p (18 peers/rank, exact TX 4..5, RX 4..5)
+//     QP 24..27 = pure intra-cab 2p ( 6 peers/rank, exact TX 1..2, RX 1..2)
+//     QP 28..31 = pure inter-cab 2p ( 8 peers/rank, exact TX 2/2, RX 2/2)
+//   full24 != 0 (Option 2, Full-24 all-in):
+//     QP  0..15 = all 16x 6p carry 1..2 inter + 1..2 intra (2..3 total/QP; INTER TX/RX 1..2)
+//     QP 24..31 = all  8x 2p carry EXACT 1 inter + 0..1 intra (1..2 total/QP; INTER TX/RX 1/1!)
 struct Clos24Route {
     uint8_t worker;   // owning Send worker in [0..15]
     uint8_t sq_slot;  // 0 = primary data (6p), 1 = secondary mesh (2p or FullMesh)
     uint8_t is_fm;    // 1 = intra-node FullMesh (domain + 1000), 0 = CLOS (domain)
     uint8_t qp;       // physical QP in [0..15], [24..31], or [0..7] (mesh_info)
 };
-__aicore__ inline Clos24Route clos24_route_for_peer(uint32_t self_rank, uint32_t peer) {
-    constexpr uint8_t kInter6pW[8] = {0u, 5u, 6u, 7u, 15u, 12u, 13u, 14u};
-    constexpr uint8_t kIntra6pW[8] = {1u, 2u, 3u, 4u, 8u, 9u, 10u, 11u};
-    constexpr uint8_t kInter2pW[4] = {1u, 2u, 3u, 4u};
-    constexpr uint8_t kIntra2pW[4] = {5u, 6u, 7u, 15u};
+__aicore__ inline Clos24Route clos24_route_for_peer(uint32_t self_rank, uint32_t peer,
+                                                    uint32_t full24 = 0u) {
     if ((self_rank >> 3u) == (peer >> 3u)) {
         const uint32_t delta = ((peer & 7u) + 8u - (self_rank & 7u)) & 7u;
         return {static_cast<uint8_t>(delta ? (8u + (delta - 1u)) : 0u),
                 1u, 1u, static_cast<uint8_t>(peer & 7u)};
     }
+    if (full24 != 0u) {
+        constexpr uint8_t kOpt2W2p[8] = {1u, 2u, 3u, 4u, 5u, 6u, 7u, 15u};
+        if ((self_rank >> 5u) != (peer >> 5u)) {
+            const uint32_t y = ((peer & 31u) + self_rank) & 31u;
+            if ((y & 3u) == 0u) {
+                const uint32_t q2 = (y >> 2u) & 7u;
+                return {kOpt2W2p[q2], 1u, 0u, static_cast<uint8_t>(24u + ((q2 + self_rank) & 7u))};
+            }
+            const uint32_t idx6 = (y >> 2u) * 3u + ((y & 3u) - 1u);
+            const uint32_t q6 = idx6 & 15u;
+            return {static_cast<uint8_t>(q6), 0u, 0u,
+                    static_cast<uint8_t>((q6 + self_rank * 5u) & 15u)};
+        }
+        const uint32_t r_n = (self_rank >> 3u) & 3u;
+        const uint32_t p_n = (peer >> 3u) & 3u;
+        const uint32_t dn = ((p_n + 4u - r_n) & 3u) - 1u;
+        const uint32_t lane = ((peer & 7u) + (self_rank & 7u) + r_n) & 7u;
+        if ((lane & 3u) == 0u) {
+            const uint32_t q2 = (dn * 2u + (lane >> 2u)) & 7u;
+            return {kOpt2W2p[q2], 1u, 0u, static_cast<uint8_t>(24u + ((q2 + self_rank) & 7u))};
+        }
+        const uint32_t idx6 = dn * 6u + (lane >> 2u) * 3u + ((lane & 3u) - 1u);
+        const uint32_t q6 = (idx6 + 8u) & 15u;
+        return {static_cast<uint8_t>(q6), 0u, 0u,
+                static_cast<uint8_t>((q6 + self_rank * 5u) & 15u)};
+    }
+    constexpr uint8_t kInter6pW[12] = {0u, 5u, 6u, 7u, 15u, 8u, 9u, 10u, 11u, 12u, 13u, 14u};
+    constexpr uint8_t kIntra6pW[4]  = {1u, 2u, 3u, 4u};
+    constexpr uint8_t kInter2pW[4]  = {1u, 2u, 3u, 4u};
+    constexpr uint8_t kIntra2pW[4]  = {5u, 6u, 7u, 15u};
     if ((self_rank >> 5u) != (peer >> 5u)) {
         const uint32_t y = ((peer & 31u) + self_rank) & 31u;
         if ((y & 3u) == 0u) {
@@ -162,29 +192,29 @@ __aicore__ inline Clos24Route clos24_route_for_peer(uint32_t self_rank, uint32_t
             return {kInter2pW[q2], 1u, 0u, static_cast<uint8_t>(28u + ((q2 + self_rank) & 3u))};
         }
         const uint32_t idx6 = (y >> 2u) * 3u + ((y & 3u) - 1u);
-        const uint32_t q6 = idx6 & 7u;
-        return {kInter6pW[q6], 0u, 0u, static_cast<uint8_t>(8u + ((q6 + self_rank) & 7u))};
+        const uint32_t q6 = idx6 >= 12u ? (idx6 - 12u) : idx6;
+        return {kInter6pW[q6], 0u, 0u, static_cast<uint8_t>((q6 + self_rank * 5u) % 12u)};
     }
     const uint32_t r_n = (self_rank >> 3u) & 3u;
     const uint32_t p_n = (peer >> 3u) & 3u;
     const uint32_t dn = ((p_n + 4u - r_n) & 3u) - 1u;
     const uint32_t lane = ((peer & 7u) + (self_rank & 7u) + r_n) & 7u;
     if ((lane & 3u) == 0u) {
-        const uint32_t idx2 = dn * 2u + (lane >> 2u);
-        const uint32_t q2 = idx2 & 3u;
+        const uint32_t q2 = (dn * 2u + (lane >> 2u)) & 3u;
         return {kIntra2pW[q2], 1u, 0u, static_cast<uint8_t>(24u + ((q2 + self_rank) & 3u))};
     }
     const uint32_t idx6 = dn * 6u + (lane >> 2u) * 3u + ((lane & 3u) - 1u);
-    const uint32_t q6 = idx6 & 7u;
-    return {kIntra6pW[q6], 0u, 0u, static_cast<uint8_t>((q6 + self_rank) & 7u)};
+    const uint32_t q6 = idx6 & 3u;
+    return {kIntra6pW[q6], 0u, 0u, static_cast<uint8_t>(12u + ((q6 + self_rank) & 3u))};
 }
-__aicore__ inline uint32_t clos24_primary_qp(uint32_t self_rank, uint32_t worker) {
-    // Inverse of kIntra6pW / kInter6pW: maps worker in [0..15] -> primary 6p QP in [0..15].
-    constexpr uint8_t kIsInter[16] = {1, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1};
-    constexpr uint8_t kLane6[16]   = {0, 0, 1, 2, 3, 1, 2, 3, 4, 5, 6, 7, 5, 6, 7, 4};
+__aicore__ inline uint32_t clos24_primary_qp(uint32_t self_rank, uint32_t worker,
+                                             uint32_t full24 = 0u) {
     if (worker >= 16u) return 0u;
-    const uint32_t base = kIsInter[worker] ? 8u : 0u;
-    return base + ((kLane6[worker] + self_rank) & 7u);
+    if (full24 != 0u) return (worker + self_rank * 5u) & 15u;
+    constexpr uint8_t kIsIntra[16] = {0, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    constexpr uint8_t kLane6[16]   = {0, 0, 1, 2, 3, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 4};
+    if (kIsIntra[worker]) return 12u + ((kLane6[worker] + self_rank) & 3u);
+    return (kLane6[worker] + self_rank * 5u) % 12u;
 }
 __aicore__ inline uint32_t effective_pool_size(const RunConfig& run) {
     if (is_fused_dc32(run)) {
@@ -841,7 +871,8 @@ inline void validate(const RunConfig& run) {
                     !registered_source(c, run.workspace_base + run.regions.c_send_staging.offset +
                         uint64_t{worker} * kSignalStrideBytes, 4))
                     throw std::invalid_argument("Combine Z/epoch source registration");
-                const Clos24Route rt24 = clos24 ? clos24_route_for_peer(s.rank, peer) : Clos24Route{};
+                const uint32_t clos24_full = (run.reserved & kCombineOptClos24Full) ? 1u : 0u;
+                const Clos24Route rt24 = clos24 ? clos24_route_for_peer(s.rank, peer, clos24_full) : Clos24Route{};
                 const bool is_fm_peer = fullmesh &&
                     ((peer >> 3u) == (s.rank >> 3u)) &&
                     (worker == fullmesh_owner_for_peer(s.rank, peer));

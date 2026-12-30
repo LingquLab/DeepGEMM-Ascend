@@ -170,6 +170,9 @@ struct Full5Options {
     uint32_t gmm_tail_flush = 1u;              // 1: Opt 1 immediately flush PIPE_FIX on Routed GMM2 -> SharedGMM2 handoff
     uint32_t combine_prebuild = 1u;            // 1: Combine full-epoch d_end 76 KiB UB WQE prebuild + gd_only fast scan
     uint32_t combine_ro_noso = 1u;             // 1: Combine sentinel RO (0x01) + 0-SO / 0-CQE + tail 0x2D fencing NOP CQE
+    uint32_t combine_reduce_safe = 1u;         // 1: Combine Reduce safe fallback to 4B probe + finer tail chunking (bit 29)
+    uint32_t combine_fast_send = 1u;           // 1: Combine Send g_done_bitmap tight wait + single-block scalar WQE patch (bit 30)
+    uint32_t combine_fast_finish = 1u;         // 1: Combine S0 SIMT block_free + lean finish + final-block Routed GMM2 flush (bit 31)
 
     uint32_t nnodes = 1u;
     uint32_t node_rank = 0u;
@@ -351,6 +354,9 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--gmm-tail-flush") o.gmm_tail_flush = parse_u32(v);
         else if (k == "--combine-prebuild") o.combine_prebuild = parse_u32(v);
         else if (k == "--combine-ro-noso") o.combine_ro_noso = parse_u32(v);
+        else if (k == "--combine-reduce-safe") o.combine_reduce_safe = parse_u32(v);
+        else if (k == "--combine-fast-send") o.combine_fast_send = parse_u32(v);
+        else if (k == "--combine-fast-finish") o.combine_fast_finish = parse_u32(v);
         else if (k == "--clock-align-mode") o.clock_align_mode = v;
         else if (k == "--nnodes") o.nnodes = parse_u32(v);
         else if (k == "--node-rank") o.node_rank = parse_u32(v);
@@ -2007,12 +2013,13 @@ void execute(Runtime& rt, const Full5Options& o) {
     const uint32_t E = world * o.local_experts;
 
     // Cross-rank launch contract check before interpreting any remote regions.
-    const std::array<uint64_t, 30> contract{
+    const std::array<uint64_t, 33> contract{
         o.nnodes, o.local_ranks, o.tokens, Tmax, o.local_experts, o.topk, o.shared, o.hidden,
         o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc, o.verify, o.warmup, o.iterations,
         o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms},
         uint64_t{o.qp_ports == "six"}, o.split32, o.rank_cq, o.shared_fixpipe_atomic,
-        o.gmm_tail_flush, o.combine_prebuild, o.combine_ro_noso};
+        o.gmm_tail_flush, o.combine_prebuild, o.combine_ro_noso,
+        o.combine_reduce_safe, o.combine_fast_send, o.combine_fast_finish};
     for (const auto& peer : rt.gather(contract)) {
         require(peer == contract, "rank configuration mismatch across cluster");
     }
@@ -2064,6 +2071,16 @@ void execute(Runtime& rt, const Full5Options& o) {
     if (o.combine_ro_noso != 0u &&
         c::sentinel_reduce_eligible(run, total_c_for_flags)) {
         run.flags |= p::kFlagCombineRoUnsignaledWqe;
+    }
+    if (o.combine_reduce_safe != 0u &&
+        c::sentinel_reduce_eligible(run, total_c_for_flags)) {
+        run.flags |= p::kFlagCombineReduceSafeStream;
+    }
+    if (o.combine_fast_send != 0u) {
+        run.flags |= p::kFlagCombineFastSendLoop;
+    }
+    if (o.combine_fast_finish != 0u) {
+        run.flags |= p::kFlagCombineFastFinish;
     }
 
     const auto d_priv = d::recommended_dispatch_private_sizes(

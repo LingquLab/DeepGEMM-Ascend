@@ -302,7 +302,13 @@ __aicore__ inline Segment partition_fullmesh(uint32_t valid, uint32_t b,
 __aicore__ inline Segment partition_block(uint32_t valid, uint32_t b, uint32_t kind,
                                           uint32_t id, uint32_t n,
                                           uint32_t num_ranks, uint32_t flags) {
-    if (kind == 0u && is_combine_fullmesh(flags)) {
+    // Under kFlagCombineFastSendLoop (UB WQE prebuild + zero-copy scalar patch),
+    // FM_S and NonFM_S have identical software send latency (~0.75 us/batch), so
+    // 1:1 equal CLOS load across all 16 Send QPs eliminates NonFM_S's +33%
+    // cross-node overload (-12 to -14 us on 64P). Keep 4:3 partition_fullmesh
+    // only on the legacy software-bound path when FastSendLoop is disabled.
+    if (kind == 0u && is_combine_fullmesh(flags) &&
+        ((flags & kFlagCombineFastSendLoop) == 0u)) {
         return partition_fullmesh(valid, b, id, n, num_ranks);
     }
     return partition(valid, b, id, n);
@@ -315,7 +321,7 @@ static_assert(sizeof(PeerChannelIndex) == 8u);
 
 struct PrivateLayout {
     uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, any_error,
-             reduce_done_count, output_y_zero_done;
+             reduce_done_count, output_y_zero_done, notify_done_count;
     uint64_t peer_channels, peer_channel_stride, bytes;
     __aicore__ uint64_t send_done(uint32_t s, uint32_t i, Groups g) const {
         return uint64_t{s} * g.send + i;
@@ -335,7 +341,8 @@ __aicore__ inline PrivateLayout private_layout(
     p.any_error = p.pool_stop + 1u;
     p.reduce_done_count = p.any_error + 1u;
     p.output_y_zero_done = p.reduce_done_count + 1u;
-    const uint64_t signal_bytes = (p.output_y_zero_done + 1u) * kSignalStrideBytes;
+    p.notify_done_count = p.output_y_zero_done + 1u;
+    const uint64_t signal_bytes = (p.notify_done_count + 1u) * kSignalStrideBytes;
     uint64_t bytes = 0;
     if (!checked_align_up_u64(signal_bytes, kRegionAlignBytes, p.peer_channels) ||
         !checked_align_up_u64(uint64_t{ranks} * sizeof(PeerChannelIndex),

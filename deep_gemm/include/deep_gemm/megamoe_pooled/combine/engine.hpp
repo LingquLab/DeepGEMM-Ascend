@@ -48,6 +48,7 @@ struct Engine {
     uint32_t head = 0, pending_count = 0;
     uint32_t next_block = 0, high_water = 0, submitted = 0, probe_offset = 1;
     uint64_t ooo_mask[2]{};
+    uint64_t submitted_bm[2]{};
     uint32_t release_cursor = 0, rows_since_stop = 0;
     uint32_t hits[(kMaxRanks + 31u) / 32u]{};
     bool data_done = false, all_data_done = false, ready_posted = false, notified = false, releases_done = false;
@@ -211,8 +212,12 @@ struct Engine {
                 if (slots) {
                     const uint32_t q = final_blocks / slots;
                     const uint32_t r = final_blocks % slots;
-                    for (uint32_t s = 0u; s < slots; ++s) {
-                        io.store_relaxed(io.run.regions.block_free, s, q + (s < r ? 1u : 0u));
+                    if constexpr (requires { io.bulk_store_block_free(0u, 0u, 0u); }) {
+                        io.bulk_store_block_free(slots, q, r);
+                    } else {
+                        for (uint32_t s = 0u; s < slots; ++s) {
+                            io.store_relaxed(io.run.regions.block_free, s, q + (s < r ? 1u : 0u));
+                        }
                     }
                     final_free = slots;
                 }
@@ -311,6 +316,7 @@ struct Engine {
 
     __aicore__ void mark_submitted(uint32_t b) {
         ++submitted;
+        if (b < kOooWindow) submitted_bm[b >> 6u] |= (uint64_t{1} << (b & 63u));
         if (b >= high_water) high_water = b + 1u;
         if (b == next_block) {
             advance_next_block();
@@ -476,38 +482,68 @@ struct Engine {
         if (limit != kNone && limit - next_block < window) window = limit - next_block;
         if (!window) return 0;
 
-        uint64_t ready_mask[2]{};
-        bool any_bad = false;
-        const bool fast_scan = blocks_cached && ((io.run.flags & kFlagCombinePrebuildWqe) != 0u);
-        bool probed = false;
-        if constexpr (requires {
-            io.probe_ooo_ready(0u, 0u, 0u, 0u, ooo_mask, ready_mask, any_bad, false);
-        }) {
-            probed = io.probe_ooo_ready(block_slot(next_block, slots), slots, window,
-                                        block_gen(next_block, slots), ooo_mask, ready_mask,
-                                        any_bad, fast_scan);
-        } else {
-            probed = io.probe_ooo_ready(block_slot(next_block, slots), slots, window,
-                                        block_gen(next_block, slots), ooo_mask, ready_mask, any_bad);
-        }
-        if (!probed) return 0;
-        if (any_bad) return 0;
-        probed_clean = true;
-        if (!(ready_mask[0] | ready_mask[1])) return 0;
-
         uint32_t ready_blocks[kRowBatchBlocks]{};
         uint32_t ready_slots[kRowBatchBlocks]{};
         uint32_t ready_count = 0u;
-        for (uint32_t w = 0u; w < 2u && ready_count < max_blocks; ++w) {
-            const uint64_t m = ready_mask[w];
-            if (!m) continue;
-            const uint32_t base = w << 6u;
-            for (uint32_t bit = 0u; bit < 64u && base + bit < window && ready_count < max_blocks; ++bit) {
-                if (!(m & (uint64_t{1} << bit))) continue;
-                const uint32_t b = next_block + base + bit;
+        const bool fast_scan = blocks_cached &&
+            (((io.run.flags & kFlagCombinePrebuildWqe) != 0u) || fast_send_loop_enabled());
+
+        if (use_g_done_bitmap()) {
+            uint64_t r0 = 0ull, r1 = 0ull;
+            const uint64_t valid0 = (total_blocks >= 64u) ? ~0ull : ((uint64_t{1} << total_blocks) - 1ull);
+            const uint64_t valid1 = (total_blocks <= 64u) ? 0ull
+                : ((total_blocks >= 128u) ? ~0ull : ((uint64_t{1} << (total_blocks - 64u)) - 1ull));
+            if constexpr (requires { io.load_g_done_bitmap(0u); }) {
+                r0 = io.load_g_done_bitmap(0u) & valid0 & ~submitted_bm[0];
+                if (valid1 != 0ull) r1 = io.load_g_done_bitmap(1u) & valid1 & ~submitted_bm[1];
+            }
+            probed_clean = true;
+            if (!(r0 | r1)) return 0;
+            while (r0 != 0ull && ready_count < max_blocks) {
+                const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(r0));
+                r0 &= (r0 - 1ull);
                 ready_blocks[ready_count] = b;
-                ready_slots[ready_count] = block_slot(b, slots);
+                ready_slots[ready_count] = b;
                 ++ready_count;
+            }
+            while (r1 != 0ull && ready_count < max_blocks) {
+                const uint32_t b = 64u + static_cast<uint32_t>(__builtin_ctzll(r1));
+                r1 &= (r1 - 1ull);
+                ready_blocks[ready_count] = b;
+                ready_slots[ready_count] = b;
+                ++ready_count;
+            }
+        } else {
+            uint64_t ready_mask[2]{};
+            bool any_bad = false;
+            bool probed = false;
+            if constexpr (requires {
+                io.probe_ooo_ready(0u, 0u, 0u, 0u, ooo_mask, ready_mask, any_bad, false);
+            }) {
+                probed = io.probe_ooo_ready(block_slot(next_block, slots), slots, window,
+                                            block_gen(next_block, slots), ooo_mask, ready_mask,
+                                            any_bad, fast_scan);
+            } else {
+                probed = io.probe_ooo_ready(block_slot(next_block, slots), slots, window,
+                                            block_gen(next_block, slots), ooo_mask, ready_mask, any_bad);
+            }
+            if (!probed) return 0;
+            if (any_bad) return 0;
+            probed_clean = true;
+            if (!(ready_mask[0] | ready_mask[1])) return 0;
+
+            for (uint32_t w = 0u; w < 2u && ready_count < max_blocks; ++w) {
+                uint64_t m = ready_mask[w];
+                const uint32_t base = w << 6u;
+                while (m != 0ull && ready_count < max_blocks) {
+                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(m));
+                    m &= (m - 1ull);
+                    if (base + bit >= window) break;
+                    const uint32_t b = next_block + base + bit;
+                    ready_blocks[ready_count] = b;
+                    ready_slots[ready_count] = block_slot(b, slots);
+                    ++ready_count;
+                }
             }
         }
         if (!ready_count) return 0;
@@ -697,6 +733,24 @@ struct Engine {
         return is_sentinel_reduce() && id > 0u && id < g.send &&
                (io.run.flags & kFlagCombineSendEarlyReduce) != 0u;
     }
+    __aicore__ bool reduce_safe_stream_enabled() const {
+        return (io.run.flags & kFlagCombineReduceSafeStream) != 0u;
+    }
+    __aicore__ bool fast_send_loop_enabled() const {
+        return (io.run.flags & kFlagCombineFastSendLoop) != 0u;
+    }
+    __aicore__ bool fast_finish_enabled() const {
+        return (io.run.flags & kFlagCombineFastFinish) != 0u;
+    }
+    __aicore__ bool use_g_done_bitmap() const {
+        if constexpr (requires { io.load_g_done_bitmap(0u); }) {
+            return blocks_cached && fast_send_loop_enabled() &&
+                   ((io.run.reserved & (1u << 27)) != 0u) &&
+                   ((io.run.reserved & 8u) == 0u);
+        } else {
+            return false;
+        }
+    }
 
     __aicore__ bool poll_tail_send_finish() {
         if (data_done && notified) return true;
@@ -846,7 +900,8 @@ struct Engine {
                 PreparedBlock batch[kRowBatchBlocks];
                 uint32_t count = 0u;
                 bool ooo_clean = false;
-                const bool use_fast_ooo = blocks_cached && ((io.run.flags & kFlagCombinePrebuildWqe) != 0u) &&
+                const bool use_fast_ooo = blocks_cached &&
+                                          (((io.run.flags & kFlagCombinePrebuildWqe) != 0u) || fast_send_loop_enabled()) &&
                                           io.supports_simt_batch();
                 if (!use_fast_ooo && next_block >= high_water) {
                     // When SIMT OOO is available, peek g_done[next_block] in 1
@@ -861,6 +916,28 @@ struct Engine {
                 }
                 if (!failed && !count && io.supports_simt_batch()) {
                     count = probe_ooo_batch(slots, limit, budget, batch, ooo_clean);
+                }
+                // Tight inner wait loop on compact g_done_bitmap[2]: avoid exiting
+                // push_burst -> advance_push -> step -> io.service on every empty poll.
+                if (!failed && !count && ooo_clean && use_g_done_bitmap()) {
+                    if (!io.mte_idle()) {
+                        io.drain_mte(DrainReason::wait);
+                        if (!retire()) return DrainReason::abort;
+                    }
+                    bool has_cq = false;
+                    if constexpr (requires { io.has_pending_cq(); }) {
+                        has_cq = io.has_pending_cq();
+                    }
+                    if (!has_cq) {
+                        for (uint32_t spin = 0u; spin < 64u; ++spin) {
+                            if constexpr (requires { io.fast_send_backoff(); }) {
+                                io.fast_send_backoff();
+                            }
+                            count = probe_ooo_batch(slots, limit, budget, batch, ooo_clean);
+                            if (count) break;
+                            if ((spin & 15u) == 15u && io.local_stopped()) return DrainReason::abort;
+                        }
+                    }
                 }
                 if (failed) return interruption();
                 if (count) {
@@ -949,10 +1026,15 @@ struct Engine {
                             mark_submitted(b);
                         }
                         rows_since_stop += total_rows;
-                        const bool fast_scan = blocks_cached && ((io.run.flags & kFlagCombinePrebuildWqe) != 0u);
+                        const bool fast_scan = blocks_cached &&
+                            (((io.run.flags & kFlagCombinePrebuildWqe) != 0u) || fast_send_loop_enabled());
+                        bool has_cq = true;
+                        if constexpr (requires { io.has_pending_cq(); }) {
+                            has_cq = io.has_pending_cq();
+                        }
                         const bool need_poll = window
                             ? (submitted % kPollEveryBlocks == 0u)
-                            : (!fast_scan || pending_count >= 16u);
+                            : (has_cq && (!fast_scan || pending_count >= 16u));
                         if (pending_count && need_poll) {
                             if (window && !io.mte_idle()) io.drain_mte(DrainReason::window);
                             io.poll_data();
@@ -1439,11 +1521,22 @@ struct Engine {
         }
         const uint32_t rem_est = T - cur_est;
         const uint32_t active = g.reduce + (g.send > 1u ? g.send - 1u : 0u);
+        const bool safe_tail = reduce_safe_stream_enabled();
         const uint32_t fine_thresh = active * kSentinelDynFineTailTokens;
         uint32_t req = kSentinelDynEarlyChunkTokens;
         if (!tail_stream) {
             if (rem_est <= fine_thresh) req = kSentinelDynFineTailTokens;
             else if (rem_est <= kSentinelDynTailThreshold) req = kSentinelDynMinTailChunk;
+        } else if (safe_tail) {
+            // Finer dynamic tail chunks (max 12, min 4, ultra-fine 2) eliminate
+            // 47-core hoarding when data_done publishes ~9.4 us earlier under RO/0-SO.
+            if (rem_est <= fine_thresh) {
+                req = 2u;
+            } else {
+                req = (rem_est + active - 1u) / active;
+                if (req < 4u) req = 4u;
+                if (req > 12u) req = 12u;
+            }
         } else {
             if (rem_est <= fine_thresh) {
                 req = kSentinelDynFineTailTokens;
@@ -1550,7 +1643,9 @@ struct Engine {
                 // Under Step B2 (send_early_reduce before data_done), start with a light
                 // 8-token chunk (same as W helpers) to avoid hoarding unready tokens.
                 const uint32_t init_cap =
-                    (send_early_reduce_enabled() && !data_done) ? kSentinelDynMinTailChunk : kSentinelDynMaxTailChunk;
+                    ((send_early_reduce_enabled() && !data_done) || reduce_safe_stream_enabled())
+                        ? kSentinelDynMinTailChunk
+                        : kSentinelDynMaxTailChunk;
                 if (send_early_reduce_enabled() && !data_done) {
                     sentinel_ever_hit = true;
                 }
@@ -1728,9 +1823,16 @@ struct Engine {
                 // Stage 15V/16B post-data_done (S, R, and borrowed W): stay inside
                 // reduce_sentinel() across chunk refills (zero Engine::step() exit
                 // overhead) and refill whenever pending <= watermark (zero HoL stall).
+                // Under kFlagCombineReduceSafeStream, guard against premature blind
+                // 60 KB HBM reads during cross-rank arrival skew by allowing fallback
+                // to 1-warp 4B SIMT probing on 2 consecutive misses.
+                const bool safe_stream = reduce_safe_stream_enabled();
+                const uint32_t refill_wm = safe_stream ? 4u : kSentinelDynTailRefillWatermark;
+                const uint32_t max_pend = safe_stream ? 16u : kSentinelPendingWindow;
+                uint32_t empty_spins = 0u;
                 for (;;) {
-                    if (sentinel_pending_count <= kSentinelDynTailRefillWatermark && !sentinel_dyn_exhausted) {
-                        if (!claim_sentinel_dynamic_chunk(true, kSentinelPendingWindow)) return;
+                    if (sentinel_pending_count <= refill_wm && !sentinel_dyn_exhausted) {
+                        if (!claim_sentinel_dynamic_chunk(true, max_pend)) return;
                     }
                     if (sentinel_pending_mask == 0ull) {
                         if (sentinel_dyn_exhausted) break;
@@ -1738,19 +1840,58 @@ struct Engine {
                         continue;
                     }
                     const uint32_t shift = sentinel_scan_cursor & 63u;
-                    const uint32_t hits = run_sentinel_batch(sentinel_pending_mask, shift, true, false);
-                    if (hits > 0u) sentinel_ever_hit = true;
+                    uint32_t hits = 0u;
+                    if (!safe_stream || sentinel_streak >= 2u) {
+                        hits = run_sentinel_batch(sentinel_pending_mask, shift, true, safe_stream);
+                    } else {
+                        uint64_t ready_mask = 0u;
+                        const bool simt_ok = io.probe_sentinel_mask(sentinel_pending_mask, ready_mask);
+                        if (!simt_ok) {
+                            uint64_t rot = sentinel_pending_mask;
+                            auto* cache = io.sentinel_cache();
+                            while (rot) {
+                                const uint32_t idx = first_set_bit(rot);
+                                rot &= ~(uint64_t{1} << idx);
+                                auto item = load_sentinel_item(idx);
+                                const uint8_t prev_probed = item.probed;
+                                const bool ready = io.probe_token_coarse(item.token, item.ids, item.count, item.probed);
+                                if (item.probed != prev_probed) cache[idx].probed = item.probed;
+                                if (ready) ready_mask |= uint64_t{1} << idx;
+                            }
+                        }
+                        if (ready_mask != 0ull) {
+                            hits = run_sentinel_batch(ready_mask, shift, false, false);
+                        }
+                    }
+                    if (hits > 0u) {
+                        sentinel_ever_hit = true;
+                        empty_spins = 0u;
+                    } else if (safe_stream) {
+                        sentinel_streak = 0u;
+                    }
                     if (sentinel_pending_mask == 0ull) {
                         if (sentinel_dyn_exhausted) break;
                         if (io.local_stopped(true)) return;
                         continue;
                     }
-                    if (sentinel_pending_count <= kSentinelDynTailRefillWatermark && !sentinel_dyn_exhausted) {
+                    if (sentinel_pending_count <= refill_wm && !sentinel_dyn_exhausted) {
                         if (io.local_stopped(true)) return;
                         continue;
                     }
-                    if (hits == 0u) io.sentinel_backoff();
-                    return;
+                    if (hits == 0u) {
+                        if (safe_stream) {
+                            if (++empty_spins >= 16u || io.local_stopped(true)) return;
+                            if constexpr (requires { io.reduce_tail_backoff(); }) {
+                                io.reduce_tail_backoff();
+                            } else {
+                                io.sentinel_backoff();
+                            }
+                            continue;
+                        }
+                        io.sentinel_backoff();
+                        return;
+                    }
+                    if (!safe_stream) return;
                 }
             } else {
                 // Pre-data_done early streaming on R: keep <=24 tokens in bits 0..31
@@ -1948,9 +2089,13 @@ struct Engine {
     }
 
     __aicore__ Progress step() {
-        io.service();
-        if (io.transport_error())
-            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
+        const bool s0_final_wait = fast_finish_enabled() && id == 0u && notified && reduced &&
+                                   is_sentinel_reduce() && !failed;
+        if (!s0_final_wait) {
+            io.service();
+            if (io.transport_error())
+                fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());
+        }
         if (id == 0u) scan_errors();
         const bool early_send_tail_pre = send_early_reduce_enabled() && !data_done && d_ended &&
                                          submitted == total_blocks && !push.active && io.mte_idle();
@@ -2106,8 +2251,12 @@ struct Engine {
                 if (is_sentinel_reduce() && !releases_done && slots) {
                     const uint32_t q = final_blocks / slots;
                     const uint32_t r = final_blocks % slots;
-                    for (uint32_t s = 0u; s < slots; ++s) {
-                        io.store_relaxed(io.run.regions.block_free, s, q + (s < r ? 1u : 0u));
+                    if constexpr (requires { io.bulk_store_block_free(0u, 0u, 0u); }) {
+                        io.bulk_store_block_free(slots, q, r);
+                    } else {
+                        for (uint32_t s = 0u; s < slots; ++s) {
+                            io.store_relaxed(io.run.regions.block_free, s, q + (s < r ? 1u : 0u));
+                        }
                     }
                     releases_done = true;
                     final_free = slots;

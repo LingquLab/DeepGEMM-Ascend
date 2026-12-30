@@ -67,6 +67,27 @@ struct DeviceIO {
     __aicore__ uint32_t load_relaxed(const RegionEntry& region, uint64_t index = 0) const {
         return DeviceMemOps::load32(signal_ptr(run.workspace_base, region, index));
     }
+    __aicore__ uint64_t load_g_done_bitmap(uint32_t word_idx) const {
+        return DeviceMemOps::load64(g_done_bitmap_ptr(run.workspace_base, run.regions) + word_idx);
+    }
+    __aicore__ void fast_send_backoff() const { DeviceMemOps::backoff(128u); }
+    __aicore__ void reduce_tail_backoff() const { DeviceMemOps::backoff(500u); }
+    __aicore__ bool has_pending_cq() const {
+        return data.can_poll() || (has_fullmesh() && mesh.can_poll());
+    }
+    __aicore__ void bulk_store_block_free(uint32_t slots, uint32_t q, uint32_t r) {
+        if (!slots) return;
+        if (((run.flags & kFlagCombineFastFinish) != 0u) && async_mte && mte_ops.ub.simt) {
+            auto* base = signal_ptr(run.workspace_base, run.regions.block_free, 0u);
+            fence<PIPE_S, PIPE_V>(7u);
+            asc_vf_call<vf_bulk_store_block_free>(cce::dim3(32u), base, slots, q, r);
+            fence<PIPE_V, PIPE_S>(7u);
+            return;
+        }
+        for (uint32_t s = 0u; s < slots; ++s) {
+            store_relaxed(run.regions.block_free, s, q + (s < r ? 1u : 0u));
+        }
+    }
     __aicore__ void acquire_barrier() const { DeviceMemOps::barrier_ddr(); }
     __aicore__ uint32_t load(const RegionEntry& region, uint64_t index = 0) const {
         const uint32_t value = load_relaxed(region, index);
@@ -957,39 +978,82 @@ struct DeviceIO {
         const bool clos_cqe = !ro_mode || !defer_mte || data.need_mid_cqe(clos_total);
         const bool mesh_cqe = !ro_mode || !defer_mte || (fm && mesh.need_mid_cqe(mesh_total));
         if (clos_total || mesh_total) {
-            auto* ph = prebuild_pack_header();
-            ph->block_count = count;
-            ph->clos_total = clos_total;
-            ph->mesh_total = mesh_total;
-            ph->clos_start_head = data.head;
-            ph->mesh_start_head = fm ? mesh.head : 0u;
-            ph->clos_base_flag = ro_mode ? Queue::kRelaxOrderFlag : 0u;
-            ph->clos_last_flag = clos_cqe ? TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION
-                                          : Queue::kRelaxOrderFlag;
-            ph->mesh_base_flag = ro_mode ? Queue::kRelaxOrderFlag : 0u;
-            ph->mesh_last_flag = mesh_cqe ? TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION
-                                          : Queue::kRelaxOrderFlag;
-            uint32_t cp = 0u, mp = 0u;
-            ph->clos_prefix[0] = 0u;
-            ph->mesh_prefix[0] = 0u;
-            for (uint32_t k = 0u; k < count; ++k) {
-                const auto& mt = metas[batch[k].block];
-                ph->clos_src_off[k] = mt.clos_off;
-                cp += mt.clos_cnt;
-                ph->clos_prefix[k + 1u] = cp;
-                block_goals[k] = mt.clos_cnt ? (base_issued + cp) : 0u;
-                ph->mesh_src_off[k] = mt.mesh_off;
-                mp += mt.mesh_cnt;
-                ph->mesh_prefix[k + 1u] = mp;
-                if (mesh_goals) mesh_goals[k] = mt.mesh_cnt ? (mesh_base_issued + mp) : 0u;
+            const uint32_t clos_base_flag = ro_mode ? Queue::kRelaxOrderFlag : 0u;
+            const uint32_t clos_last_flag = clos_cqe ? TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION
+                                                     : Queue::kRelaxOrderFlag;
+            const uint32_t mesh_base_flag = ro_mode ? Queue::kRelaxOrderFlag : 0u;
+            const uint32_t mesh_last_flag = mesh_cqe ? TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION
+                                                     : Queue::kRelaxOrderFlag;
+            if (((run.flags & kFlagCombineFastSendLoop) != 0u) && count == 1u) {
+                // Single-block tail fast path: patch w[0] + flags directly in-place
+                // inside prebuild_clos_buf / prebuild_mesh_buf and stage MTE3 directly,
+                // bypassing the 192T SIMT VF launch + UB->UB copy + S<->V<->MTE3 fences.
+                const auto& mt = metas[batch[0].block];
+                block_goals[0] = mt.clos_cnt ? (base_issued + mt.clos_cnt) : 0u;
+                if (mesh_goals) mesh_goals[0] = mt.mesh_cnt ? (mesh_base_issued + mt.mesh_cnt) : 0u;
+                constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+                constexpr uint64_t kPosMask = 0x8000ffffull;
+                __ubuf__ uint8_t* clos_ptr = prebuild_clos_buf() + mt.clos_off * Queue::kWqeBytes;
+                __ubuf__ uint8_t* mesh_ptr = prebuild_mesh_buf() + mt.mesh_off * Queue::kWqeBytes;
+                for (uint32_t i = 0u; i < clos_total; ++i) {
+                    auto* wb = clos_ptr + i * Queue::kWqeBytes;
+                    auto* w64 = reinterpret_cast<__ubuf__ uint64_t*>(wb);
+                    const uint32_t seq_head = data.head + i;
+                    const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
+                    w64[0] = (w64[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
+                    reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wb)->flag =
+                        (i + 1u == clos_total) ? clos_last_flag : clos_base_flag;
+                }
+                for (uint32_t i = 0u; i < mesh_total; ++i) {
+                    auto* wb = mesh_ptr + i * Queue::kWqeBytes;
+                    auto* w64 = reinterpret_cast<__ubuf__ uint64_t*>(wb);
+                    const uint32_t seq_head = mesh.head + i;
+                    const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
+                    w64[0] = (w64[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
+                    reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wb)->flag =
+                        (i + 1u == mesh_total) ? mesh_last_flag : mesh_base_flag;
+                }
+                ensure_mte3_non_atomic();
+                asc_sync_data_barrier(DSB_UB);
+                fence<PIPE_S, PIPE_MTE3>(6u);
+                if (clos_total) data.stage_external_mte3(clos_ptr, clos_total, true);
+                if (mesh_total) mesh.stage_external_mte3(mesh_ptr, mesh_total, true);
+                fence<PIPE_MTE3, PIPE_S>(6u);
+                asc_sync_data_barrier(DSB_DDR);
+                ring_staged_simt_pair(clos_total, mesh_total, clos_cqe, mesh_cqe);
+            } else {
+                auto* ph = prebuild_pack_header();
+                ph->block_count = count;
+                ph->clos_total = clos_total;
+                ph->mesh_total = mesh_total;
+                ph->clos_start_head = data.head;
+                ph->mesh_start_head = fm ? mesh.head : 0u;
+                ph->clos_base_flag = clos_base_flag;
+                ph->clos_last_flag = clos_last_flag;
+                ph->mesh_base_flag = mesh_base_flag;
+                ph->mesh_last_flag = mesh_last_flag;
+                uint32_t cp = 0u, mp = 0u;
+                ph->clos_prefix[0] = 0u;
+                ph->mesh_prefix[0] = 0u;
+                for (uint32_t k = 0u; k < count; ++k) {
+                    const auto& mt = metas[batch[k].block];
+                    ph->clos_src_off[k] = mt.clos_off;
+                    cp += mt.clos_cnt;
+                    ph->clos_prefix[k + 1u] = cp;
+                    block_goals[k] = mt.clos_cnt ? (base_issued + cp) : 0u;
+                    ph->mesh_src_off[k] = mt.mesh_off;
+                    mp += mt.mesh_cnt;
+                    ph->mesh_prefix[k + 1u] = mp;
+                    if (mesh_goals) mesh_goals[k] = mt.mesh_cnt ? (mesh_base_issued + mp) : 0u;
+                }
+                asc_sync_data_barrier(DSB_UB);
+                fence<PIPE_S, PIPE_V>(7u);
+                asc_vf_call<simt_pack_prebuilt_batch_vf>(cce::dim3(kSimtThreads),
+                    ph, prebuild_clos_buf(), prebuild_mesh_buf(),
+                    simt_wqe_out(), simt_mesh_wqe_out());
+                fence<PIPE_V, PIPE_MTE3>(6u);
+                flush_simt_pair(clos_total, mesh_total, clos_cqe, mesh_cqe);
             }
-            asc_sync_data_barrier(DSB_UB);
-            fence<PIPE_S, PIPE_V>(7u);
-            asc_vf_call<simt_pack_prebuilt_batch_vf>(cce::dim3(kSimtThreads),
-                ph, prebuild_clos_buf(), prebuild_mesh_buf(),
-                simt_wqe_out(), simt_mesh_wqe_out());
-            fence<PIPE_V, PIPE_MTE3>(6u);
-            flush_simt_pair(clos_total, mesh_total, clos_cqe, mesh_cqe);
         } else {
             for (uint32_t k = 0u; k < count; ++k) {
                 block_goals[k] = 0u;

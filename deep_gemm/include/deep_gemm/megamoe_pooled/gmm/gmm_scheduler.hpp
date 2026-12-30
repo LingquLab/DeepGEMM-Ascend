@@ -2425,6 +2425,8 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
     bool tail_drain_published = false;
     bool sh_tail_open = false;
     bool aborted = false;
+    uint64_t g_done_bm[2] = {0ull, 0ull};
+    auto* const g_done_bm_ptr = g_done_bitmap_ptr(ws_base, cfg.regions);
 
     auto stage_job = [&](uint32_t s, uint32_t layer) __aicore__ -> bool {
         const uint32_t q = job_tail;
@@ -2683,6 +2685,11 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
                     } else {
                         // AIC flush_pending() already executed DSB_DDR before publishing done_seq.
                         MemOps::store32(sig_ptr(base_g_done, s), jb.gen);
+                        if (jb.gen == 1u && s < 128u) {
+                            const uint32_t w_idx = s >> 6u;
+                            g_done_bm[w_idx] |= (1ull << (s & 63u));
+                            MemOps::store64(g_done_bm_ptr + w_idx, g_done_bm[w_idx]);
+                        }
                         blk_phase[s] = 0u;
                         ++blk_gen[s];
                         ++completed_blocks;
@@ -3234,11 +3241,19 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_worker(
             // Opt 1 (kFlagGmmTailFlushOnShared): immediately flush PIPE_FIX & publish
             // done_seq on the final Routed GMM2 -> SharedGMM2 handoff so Combine sees
             // g_done[s] ~4-6 us earlier without waiting for SharedGMM2's early_flush_k.
-            const bool flush_rt_g2_tail =
-                ((cfg.flags & kFlagGmmTailFlushOnShared) != 0u) &&
+            // Opt C (kFlagCombineFastFinish): also immediately flush the single final
+            // Routed GMM2 block of the last expert (10 tiles total, <0.1 us g_end cost)
+            // so both --shared 1 and --shared 0 eliminate deferred Fixpipe tail lag.
+            const bool is_rt_g2 =
                 (task.layer == 2u) &&
-                (task.kind == static_cast<uint32_t>(BlockKind::kRouted)) &&
-                (cur_task.kind == static_cast<uint32_t>(BlockKind::kShared));
+                (task.kind == static_cast<uint32_t>(BlockKind::kRouted));
+            const bool flush_rt_g2_tail =
+                is_rt_g2 &&
+                ((((cfg.flags & kFlagGmmTailFlushOnShared) != 0u) &&
+                  (cur_task.kind == static_cast<uint32_t>(BlockKind::kShared))) ||
+                 (((cfg.flags & kFlagCombineFastFinish) != 0u) &&
+                  (task.expert + 1u == cfg.shape.local_experts()) &&
+                  ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u)));
             const bool defer_ok =
                 have_prefetched && !flush_rt_g2_tail && (cur_task.layer != kSpsc1WLayerShutdown);
             if (!defer_ok || !GmmExecutorDeferredDone<TileExecutor>::try_attach_store(executor, done_ptr, seq)) {

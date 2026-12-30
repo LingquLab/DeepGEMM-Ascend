@@ -356,7 +356,9 @@ struct Queue {
     }
 
     // Continue the bounded poll only after retiring a valid, available CQE.
-    __aicore__ bool can_poll() const { return sq && !error && tail != committed; }
+    __aicore__ bool can_poll() const {
+        return sq && !error && tail != committed && posted_cq != cq_tail;
+    }
     __aicore__ bool poll_one() {
         if (!can_poll()) return false;
         auto* entry = reinterpret_cast<__gm__ TileXR::UDMACqeCtx*>(
@@ -419,7 +421,20 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_all_ready(
         if (asc_ldcg(ctrl_base + r * kSigWords) != epoch) missing = true;
     }
     const uint32_t miss_mask = asc_ballot(missing);
-    if (lane == 0u) out_ready[0] = (miss_mask == 0u) ? 1u : 0u;
+    if (lane == 0u) {
+        out_ready[0] = (miss_mask == 0u) ? 1u : 0u;
+    }
+}
+
+// 1-warp SIMT parallel bulk store of final block_free[0..slots-1] on S0
+// (replaces 76 serial uncached DDR stores with 3 parallel warp iterations).
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_bulk_store_block_free(
+    __gm__ uint32_t* free_base, uint32_t slots, uint32_t q, uint32_t r) {
+    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    for (uint32_t s = lane; s < slots; s += 32u) {
+        asc_stcg(free_base + uint64_t{s} * kSigWords, q + (s < r ? 1u : 0u));
+    }
 }
 
 // Stage 15U: 1-warp SIMT parallel sentinel tail probe across up to 64 UB-cached

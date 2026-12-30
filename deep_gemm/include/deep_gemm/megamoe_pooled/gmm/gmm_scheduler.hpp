@@ -2800,11 +2800,14 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(cons
     uint32_t iter = 0u;
     uint32_t idle_spins = 0u;
     while (true) {
+        // Prioritize harvest_done() first so g_done[s] is published to Combine
+        // immediately on done_seq arrival without waiting behind push_tiles().
+        bool harvested = harvest_done();
         poll_upstream();
         admit_jobs();
         bool pushed = push_tiles();
-        const bool harvested = harvest_done();
-        if (harvested) {
+        if (harvest_done()) {
+            harvested = true;
             admit_jobs();
             if (push_tiles()) pushed = true;
         }
@@ -3049,7 +3052,23 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_worker(
             MemOps::barrier_ddr();
             MemOps::store32(done_ptr, seq);
         } else {
-            const bool defer_ok = have_prefetched && (cur_task.layer != kSpsc1WLayerShutdown);
+            // Opt 1 (bit 9 = 512): immediately flush PIPE_FIX & publish done_seq on
+            // the final Routed GMM2 -> SharedGMM2 handoff so Combine sees g_done[s]
+            // ~4-6 us earlier without waiting for SharedGMM2's early_flush_k.
+            // Opt 1+ (bit 25 = 33554432, unused under 1W SPSC): extend immediate flush
+            // to ALL Routed GMM2 tiles of the final local expert (expert == L - 1) so
+            // tail blocks blk 48..55 never stall behind Deferred Fixpipe.
+            const bool is_rt_g2 =
+                (task.layer == 2u) &&
+                (task.kind == static_cast<uint32_t>(BlockKind::kRouted));
+            const bool flush_rt_g2_tail =
+                is_rt_g2 &&
+                ((((cfg.reserved & 512u) != 0u) &&
+                  (cur_task.kind == static_cast<uint32_t>(BlockKind::kShared))) ||
+                 (((cfg.reserved & 33554432u) != 0u) &&
+                  (task.expert + 1u >= cfg.shape.local_experts())));
+            const bool defer_ok =
+                have_prefetched && !flush_rt_g2_tail && (cur_task.layer != kSpsc1WLayerShutdown);
             if (!defer_ok || !GmmExecutorDeferredDone<TileExecutor>::try_attach_store(executor, done_ptr, seq)) {
                 executor.flush_pending();
                 MemOps::store32(done_ptr, seq);

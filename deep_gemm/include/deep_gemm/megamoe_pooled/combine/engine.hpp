@@ -55,6 +55,10 @@ struct Engine {
     bool all_ready_published = false, pool_stop_published = false;
     bool d_ended = false, first_data_flushed = false, notify_local_pass = false;
     bool shared_pre_skipped = false;
+    bool blocks_cached = false, prebuild_attempted = false, prebuild_ready = false;
+    uint8_t cached_block_valid[kOooWindow]{};
+    uint8_t cached_block_kind[kOooWindow]{};
+    PrebuiltBlockMeta prebuilt_meta[kOooWindow]{};
     uint32_t total_blocks = kNone;
     uint32_t data_done_hits[(kMaxAIVCores + 31u) / 32u]{};
     uint32_t notify_hits[(kMaxAIVCores + 31u) / 32u]{};
@@ -474,10 +478,19 @@ struct Engine {
 
         uint64_t ready_mask[2]{};
         bool any_bad = false;
-        if (!io.probe_ooo_ready(block_slot(next_block, slots), slots, window,
-                                block_gen(next_block, slots), ooo_mask, ready_mask, any_bad)) {
-            return 0;
+        const bool fast_scan = blocks_cached && ((io.run.reserved & 1024u) != 0u);
+        bool probed = false;
+        if constexpr (requires {
+            io.probe_ooo_ready(0u, 0u, 0u, 0u, ooo_mask, ready_mask, any_bad, false);
+        }) {
+            probed = io.probe_ooo_ready(block_slot(next_block, slots), slots, window,
+                                        block_gen(next_block, slots), ooo_mask, ready_mask,
+                                        any_bad, fast_scan);
+        } else {
+            probed = io.probe_ooo_ready(block_slot(next_block, slots), slots, window,
+                                        block_gen(next_block, slots), ooo_mask, ready_mask, any_bad);
         }
+        if (!probed) return 0;
         if (any_bad) return 0;
         probed_clean = true;
         if (!(ready_mask[0] | ready_mask[1])) return 0;
@@ -499,6 +512,29 @@ struct Engine {
         }
         if (!ready_count) return 0;
         io.acquire_barrier();
+        if (fast_scan) {
+            uint32_t count = 0u, ub_used = 0u;
+            const bool fm = io.has_fullmesh();
+            for (uint32_t k = 0u; k < ready_count; ++k) {
+                const uint32_t b = ready_blocks[k];
+                const uint32_t s = ready_slots[k];
+                const uint32_t b_valid = cached_block_valid[b];
+                const uint32_t b_kind = cached_block_kind[b];
+                const bool skip_shared = (b_kind != 0u) && direct_shared_atomic_y();
+                const auto segment = skip_shared
+                    ? Segment{0u, 0u}
+                    : partition_block(b_valid, b, b_kind,
+                                      id, g.send, shape.num_ranks, io.run.flags);
+                const uint32_t stride = skip_shared ? 0u
+                    : (fm ? static_cast<uint32_t>(kRowSlotBytes)
+                          : (((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u));
+                if (!fm && count && ub_used + stride > kRowCacheBytes) break;
+                out[count++] = {b, s, segment.begin, segment.end, b_kind, ub_used,
+                                skip_shared ? 0u : b_valid};
+                ub_used += stride;
+            }
+            return count;
+        }
         const bool fast_descs = io.prepare_blocks_list(ready_slots, ready_count);
         uint32_t count = 0u, ub_used = 0u;
         for (uint32_t k = 0u; k < ready_count; ++k) {
@@ -644,9 +680,12 @@ struct Engine {
         return in_flight(b);
     }
 
+    __aicore__ bool can_cache_blocks_at_d_end(uint32_t slots) const {
+        return d_ended && total_blocks <= slots && total_blocks <= kOooWindow;
+    }
+
     __aicore__ bool can_skip_shared_before_g_done(uint32_t slots) const {
-        return direct_shared_atomic_y() && d_ended &&
-               total_blocks <= slots && total_blocks <= kOooWindow;
+        return direct_shared_atomic_y() && can_cache_blocks_at_d_end(slots);
     }
 
     __aicore__ bool send_early_reduce_enabled() const {
@@ -672,18 +711,65 @@ struct Engine {
         return data_done && notified;
     }
 
-    // Step C1-Tail: When direct_shared_atomic_y() is active and DEnd fixed
-    // total_blocks <= slots (zero ring wraparound — Pool D is done and no slot
-    // is reused this epoch), S0..S15 retire all Shared blocks as soon as
-    // plan_ready[b] == 1 without waiting for tail SharedGMM2's g_done[b].
-    // S0 still gates final block_free[0..slots-1] and c_end on g_end == epoch.
+    // One-shot full-epoch WQE template prebuild at d_end (~170 us, inside the
+    // ~40 us idle window before the first Routed GMM2 completes at ~210 us).
+    __attribute__((noinline)) __aicore__ void prebuild_all_routed_blocks() {
+        if constexpr (requires { io.supports_prebuild_cache(); }) {
+            if (prebuild_attempted || !blocks_cached || !io.supports_prebuild_cache()) return;
+            prebuild_attempted = true;
+            const auto& shape = io.run.shape;
+            const bool fm = io.has_fullmesh();
+            uint32_t clos_used = 0u, mesh_used = 0u, mte_used = 0u;
+            PreparedBlock chunk[kRowBatchBlocks];
+            uint32_t cnt = 0u, ub_used = 0u, rows_in_chunk = 0u;
+            auto flush_chunk = [&]() __aicore__ -> bool {
+                if (!cnt) return true;
+                io.prepare_rows_batch(chunk, cnt);
+                const bool ok = io.prebuild_simt_chunk(chunk, cnt, clos_used, mesh_used,
+                                                       mte_used, prebuilt_meta);
+                cnt = 0u; ub_used = 0u; rows_in_chunk = 0u;
+                return ok;
+            };
+            bool ok = true;
+            for (uint32_t b = 0u; b < total_blocks; ++b) {
+                if (already_submitted(b) || cached_block_kind[b] != 0u) continue;
+                const uint32_t b_valid = cached_block_valid[b];
+                const auto seg = partition_block(b_valid, b, 0u, id, g.send,
+                                                 shape.num_ranks, io.run.flags);
+                const uint32_t n = seg.end - seg.begin;
+                if (!n && !fm) {
+                    prebuilt_meta[b] = {0u, 0u, 0u, 0u, 0u, 0u, 1u};
+                    continue;
+                }
+                const uint32_t stride = fm
+                    ? static_cast<uint32_t>(kRowSlotBytes)
+                    : ((n * static_cast<uint32_t>(sizeof(RowDesc)) + 31u) & ~31u);
+                if (cnt == kRowBatchBlocks || rows_in_chunk + n > kSimtMaxRows ||
+                    (!fm && cnt && ub_used + stride > kRowCacheBytes)) {
+                    if (!flush_chunk()) { ok = false; break; }
+                }
+                chunk[cnt++] = {b, b, seg.begin, seg.end, 0u, ub_used, b_valid};
+                ub_used += stride;
+                rows_in_chunk += n;
+            }
+            if (ok) ok = flush_chunk();
+            prebuild_ready = ok;
+        }
+    }
+
+    // Step C1-Tail + d_end BlockDesc cache: once DEnd fixes total_blocks <= slots
+    // (zero ring wraparound), validate all BlockDescs once, cache (valid, kind)
+    // to eliminate per-batch 96T vf_load_block_descs_list, retire Shared blocks
+    // early when direct_shared_atomic_y() is active, and trigger one-shot UB
+    // WQE template prebuild when enabled (bit 10).
     __aicore__ void skip_early_shared_blocks(uint32_t slots) {
-        if (shared_pre_skipped || !can_skip_shared_before_g_done(slots)) return;
+        if (blocks_cached || !can_cache_blocks_at_d_end(slots)) return;
         const auto& shape = io.run.shape;
+        const bool skip_sh = direct_shared_atomic_y();
         bool all_seen = true;
         bool acquired = false;
         for (uint32_t b = 0u; b < total_blocks; ++b) {
-            if (already_submitted(b)) continue;
+            if (cached_block_valid[b] != 0u) continue;
             const uint32_t ready = io.load_relaxed(io.run.regions.plan_ready, b);
             if (ready < 1u) {
                 all_seen = false;
@@ -706,17 +792,23 @@ struct Engine {
                 fail(ErrorCode::kInvalidParamOrRoute, ObjectKind::kLogicalBlock, b, 1u, block.b);
                 return;
             }
-            if (block.kind != 0u) {
+            cached_block_valid[b] = static_cast<uint8_t>(block.valid);
+            cached_block_kind[b] = static_cast<uint8_t>(block.kind);
+            if (skip_sh && block.kind != 0u && !already_submitted(b)) {
                 write_ack_relaxed(b);
                 io.submitted_block(b != next_block, pending_count);
                 mark_submitted(b);
             }
         }
-        if (all_seen) shared_pre_skipped = true;
+        if (all_seen) {
+            blocks_cached = true;
+            if (skip_sh) shared_pre_skipped = true;
+            prebuild_all_routed_blocks();
+        }
     }
 
     __aicore__ DrainReason push_burst(uint32_t slots, uint32_t limit) {
-        if (!shared_pre_skipped && can_skip_shared_before_g_done(slots)) {
+        if (!blocks_cached && can_cache_blocks_at_d_end(slots)) {
             skip_early_shared_blocks(slots);
             if (failed) return interruption();
         }
@@ -744,7 +836,9 @@ struct Engine {
                 PreparedBlock batch[kRowBatchBlocks];
                 uint32_t count = 0u;
                 bool ooo_clean = false;
-                if (next_block >= high_water) {
+                const bool use_fast_ooo = blocks_cached && ((io.run.reserved & 1024u) != 0u) &&
+                                          io.supports_simt_batch();
+                if (!use_fast_ooo && next_block >= high_water) {
                     // When SIMT OOO is available, peek g_done[next_block] in 1
                     // scalar load so 5-pool streaming misses jump directly into
                     // probe_ooo_batch() without wasting a 12-slot vf_probe_ready.
@@ -793,51 +887,75 @@ struct Engine {
                         probe_offset = 1u;
                         continue;
                     }
-                    io.prepare_rows_batch(batch, count);
-                    if (io.supports_simt_batch() && !failed) {
-                        uint32_t block_goals[kRowBatchBlocks]{};
-                        uint32_t mesh_goals[kRowBatchBlocks]{};
-                        io.begin_slot();
-                        const bool batched = io.send_prepared_batch(batch, count, block_goals, !window, mesh_goals);
-                        io.end_slot();
-                        if (batched) {
+                    bool batched = false;
+                    uint32_t block_goals[kRowBatchBlocks]{};
+                    uint32_t mesh_goals[kRowBatchBlocks]{};
+                    if constexpr (requires { io.supports_prebuild_cache(); }) {
+                        if (prebuild_ready && !failed) {
+                            bool all_prebuilt = true;
+                            for (uint32_t k = 0u; k < count; ++k) {
+                                if (batch[k].block >= kOooWindow || !prebuilt_meta[batch[k].block].valid) {
+                                    all_prebuilt = false;
+                                    break;
+                                }
+                            }
+                            if (all_prebuilt) {
+                                io.begin_slot();
+                                batched = io.send_prebuilt_batch(batch, count, prebuilt_meta,
+                                                                 block_goals, !window, mesh_goals);
+                                io.end_slot();
+                            }
+                        }
+                    }
+                    if (!batched) {
+                        io.prepare_rows_batch(batch, count);
+                        if (io.supports_simt_batch() && !failed) {
+                            io.begin_slot();
+                            batched = io.send_prepared_batch(batch, count, block_goals, !window, mesh_goals);
+                            io.end_slot();
+                        }
+                    }
+                    if (batched) {
+                        if (io.transport_error()) {
+                            fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0,
+                                 io.transport_error());
+                            return interruption();
+                        }
+                        uint32_t total_rows = 0u;
+                        for (uint32_t k = 0; k < count; ++k) {
+                            const auto& item = batch[k];
+                            total_rows += item.end - item.begin;
+                            const uint32_t goal = block_goals[k];
+                            const uint32_t mgoal = mesh_goals[k];
+                            if (goal || mgoal) first_data_flushed = true;
+                            const uint32_t b = item.block;
+                            if (io.mte_idle() && io.completed(goal, mgoal)) {
+                                if (!acknowledge(b)) return interruption();
+                            } else {
+                                pending[(head + pending_count) % kPendingBlocks] = {goal, mgoal, b};
+                                ++pending_count;
+                            }
+                            io.submitted_block(b != next_block, pending_count);
+                            mark_submitted(b);
+                        }
+                        rows_since_stop += total_rows;
+                        const bool fast_scan = blocks_cached && ((io.run.reserved & 1024u) != 0u);
+                        const bool need_poll = window
+                            ? (submitted % kPollEveryBlocks == 0u)
+                            : (!fast_scan || pending_count >= 16u);
+                        if (pending_count && need_poll) {
+                            if (window && !io.mte_idle()) io.drain_mte(DrainReason::window);
+                            io.poll_data();
                             if (io.transport_error()) {
                                 fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0,
                                      io.transport_error());
                                 return interruption();
                             }
-                            uint32_t total_rows = 0u;
-                            for (uint32_t k = 0; k < count; ++k) {
-                                const auto& item = batch[k];
-                                total_rows += item.end - item.begin;
-                                const uint32_t goal = block_goals[k];
-                                const uint32_t mgoal = mesh_goals[k];
-                                if (goal || mgoal) first_data_flushed = true;
-                                const uint32_t b = item.block;
-                                if (io.mte_idle() && io.completed(goal, mgoal)) {
-                                    if (!acknowledge(b)) return interruption();
-                                } else {
-                                    pending[(head + pending_count) % kPendingBlocks] = {goal, mgoal, b};
-                                    ++pending_count;
-                                }
-                                io.submitted_block(b != next_block, pending_count);
-                                mark_submitted(b);
-                            }
-                            rows_since_stop += total_rows;
-                            if (pending_count && (!window || submitted % kPollEveryBlocks == 0u)) {
-                                if (window && !io.mte_idle()) io.drain_mte(DrainReason::window);
-                                io.poll_data();
-                                if (io.transport_error()) {
-                                    fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0,
-                                         io.transport_error());
-                                    return interruption();
-                                }
-                                if (window && !retire()) return interruption();
-                            }
-                            i += count;
-                            probe_offset = 1u;
-                            continue;
+                            if (window && !retire()) return interruption();
                         }
+                        i += count;
+                        probe_offset = 1u;
+                        continue;
                     }
                     for (uint32_t k = 0; k < count; ++k) {
                         const auto& item = batch[k];

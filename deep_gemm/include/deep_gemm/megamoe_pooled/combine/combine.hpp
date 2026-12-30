@@ -148,20 +148,22 @@ struct DeviceIO {
     }
     __aicore__ bool probe_ooo_ready(uint32_t first_slot, uint32_t slots, uint32_t window,
                                     uint32_t first_gen, const uint64_t (&skip_mask)[2],
-                                    uint64_t (&ready_mask)[2], bool& any_bad) const {
+                                    uint64_t (&ready_mask)[2], bool& any_bad,
+                                    bool gd_only = false) const {
         ready_mask[0] = 0u;
         ready_mask[1] = 0u;
         any_bad = false;
         if (!async_mte || !mte_ops.ub.simt || !window || window > kOooWindow || window > slots) return false;
         auto* out = reinterpret_cast<__ubuf__ uint32_t*>(
-            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtWqeOutOffset));
+            static_cast<uintptr_t>(kSimtReadyResultOffset));
         auto* pr_base = signal_ptr(run.workspace_base, run.regions.plan_ready, 0u);
         auto* gd_base = signal_ptr(run.workspace_base, run.regions.g_done, 0u);
         fence<PIPE_S, PIPE_V>(7u);
         asc_vf_call<vf_probe_ooo_ready>(cce::dim3(32u), pr_base, gd_base,
             first_slot, slots, window, first_gen,
             static_cast<uint32_t>(skip_mask[0]), static_cast<uint32_t>(skip_mask[0] >> 32u),
-            static_cast<uint32_t>(skip_mask[1]), static_cast<uint32_t>(skip_mask[1] >> 32u), out);
+            static_cast<uint32_t>(skip_mask[1]), static_cast<uint32_t>(skip_mask[1] >> 32u),
+            gd_only ? 1u : 0u, out);
         fence<PIPE_V, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
         __asm__ __volatile__("" ::: "memory");
@@ -573,6 +575,26 @@ struct DeviceIO {
         return reinterpret_cast<__ubuf__ uint8_t*>(
             static_cast<uintptr_t>(mte_ops.ub.mesh_wqe_out));
     }
+    __aicore__ __ubuf__ PrebuiltPackHeader* prebuild_pack_header() const {
+        return reinterpret_cast<__ubuf__ PrebuiltPackHeader*>(
+            static_cast<uintptr_t>(mte_ops.ub.simt + kSimtHeaderOffset));
+    }
+    __aicore__ __ubuf__ uint8_t* prebuild_clos_buf() const {
+        return reinterpret_cast<__ubuf__ uint8_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.prebuild_clos));
+    }
+    __aicore__ __ubuf__ uint8_t* prebuild_mesh_buf() const {
+        return reinterpret_cast<__ubuf__ uint8_t*>(
+            static_cast<uintptr_t>(mte_ops.ub.prebuild_mesh));
+    }
+    __aicore__ __ubuf__ SimtMteJob* prebuild_mte_buf() const {
+        return reinterpret_cast<__ubuf__ SimtMteJob*>(
+            static_cast<uintptr_t>(mte_ops.ub.prebuild_mte));
+    }
+    __aicore__ bool supports_prebuild_cache() const {
+        return supports_simt_batch() && mte_ops.ub.prebuild_clos != 0u &&
+               ((run.reserved & 1024u) != 0u);
+    }
 
     __aicore__ bool run_simt_prepare_batch(const PreparedBlock* batch, uint32_t count,
                                            uint32_t& total_rows, uint32_t& urma_count,
@@ -725,6 +747,248 @@ struct DeviceIO {
         }
     }
 
+    __aicore__ void stage_simt_pair_to_sq(uint32_t urma_count, uint32_t mesh_count) {
+        if (!urma_count && !mesh_count) return;
+        ensure_mte3_non_atomic();
+        if (urma_count) data.stage_external_mte3(simt_wqe_out(), urma_count, true);
+        if (mesh_count) mesh.stage_external_mte3(simt_mesh_wqe_out(), mesh_count, true);
+        fence<PIPE_MTE3, PIPE_S>(6u);
+        asc_sync_data_barrier(DSB_DDR);
+    }
+
+    __aicore__ void ring_staged_simt_pair(uint32_t urma_count, uint32_t mesh_count) {
+        if (urma_count) data.ring_staged_external(urma_count);
+        if (mesh_count) mesh.ring_staged_external(mesh_count);
+    }
+
+    __aicore__ void flush_simt_pair(uint32_t urma_count, uint32_t mesh_count) {
+        if (!urma_count && !mesh_count) return;
+        stage_simt_pair_to_sq(urma_count, mesh_count);
+        ring_staged_simt_pair(urma_count, mesh_count);
+    }
+
+    // Build WQE templates for a chunk of up to kRowBatchBlocks Routed blocks
+    // directly into the UB prebuild cache during the post-d_end idle window.
+    __attribute__((noinline)) __aicore__ bool prebuild_simt_chunk(const PreparedBlock* batch, uint32_t count,
+                                        uint32_t& clos_used, uint32_t& mesh_used,
+                                        uint32_t& mte_used, PrebuiltBlockMeta* metas) {
+        if (!supports_prebuild_cache() || !peers || !data.sq || data.error ||
+            !count || count > kRowBatchBlocks) {
+            wait_rows_batch();
+            return false;
+        }
+        const bool fm = has_fullmesh();
+        if (fm && mesh.error) { wait_rows_batch(); return false; }
+        uint32_t total_rows = 0u;
+        bool uniform16 = true;
+        for (uint32_t k = 0u; k < count; ++k) {
+            if (batch[k].kind != 0u) { wait_rows_batch(); return false; }
+            const uint32_t n = batch[k].end - batch[k].begin;
+            if (n != 16u) uniform16 = false;
+            total_rows += n;
+        }
+        if ((!total_rows && !fm) || total_rows > kSimtMaxRows ||
+            clos_used + total_rows > kPrebuildMaxClosWqes ||
+            mte_used + total_rows > kPrebuildMaxMteJobs ||
+            (fm && mesh_used + kSimtMaxRows > kPrebuildMaxMeshWqes)) {
+            wait_rows_batch();
+            return false;
+        }
+        auto* hdr = simt_header();
+        const uint64_t ret_bank_off = return_bank_offset(run.shape, run.epoch);
+        const uint64_t ret_bank_bytes = run.regions.return_buf.bytes >> 1u;
+        const uint64_t sh_bank_off = shared_out_bank_offset(run.shape, run.epoch);
+        const uint64_t sh_bank_bytes = run.regions.shared_out.bytes >> 1u;
+        const bool atomic_y = uses_shared_atomic_y();
+        const uint32_t row_bytes = run.shape.hidden * 2u;
+        hdr->z_base = run.workspace_base + run.regions.z.offset;
+        hdr->z_bytes = run.regions.z.bytes;
+        hdr->self_return_base = run.workspace_base + run.regions.return_buf.offset + ret_bank_off;
+        hdr->return_bytes = ret_bank_bytes;
+        hdr->return_bank_offset = ret_bank_off;
+        hdr->shared_out_base = atomic_y
+            ? run.output_y
+            : (run.workspace_base + run.regions.shared_out.offset + sh_bank_off);
+        hdr->shared_out_bytes = atomic_y
+            ? (uint64_t{run.shape.num_tokens} * row_bytes)
+            : sh_bank_bytes;
+        hdr->max_return_id = uint64_t{run.shape.num_topk} * run.shape.num_max_tokens_per_rank;
+        hdr->row_bytes = row_bytes;
+        hdr->return_row_stride = static_cast<uint32_t>(return_row_stride_bytes(run.shape.hidden));
+        hdr->num_ranks = run.shape.num_ranks;
+        hdr->self_rank = run.shape.rank;
+        hdr->max_tokens = run.shape.num_max_tokens_per_rank;
+        hdr->num_tokens = run.shape.num_tokens;
+        hdr->num_topk = run.shape.num_topk;
+        hdr->block_count = count;
+        hdr->total_rows = total_rows;
+        hdr->start_head = 0u;
+        hdr->uniform16 = (uniform16 ? 1u : 0u) | 2u;  // bit 1: omit ORDERED_COMPLETION + emit block_mte_end
+        hdr->bad_flag = 0u;
+        hdr->shared_atomic_y = atomic_y ? 1u : 0u;
+        hdr->mesh_overflow = 0u;
+        if (fm) {
+            hdr->mesh_peer = mesh_peer;
+            hdr->mesh_start_head = 0u;
+            hdr->mesh_count = 0u;
+        }
+        uint32_t prefix = 0u;
+        hdr->row_prefix[0] = 0u;
+        for (uint32_t k = 0u; k < count; ++k) {
+            hdr->slot[k] = batch[k].slot;
+            hdr->begin[k] = batch[k].begin;
+            hdr->kind[k] = 0u;
+            hdr->ub_offset[k] = fm
+                ? (batch[k].ub_offset + batch[k].begin * static_cast<uint32_t>(sizeof(RowDesc)))
+                : batch[k].ub_offset;
+            if (fm) {
+                hdr->full_valid[k] = batch[k].full_valid;
+                hdr->mesh_ub_offset[k] = batch[k].ub_offset;
+            }
+            prefix += batch[k].end - batch[k].begin;
+            hdr->row_prefix[k + 1u] = prefix;
+        }
+        if (rows_mte2_pending) {
+            deep_gemm::wait<PIPE_MTE2, PIPE_S>(PipeEvent<PIPE_MTE2, PIPE_S>{7u});
+            rows_mte2_pending = false;
+        }
+        asc_sync_data_barrier(DSB_UB);
+        fence<PIPE_S, PIPE_V>(7u);
+        auto* row_cache_ptr = reinterpret_cast<__ubuf__ const uint8_t*>(
+            static_cast<uintptr_t>(fm ? mte_ops.ub.mesh_rows : kRowCacheOffset));
+        asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),
+            hdr, row_cache_ptr, peers, simt_scratch(),
+            prebuild_mte_buf() + mte_used,
+            prebuild_clos_buf() + clos_used * Queue::kWqeBytes);
+        if (fm) {
+            asc_sync_pipe(PIPE_V);
+            asc_vf_call<simt_build_mesh_batch_vf>(cce::dim3(32u),
+                hdr, row_cache_ptr, peers,
+                prebuild_mesh_buf() + mesh_used * Queue::kWqeBytes);
+        }
+        fence<PIPE_V, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+        if (hdr->bad_flag || hdr->mesh_overflow) return false;
+
+        uint32_t prev_c = 0u, prev_m = 0u, prev_t = 0u;
+        for (uint32_t k = 0u; k < count; ++k) {
+            auto& mt = metas[batch[k].block];
+            const uint32_t ec = hdr->block_urma_end[k];
+            const uint32_t em = fm ? hdr->block_mesh_end[k] : 0u;
+            const uint32_t et = hdr->block_mte_end[k];
+            mt.clos_off = static_cast<uint16_t>(clos_used + prev_c);
+            mt.clos_cnt = static_cast<uint16_t>(ec ? (ec - prev_c) : 0u);
+            if (ec) prev_c = ec;
+            mt.mesh_off = static_cast<uint16_t>(mesh_used + prev_m);
+            mt.mesh_cnt = static_cast<uint16_t>(em ? (em - prev_m) : 0u);
+            if (em) prev_m = em;
+            mt.mte_off = static_cast<uint16_t>(mte_used + prev_t);
+            mt.mte_cnt = static_cast<uint16_t>(et ? (et - prev_t) : 0u);
+            if (et) prev_t = et;
+            mt.valid = 1u;
+        }
+        clos_used += hdr->urma_count;
+        if (fm) mesh_used += hdr->mesh_count;
+        mte_used += hdr->mte_count;
+        return true;
+    }
+
+    // Ultra-fast hot path for prebuilt Routed blocks: 0 GM RowDesc loads,
+    // 1 single 192T UB->UB VF packing both CLOS & FullMesh + patching w[0],
+    // and 1 shared PIPE_MTE3->PIPE_S + DSB_DDR flush_simt_pair().
+    __aicore__ bool send_prebuilt_batch(const PreparedBlock* batch, uint32_t count,
+                                        const PrebuiltBlockMeta* metas,
+                                        uint32_t* block_goals, bool defer_mte,
+                                        uint32_t* mesh_goals,
+                                        uint32_t* rows_sent_out = nullptr) {
+        if (!async_mte || !data.sq || data.error || !mte_ops.ub.prebuild_clos ||
+            !count || count > kRowBatchBlocks) return false;
+        const bool fm = has_fullmesh();
+        if (fm && mesh.error) return false;
+
+        uint32_t clos_total = 0u, mesh_total = 0u, mte_total = 0u;
+        for (uint32_t k = 0u; k < count; ++k) {
+            const auto& mt = metas[batch[k].block];
+            if (!mt.valid) return false;
+            clos_total += mt.clos_cnt;
+            mesh_total += mt.mesh_cnt;
+            mte_total += mt.mte_cnt;
+        }
+        if (clos_total > kSimtMaxRows || mesh_total > kSimtMaxRows) return false;
+        if (data.staged || (mesh_total && mesh.staged)) ensure_mte3_non_atomic();
+        if (data.staged) data.flush();
+        if (mesh_total && mesh.staged) mesh.flush();
+        if (clos_total && !data.can_reserve_batch(clos_total, 1u)) return false;
+        if (mesh_total && !mesh.can_reserve_batch(mesh_total, 1u)) return false;
+
+        const uint32_t base_issued = static_cast<uint32_t>(data.issued);
+        const uint32_t mesh_base_issued = fm ? static_cast<uint32_t>(mesh.issued) : 0u;
+        if (clos_total || mesh_total) {
+            auto* ph = prebuild_pack_header();
+            ph->block_count = count;
+            ph->clos_total = clos_total;
+            ph->mesh_total = mesh_total;
+            ph->clos_start_head = data.head;
+            ph->mesh_start_head = fm ? mesh.head : 0u;
+            uint32_t cp = 0u, mp = 0u;
+            ph->clos_prefix[0] = 0u;
+            ph->mesh_prefix[0] = 0u;
+            for (uint32_t k = 0u; k < count; ++k) {
+                const auto& mt = metas[batch[k].block];
+                ph->clos_src_off[k] = mt.clos_off;
+                cp += mt.clos_cnt;
+                ph->clos_prefix[k + 1u] = cp;
+                block_goals[k] = mt.clos_cnt ? (base_issued + cp) : 0u;
+                ph->mesh_src_off[k] = mt.mesh_off;
+                mp += mt.mesh_cnt;
+                ph->mesh_prefix[k + 1u] = mp;
+                if (mesh_goals) mesh_goals[k] = mt.mesh_cnt ? (mesh_base_issued + mp) : 0u;
+            }
+            asc_sync_data_barrier(DSB_UB);
+            fence<PIPE_S, PIPE_V>(7u);
+            asc_vf_call<simt_pack_prebuilt_batch_vf>(cce::dim3(kSimtThreads),
+                ph, prebuild_clos_buf(), prebuild_mesh_buf(),
+                simt_wqe_out(), simt_mesh_wqe_out());
+            fence<PIPE_V, PIPE_MTE3>(6u);
+            flush_simt_pair(clos_total, mesh_total);
+        } else {
+            for (uint32_t k = 0u; k < count; ++k) {
+                block_goals[k] = 0u;
+                if (mesh_goals) mesh_goals[k] = 0u;
+            }
+        }
+        if (mte_total) {
+            const bool did_defer = defer_mte && mte_ops.ub.deferred_mte &&
+                                   (deferred_mte_count + mte_total <= kMaxDeferredMteJobs);
+            auto* src_jobs = prebuild_mte_buf();
+            if (did_defer) {
+                auto* dst_jobs = deferred_mte_jobs() + deferred_mte_count;
+                uint32_t pos = 0u;
+                for (uint32_t k = 0u; k < count; ++k) {
+                    const auto& mt = metas[batch[k].block];
+                    for (uint32_t j = 0u; j < mt.mte_cnt; ++j) {
+                        dst_jobs[pos++] = src_jobs[mt.mte_off + j];
+                    }
+                }
+                deferred_mte_count += mte_total;
+            } else {
+                const uint32_t bytes = run.shape.hidden * 2u;
+                reducer.ensure_non_atomic();
+                for (uint32_t k = 0u; k < count; ++k) {
+                    const auto& mt = metas[batch[k].block];
+                    for (uint32_t j = 0u; j < mt.mte_cnt; ++j) {
+                        const auto job = src_jobs[mt.mte_off + j];
+                        if ((job.dst & 1ull) != 0u && !wait_output_y_zero_ready()) continue;
+                        mte.submit(job.src, job.dst, bytes);
+                    }
+                }
+            }
+        }
+        if (rows_sent_out) *rows_sent_out = clos_total + mesh_total + mte_total;
+        return true;
+    }
+
     __aicore__ bool send_prepared_batch(const PreparedBlock* batch, uint32_t count,
                                         uint32_t* block_goals, bool defer_mte = false,
                                         uint32_t* mesh_goals = nullptr) {
@@ -734,11 +998,9 @@ struct DeviceIO {
                                     block_goals, defer_mte, did_defer,
                                     &mesh_count, mesh_goals))
             return false;
-        // Flush URMA (CLOS + dedicated FullMesh) WQEs before emitting MTE3 data
-        // copies so Queue::flush_external never stalls behind in-flight 10 KB
-        // MTE3 writes and network TX overlaps with self MTE copies.
-        if (urma_count) flush_simt_urma(urma_count);
-        if (mesh_count) flush_simt_mesh(mesh_count);
+        // Opt 2: Flush CLOS + dedicated FullMesh WQEs via a single shared
+        // PIPE_MTE3 -> PIPE_S + DSB_DDR before emitting local MTE copies.
+        flush_simt_pair(urma_count, mesh_count);
         if (mte_count && !did_defer) submit_simt_mte(mte_count);
         return true;
     }

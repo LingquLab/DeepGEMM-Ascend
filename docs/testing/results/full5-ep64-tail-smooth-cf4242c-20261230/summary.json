@@ -1,0 +1,262 @@
+{
+  "date": "2026-12-30",
+  "branch": "codex/megamoe-pooled-w-tail-alt",
+  "commit": "cf4242cb27591305c114b3f4eca56424b1a56229",
+  "base_commit": "3f82a0d",
+  "files_sha256": {
+    "deep_gemm/include/deep_gemm/megamoe_pooled/weights/engine.hpp": "4266afc2fc7b072d9fca3e86440cd765028a56957628daf6b178b189adc0ab8f",
+    "deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp": "7f1dc91f1035cfa5fb5395806cacb19aa1242f6fd8646d5bb861768f63c949ee"
+  },
+  "binary_bytes": {
+    "full5_distributed.o": 1342744,
+    "full5_distributed_profiled.o": 1704104,
+    "delta_vs_3f82a0d": {
+      "full5_distributed.o": 4096,
+      "full5_distributed_profiled.o": 0
+    }
+  },
+  "config": {
+    "world": 64,
+    "nnodes": 8,
+    "local_ranks": 8,
+    "tokens": 1024,
+    "L": 6,
+    "P": 6,
+    "F": 1,
+    "H": 5120,
+    "I": 2304,
+    "B": 76,
+    "flags": "0x25f9c4",
+    "combine_intra": "mesh",
+    "cold_l2": 1
+  },
+  "verify": {
+    "ga_smooth_3187406307": {
+      "status": "PASS",
+      "epochs": 2,
+      "ranks": 64,
+      "v_pass": 2,
+      "v_fail": 0,
+      "ep1_max_abs": 0.022949,
+      "ep2_max_abs": 0.015259
+    }
+  },
+  "cold_l2_20r_0glitch": {
+    "gb_tail_3187405283": {
+      "gmm_opt": 3187405283,
+      "all_ranks_mean_us": 686.21,
+      "slowest_p50_us": 693.65,
+      "slowest_mean_us": 693.48,
+      "slowest_p95_us": 697.48,
+      "iter_max_rng": [
+        689.84,
+        697.48
+      ],
+      "glitches": 0
+    },
+    "gc_burst1_3187405795": {
+      "gmm_opt": 3187405795,
+      "all_ranks_mean_us": 686.72,
+      "slowest_p50_us": 694.06,
+      "slowest_mean_us": 694.26,
+      "slowest_p95_us": 697.48,
+      "iter_max_rng": [
+        691.58,
+        697.48
+      ],
+      "glitches": 0
+    },
+    "g0_base_3187397091": {
+      "gmm_opt": 3187397091,
+      "all_ranks_mean_us": 686.82,
+      "slowest_p50_us": 694.48,
+      "slowest_mean_us": 694.61,
+      "slowest_p95_us": 698.59,
+      "iter_max_rng": [
+        691.46,
+        698.59
+      ],
+      "glitches": 0
+    },
+    "ga_smooth_3187406307": {
+      "gmm_opt": 3187406307,
+      "all_ranks_mean_us": 701.53,
+      "slowest_p50_us": 716.16,
+      "slowest_mean_us": 716.37,
+      "slowest_p95_us": 724.73,
+      "iter_max_rng": [
+        711.41,
+        724.73
+      ],
+      "glitches": 0
+    },
+    "gd_e25_3187406323": {
+      "gmm_opt": 3187406323,
+      "all_ranks_mean_us": 702.2,
+      "slowest_p50_us": 716.38,
+      "slowest_mean_us": 716.94,
+      "slowest_p95_us": 724.24,
+      "iter_max_rng": [
+        711.67,
+        724.24
+      ],
+      "glitches": 0
+    }
+  },
+  "profile_8r_0glitch": {
+    "g0_base_3187397091": {
+      "all_ranks_mean_us": 688.04,
+      "slowest_p50_us": 694.53,
+      "slowest_mean_us": 695.23,
+      "slowest_p95_us": 704.29,
+      "ep10_mean": {
+        "wall": 694.27,
+        "d_end": 170.54,
+        "w_end": 482.75,
+        "g_end": 645.81,
+        "c_first": 613.08,
+        "dd_g": 31.26,
+        "rd_dd": 14.53,
+        "c_rd": 2.67,
+        "c_g": 48.46
+      },
+      "trace_audit": {
+        "ov_arg": 0,
+        "neg": 0,
+        "c_overlaps": 0
+      },
+      "rank0_g2_tail": {
+        "g2_end": 605.26,
+        "g2_minus_g1_end": 29.44,
+        "end_last50": 127,
+        "end_last50_pct": 26.5,
+        "end_last30": 84,
+        "last_send_minus_g2_end": 27.54,
+        "pool_g_sum32": {
+          "SharedGMM1": 62.1,
+          "GMM1": 347.6,
+          "GMM2": 164.4,
+          "SharedGMM2": 26.9
+        }
+      },
+      "slowest_g2_tail": {
+        "g2_end": 607.48,
+        "g2_minus_g1_end": 31.44,
+        "end_last50": 121,
+        "end_last50_pct": 25.2,
+        "end_last30": 76,
+        "last_send_minus_g2_end": 24.11,
+        "pool_g_sum32": {
+          "SharedGMM1": 61.4,
+          "GMM1": 348.0,
+          "GMM2": 163.9,
+          "SharedGMM2": 27.0
+        }
+      }
+    },
+    "gb_tail_3187405283": {
+      "all_ranks_mean_us": 687.66,
+      "slowest_p50_us": 694.25,
+      "slowest_mean_us": 694.74,
+      "slowest_p95_us": 704.42,
+      "ep10_mean": {
+        "wall": 694.47,
+        "d_end": 170.43,
+        "w_end": 483.76,
+        "g_end": 646.84,
+        "c_first": 614.16,
+        "dd_g": 32.52,
+        "rd_dd": 12.49,
+        "c_rd": 2.62,
+        "c_g": 47.64
+      },
+      "trace_audit": {
+        "ov_arg": 0,
+        "neg": 0,
+        "c_overlaps": 0
+      },
+      "rank0_g2_tail": {
+        "g2_end": 608.27,
+        "g2_minus_g1_end": 42.1,
+        "end_last50": 125,
+        "end_last50_pct": 26.0,
+        "end_last30": 72,
+        "last_send_minus_g2_end": 22.67,
+        "pool_g_sum32": {
+          "SharedGMM1": 61.0,
+          "GMM1": 347.3,
+          "GMM2": 164.6,
+          "SharedGMM2": 27.1
+        }
+      },
+      "slowest_g2_tail": {
+        "g2_end": 610.03,
+        "g2_minus_g1_end": 46.9,
+        "end_last50": 124,
+        "end_last50_pct": 25.8,
+        "end_last30": 72,
+        "last_send_minus_g2_end": 21.29,
+        "pool_g_sum32": {
+          "SharedGMM1": 60.6,
+          "GMM1": 345.5,
+          "GMM2": 164.1,
+          "SharedGMM2": 26.7
+        }
+      }
+    },
+    "ga_smooth_3187406307": {
+      "all_ranks_mean_us": 704.33,
+      "slowest_p50_us": 720.09,
+      "slowest_mean_us": 719.24,
+      "slowest_p95_us": 725.75,
+      "ep10_mean": {
+        "wall": 710.87,
+        "d_end": 171.46,
+        "w_end": 480.89,
+        "g_end": 684.51,
+        "c_first": 593.87,
+        "dd_g": 5.39,
+        "rd_dd": 18.33,
+        "c_rd": 2.64,
+        "c_g": 26.36
+      },
+      "trace_audit": {
+        "ov_arg": 0,
+        "neg": 0,
+        "c_overlaps": 0
+      },
+      "rank0_g2_tail": {
+        "g2_end": 628.44,
+        "g2_minus_g1_end": 31.75,
+        "end_last50": 80,
+        "end_last50_pct": 16.7,
+        "end_last30": 66,
+        "last_send_minus_g2_end": 20.49,
+        "pool_g_sum32": {
+          "SharedGMM1": 60.7,
+          "GMM1": 344.6,
+          "GMM2": 164.7,
+          "SharedGMM2": 27.9
+        }
+      },
+      "slowest_g2_tail": {
+        "g2_end": 656.82,
+        "g2_minus_g1_end": 19.46,
+        "end_last50": 30,
+        "end_last50_pct": 6.2,
+        "end_last30": 30,
+        "last_send_minus_g2_end": 17.66,
+        "pool_g_sum32": {
+          "SharedGMM1": 60.9,
+          "GMM1": 345.7,
+          "GMM2": 167.6,
+          "SharedGMM2": 28.8
+        }
+      }
+    }
+  },
+  "verdict": {
+    "gb_tail_bit13": "POSITIVE_SMALL_WIN (-0.61 us all_ranks_mean, -0.83 us slowest_p50, -1.13 us slowest_mean vs same-cluster baseline)",
+    "ga_gd_bit10_2block_lookahead": "NO_GO_AS_IS (+14.7~15.4 us E2E due to +38.7 us g_end AIC starvation bubbles, BUT validated huge Combine upside: dd-g dropped 31.26->5.39 us and c_end-g_end dropped 48.46->26.36 us!)"
+  }
+}

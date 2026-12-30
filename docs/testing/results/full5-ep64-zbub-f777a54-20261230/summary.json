@@ -1,0 +1,175 @@
+{
+  "date": "2026-12-30",
+  "branch": "codex/megamoe-pooled-w-tail-alt",
+  "commit": "f777a54570d3a10d650e115ce18a3ead6c711029",
+  "base_commit": "3f82a0d",
+  "files_sha256": {
+    "deep_gemm/include/deep_gemm/megamoe_pooled/weights/engine.hpp": "4266afc2fc7b072d9fca3e86440cd765028a56957628daf6b178b189adc0ab8f",
+    "deep_gemm/include/deep_gemm/megamoe_pooled/gmm/gmm_scheduler.hpp": "e32354dbafdf08fe017f9cba86237a9e915540c51a06dbdc408b2e4af2f2d2f3"
+  },
+  "binary_bytes": {
+    "full5_distributed.o": 1342744,
+    "full5_distributed_profiled.o": 1704104
+  },
+  "verify": {
+    "m1_zbub_3187405795": {
+      "status": "PASS",
+      "epochs": 2,
+      "ranks": 64,
+      "ep1_max_abs": 0.022949,
+      "ep2_max_abs": 0.015259
+    },
+    "m2_e5_3187406307": {
+      "status": "PASS",
+      "epochs": 2,
+      "ranks": 64,
+      "ep1_max_abs": 0.022949,
+      "ep2_max_abs": 0.015259
+    }
+  },
+  "cold_l2_20r": {
+    "g0_base_3187397091": {
+      "all_ranks_mean_us": 687.53,
+      "slowest_p50_us": 694.59,
+      "slowest_mean_us": 694.83,
+      "slowest_p95_us": 698.29,
+      "iter_max_rng": [
+        692.71,
+        698.29
+      ],
+      "glitches": 0
+    },
+    "m1_zbub_3187405795": {
+      "all_ranks_mean_us": 894.45,
+      "slowest_p50_us": 916.15,
+      "slowest_mean_us": 917.32,
+      "slowest_p95_us": 932.52,
+      "iter_max_rng": [
+        907.72,
+        932.52
+      ],
+      "glitches": 0
+    },
+    "m3_e45_3187406819": {
+      "all_ranks_mean_us": 895.56,
+      "slowest_p50_us": 917.95,
+      "slowest_mean_us": 919.28,
+      "slowest_p95_us": 935.43,
+      "iter_max_rng": [
+        908.18,
+        935.43
+      ],
+      "glitches": 0
+    },
+    "m2_e5_3187406307": {
+      "all_ranks_mean_us": 7152.68,
+      "slowest_p50_us": 7275.83,
+      "slowest_mean_us": 7179.61,
+      "slowest_p95_us": 15669.07,
+      "iter_max_rng": [
+        915.87,
+        15669.07
+      ],
+      "note": "clean profile 8r confirms identical ~906/926 us base regression plus external spike during cold run"
+    }
+  },
+  "profile_8r_0glitch": {
+    "m1_zbub_3187405795": {
+      "all_ranks_mean_us": 906.46,
+      "slowest_p50_us": 927.82,
+      "slowest_mean_us": 927.79,
+      "slowest_p95_us": 936.54,
+      "ep10_mean": {
+        "wall": 909.57,
+        "d_end": 170.88,
+        "w_end": 631.04,
+        "g_end": 883.32,
+        "c_first": 782.68,
+        "dd_g": -1.41,
+        "rd_dd": 24.91,
+        "c_rd": 2.75,
+        "c_g": 26.26
+      },
+      "trace_audit": {
+        "ov_arg": 0,
+        "neg": 0,
+        "c_overlaps": 0
+      },
+      "rank0_g2_tail": {
+        "g2_end": 829.06,
+        "g2_minus_g1_end": 28.7,
+        "end_last50": 40,
+        "end_last50_pct": 8.3,
+        "last_send_minus_g2_end": 26.35,
+        "pool_g_sum32": {
+          "SharedGMM1": 61.3,
+          "GMM1": 337.5,
+          "GMM2": 159.2,
+          "SharedGMM2": 28.4
+        }
+      },
+      "slowest_g2_tail": {
+        "g2_end": 867.38,
+        "g2_minus_g1_end": 23.31,
+        "end_last50": 53,
+        "end_last50_pct": 11.0,
+        "last_send_minus_g2_end": 24.28,
+        "pool_g_sum32": {
+          "SharedGMM1": 61.9,
+          "GMM1": 336.9,
+          "GMM2": 160.5,
+          "SharedGMM2": 29.6
+        }
+      }
+    },
+    "m2_e5_3187406307": {
+      "all_ranks_mean_us": 906.02,
+      "slowest_p50_us": 926.25,
+      "slowest_mean_us": 927.45,
+      "slowest_p95_us": 938.65,
+      "ep10_mean": {
+        "wall": 913.17,
+        "d_end": 170.71,
+        "w_end": 629.9,
+        "g_end": 885.99,
+        "c_first": 785.15,
+        "dd_g": -2.15,
+        "rd_dd": 26.55,
+        "c_rd": 2.78,
+        "c_g": 27.18
+      },
+      "trace_audit": {
+        "ov_arg": 0,
+        "neg": 0,
+        "c_overlaps": 0
+      },
+      "rank0_g2_tail": {
+        "g2_end": 842.3,
+        "g2_minus_g1_end": 34.93,
+        "end_last50": 66,
+        "end_last50_pct": 13.8,
+        "last_send_minus_g2_end": 20.49,
+        "pool_g_sum32": {
+          "SharedGMM1": 61.1,
+          "GMM1": 339.0,
+          "GMM2": 161.5,
+          "SharedGMM2": 28.9
+        }
+      },
+      "slowest_g2_tail": {
+        "g2_end": 877.35,
+        "g2_minus_g1_end": 33.36,
+        "end_last50": 21,
+        "end_last50_pct": 4.4,
+        "last_send_minus_g2_end": 24.0,
+        "pool_g_sum32": {
+          "SharedGMM1": 61.0,
+          "GMM1": 339.1,
+          "GMM2": 159.4,
+          "SharedGMM2": 29.8
+        }
+      }
+    }
+  },
+  "verdict": "NO_GO (+207~223 us regression across all 3 modes; root cause: eager_gmm2 push_tiles cut-in + g1_full(min_lvl>=2) starves in-progress GMM1 blocks -> W1 weight slots fail to release -> w_end explodes +148 us (482.8->631.0 us) -> g_end explodes +238 us (645.8->883.3 us), even though 32-AIC pure compute sum was -14.6 us faster)."
+}

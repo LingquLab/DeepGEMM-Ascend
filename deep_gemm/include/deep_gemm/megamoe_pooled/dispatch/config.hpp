@@ -101,6 +101,9 @@ inline constexpr uint32_t kSplit32NumSqs = 31u;  // 16 six-port + 8 two-port + 7
 inline constexpr uint32_t kSplit32MaxSqsPerTx = 2u;
 inline constexpr uint32_t kSplit32MaxPeersPerSq = 8u;
 inline constexpr uint32_t kSplit32Ranks = 64u;
+__aicore__ constexpr bool is_split32_supported_ranks(uint32_t num_ranks) {
+    return num_ranks == kSplit32Ranks || num_ranks == 32u;
+}
 inline constexpr uint32_t kSplit32ReadyStrideBytes = 64u;  // 64 B RX slot stride, 8 B wire payload
 inline constexpr uint32_t kSplit32MaxBuckets = 64u;
 inline constexpr uint32_t kSplit32UbRouteCap = 128u;       // 128 rows/bucket (8 B packed) = 8x BS1024 avg, 0 UB growth
@@ -404,11 +407,25 @@ struct Split32RouteTarget {
 // Guarantees exact 3:1 (6-port : 2-port) TX and RX traffic balance per phase and per expert,
 // while reducing peak per-TX-core load from 5.25p to 4.50p with <=2 SQs/core.
 DG_DISPATCH_SIMT_CALLEE constexpr Split32RouteTarget split32_route_target(
-    SendOrderMode mode, uint32_t r, uint32_t p, uint32_t e_local
+    SendOrderMode mode, uint32_t r, uint32_t p, uint32_t e_local,
+    uint32_t num_ranks = kSplit32Ranks
 ) {
     if (same_node_8p(r, p)) {
         const uint32_t fm_lane = (((p & 7u) + 8u - (r & 7u)) & 7u) - 1u;
         return Split32RouteTarget{static_cast<uint8_t>(8u + fm_lane), 1u, 0u, 1u};
+    }
+    if (num_ranks == 32u) {
+        const uint32_t rel_node = ((p >> 3u) + 4u - (r >> 3u)) & 3u;  // 1..3
+        const uint32_t slot = (rel_node - 1u) * 8u + (((p & 7u) + r) & 7u);  // 0..23
+        const uint8_t ph = static_cast<uint8_t>(peer_send_phase(mode, r, p));
+        if ((slot & 3u) == 0u) {
+            const uint32_t idx2 = slot >> 2u;  // 0..5 -> 6 two-port peers (25%)
+            const uint32_t w = (r + 1u + idx2) & 7u;
+            return Split32RouteTarget{static_cast<uint8_t>(w), 1u, ph, 0u};
+        }
+        const uint32_t idx6 = (slot >> 2u) * 3u + ((slot & 3u) - 1u);  // 0..17 -> 18 six-port peers (75%)
+        const uint32_t w = (idx6 < 16u) ? ((idx6 + r) & 15u) : ((idx6 == 16u) ? 15u : (r & 7u));
+        return Split32RouteTarget{static_cast<uint8_t>(w), 0u, ph, 0u};
     }
     const bool intra_cab = same_cabinet_32p(r, p);
     const uint32_t slot = split32_domain_peer_slot(r, p);
@@ -552,7 +569,7 @@ inline void populate_split32_tx_static_tables(
                             p = ((R & (R - 1u)) == 0u) ? (step ^ self) : ((self + step) % R);
                         }
                         if (p == self) continue;
-                        const auto tgt = split32_route_target(mode, self, p, el);
+                        const auto tgt = split32_route_target(mode, self, p, el, R);
                         if (tgt.worker == w && tgt.sq_slot == sq && tgt.phase == ph) {
                             uint32_t cidx = sq_peer_cnt[sq];
                             for (uint32_t k = 0u; k < sq_peer_cnt[sq]; ++k) {
@@ -1686,10 +1703,10 @@ inline void validate_dispatch_config(
     }
 
     if (split32) {
-        if (d_workers != kSplit32PoolSize || s.num_ranks != kSplit32Ranks ||
+        if (d_workers != kSplit32PoolSize || !is_split32_supported_ranks(s.num_ranks) ||
             s.local_experts() == 0u || s.local_experts() > kFastWqeMaxLocalExperts ||
             is_compact_return_id(run) || !is_tilexr_fast_wqe_enabled(run)) {
-            throw std::invalid_argument("Split32 16TX+16RX mode requires N_D=32, R=64, L<=16, non-compact Fast-WQE");
+            throw std::invalid_argument("Split32 16TX+16RX mode requires N_D=32, R=32/64, L<=16, non-compact Fast-WQE");
         }
         if (!require_comm_table) return;
         if (run.num_comm_channels < kSplit32NumSqs) {

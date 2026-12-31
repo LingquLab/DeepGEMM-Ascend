@@ -167,8 +167,8 @@ def parse_args(argv=None):
     fused_dc32 = bool(args.split32 or (args.nd == 32 and args.nc == 0))
     if fused_dc32:
         args.split32 = 1
-        if world != 64:
-            parser.error("--split32 fused D+C requires world=64 (e.g. --nnodes 8 --local-ranks 8)")
+        if world not in (32, 64):
+            parser.error("--split32 fused D+C requires world=32 or 64 (e.g. --nnodes 4/8 --local-ranks 8)")
         if args.nd != 32 or args.nc != 0:
             parser.error("--split32 fused D+C requires --nd 32 and --nc 0")
         if args.nw < 1 or args.ns < 1 or (args.nw + args.ns) > 32:

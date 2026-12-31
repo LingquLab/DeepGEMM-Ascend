@@ -91,8 +91,10 @@ class Full5LauncherTest(unittest.TestCase):
         self.assertEqual(argv0[argv0.index("--split32") + 1], "1")
         self.assertEqual(argv0[argv0.index("--send-order") + 1], "flat")
         self.assertEqual(argv0[argv0.index("--rank-cq") + 1], "0")
+        args_ep32 = launcher.parse_args(["--nnodes", "4", "--master-addr", "192.0.2.10", "--split32", "1", "--dry-run"])
+        self.assertEqual((args_ep32.nd, args_ep32.nc, args_ep32.split32), (32, 0, 1))
         with self.assertRaises(SystemExit):
-            launcher.parse_args(["--nnodes", "4", "--master-addr", "192.0.2.10", "--split32", "1"])
+            launcher.parse_args(["--nnodes", "2", "--master-addr", "192.0.2.10", "--split32", "1"])
 
     def test_w_rotate_and_spsc_1word_flags(self):
         # Default enables bit 27 1-word 64-bit SPSC + bit 28 SwiGLU-HalfA + bit 29 AutoL2(Z=NAC+StealNAK) + bit 31 Ring3 + w-rotate=8

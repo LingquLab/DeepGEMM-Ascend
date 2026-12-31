@@ -289,7 +289,7 @@ struct Full5Options {
         require(effective_tmax() >= tokens && effective_tmax() > 0u, "--tmax must be >= --tokens and > 0");
         require(ng >= 1u && ng <= p::kMaxAICores, "--ng must be in [1, 32]");
         if (fused_dc32()) {
-            require(world() == d::kSplit32Ranks, "--split32 fused D+C requires world=64");
+            require(d::is_split32_supported_ranks(world()), "--split32 fused D+C requires world=32 or 64");
             require(nd == p::kFusedDispatchCombinePoolSize && nc == 0u,
                     "--split32 fused D+C requires nd=32 and nc=0 (Combine runs on last 32 AIVs after Dispatch)");
             require(nw >= 1u && ns >= 1u && nw + ns <= 32u && nw + nd + ns <= p::kMaxAIVCores,

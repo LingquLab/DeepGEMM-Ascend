@@ -2332,6 +2332,25 @@ __aicore__ inline bool spsc_1w_wave0_task_for_worker(
     return true;
 }
 
+template <typename MemOps>
+__aicore__ inline void publish_gmm_worker_fault(const RunConfig& cfg) {
+    auto* hdr = gmm_header_ptr(cfg);
+    const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
+    MemOps::barrier_ddr();
+    for (uint32_t w = 0u; w < ng; ++w) {
+        if (MemOps::load32(&hdr->worker_err[w].has_err) != 0u) {
+            publish_pool_error_and_abort<MemOps>(
+                cfg, PoolId::kG,
+                static_cast<ErrorCode>(MemOps::load32(&hdr->worker_err[w].err_code)),
+                static_cast<ObjectKind>(MemOps::load32(&hdr->worker_err[w].err_obj_kind)),
+                MemOps::load32(&hdr->worker_err[w].err_obj_id),
+                MemOps::load32(&hdr->worker_err[w].err_expected),
+                MemOps::load32(&hdr->worker_err[w].err_observed));
+            break;
+        }
+    }
+}
+
 struct Spsc1WPacedLocalState {
     static constexpr uint32_t kMaxBlk = 128u;
     static constexpr uint32_t kNtExpCap = 8u;
@@ -3476,19 +3495,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
         const bool check_fault = ((idle_spins & 31u) == 31u) || ((iter & 255u) == 255u);
         if (check_fault) {
             if (MemOps::load32(&hdr->worker_err_flag.value) != 0u) {
-                MemOps::barrier_ddr();
-                for (uint32_t w = 0u; w < ng; ++w) {
-                    if (MemOps::load32(&hdr->worker_err[w].has_err) != 0u) {
-                        publish_pool_error_and_abort<MemOps>(
-                            cfg, PoolId::kG,
-                            static_cast<ErrorCode>(MemOps::load32(&hdr->worker_err[w].err_code)),
-                            static_cast<ObjectKind>(MemOps::load32(&hdr->worker_err[w].err_obj_kind)),
-                            MemOps::load32(&hdr->worker_err[w].err_obj_id),
-                            MemOps::load32(&hdr->worker_err[w].err_expected),
-                            MemOps::load32(&hdr->worker_err[w].err_observed));
-                        break;
-                    }
-                }
+                publish_gmm_worker_fault<MemOps>(cfg);
                 aborted = true;
                 break;
             }
@@ -3592,6 +3599,9 @@ __aicore__ inline void run_gmm_dispatcher_worker(
         const uint32_t ns_total = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)];
         const uint32_t ns_work = (ns_total > 1u) ? (ns_total - 1u) : 0u;
         run_unified_wsg_dispatcher<MemOps>(cfg, ns_work);
+        if (MemOps::load32(&gmm_header_ptr(cfg)->worker_err_flag.value)) {
+            publish_gmm_worker_fault<MemOps>(cfg);
+        }
         return;
     }
     if (spsc_1w_eligible(cfg)) {
@@ -3735,8 +3745,12 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_worker(
         if (rec.err_code != static_cast<uint32_t>(ErrorCode::kOk)) {
             executor.flush_pending();
             record_worker_fault(rec);
-            MemOps::barrier_ddr();
-            MemOps::store32(done_ptr, seq);
+            // Never retire a failed tile. In particular the final tile must
+            // not publish GDone/GEnd before the next dispatcher fault poll.
+            while (MemOps::load32(&hdr->pool_shutdown.value) != 2u) {
+                MemOps::backoff(8u);
+            }
+            break;
         } else {
             // Opt 1 (kFlagGmmTailFlushOnShared): immediately flush PIPE_FIX & publish
             // done_seq on the final Routed GMM2 -> SharedGMM2 handoff so Combine sees

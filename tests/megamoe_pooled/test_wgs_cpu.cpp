@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -171,6 +172,8 @@ struct CpuWeightsExpander {
 
 // Real CPU backend for ③ GMM tile executor (matches gmm_kernel.hpp semantics).
 struct CpuGmmTileExecutor {
+    bool fail_last_g2 = false;
+
     template <typename AbortFn>
     void execute(const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&& should_abort) {
         rec.slot = task.slot;
@@ -184,6 +187,20 @@ struct CpuGmmTileExecutor {
         rec.err_observed = 0u;
         const bool is_linear1 = (task.layer == 1u);
         const bool is_shared = (task.kind == static_cast<uint32_t>(BlockKind::kShared));
+        if (fail_last_g2 && !is_linear1 && task.n_tile == 0u) {
+            // The other AICs can retire normally once the last tile is issued.
+            // Inject a fault only after at least one has left the worker loop.
+            auto* hdr = gmm_header_ptr(cfg);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!HostAtomicMemOps::load32(&hdr->aborted_workers.value)) {
+                CHECK(std::chrono::steady_clock::now() < deadline);
+                std::this_thread::yield();
+            }
+            rec.err_code = static_cast<uint32_t>(ErrorCode::kWaitTimeout);
+            rec.err_obj_kind = static_cast<uint32_t>(ObjectKind::kLogicalBlock);
+            rec.err_obj_id = task.b;
+            return;
+        }
         const uint32_t H = cfg.shape.hidden;
         const uint32_t I = cfg.shape.intermediate_hidden;
         const uint32_t Jmax = cfg.shape.j_max();
@@ -466,7 +483,7 @@ struct WgsEnv {
         HostAtomicMemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.d_end, 0u), cfg.epoch);
     }
 
-    void run_wgs_threads(bool inject_abort = false, bool external_disp = false) {
+    void run_wgs_threads(bool inject_abort = false, bool external_disp = false, bool fail_last_g2 = false) {
         const uint32_t nw = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)];
         const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
         const uint32_t ns = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)];
@@ -493,7 +510,7 @@ struct WgsEnv {
         }
         for (uint32_t i = 0u; i < ng; ++i) {
             threads.emplace_back([&, i]() {
-                CpuGmmTileExecutor exec{};
+                CpuGmmTileExecutor exec{fail_last_g2};
                 run_gmm_worker<HostAtomicMemOps>(cfg, i, exec, external_disp);
             });
         }
@@ -773,6 +790,26 @@ void test_ring2_ring3_and_halfdom_locality() {
     std::printf("[PASS] test_wgs_ring2_ring3_and_halfdom_locality (OldRing & bit27+rot8 x Ring2/Ring3 + SwiGLU-HalfA + AutoL2)\n");
 }
 
+void test_late_g2_fault() {
+    for (bool unified : {false, true}) {
+        WgsEnv env;
+        env.init(1u, 0u, 4u, 4u, 1024u, 1024u, 4u, 4u, 8u, 4u);
+        auto& cfg = env.cfg;
+        cfg.reserved = 134217728u;
+        cfg.w_pace_flags = 64u | (unified ? kWsgPaceFlagUnifiedSched : 0u);
+        cfg.flags_ext = kFlagExtCombineReadyRing;
+        env.publish_dispatch_snapshot({{0u, 0u, 0u, 4u, {}}});
+        env.run_wgs_threads(false, true, true);
+        CHECK(gmm_header_ptr(cfg)->aborted_workers.value == 8u);
+        CHECK(error_slot_ptr(cfg.workspace_base, cfg.regions, PoolId::kG)->record.code ==
+              static_cast<uint32_t>(ErrorCode::kWaitTimeout));
+        CHECK(*signal_ptr(cfg.workspace_base, cfg.regions.g_end, 0u) == 0u);
+        CHECK(*signal_ptr(cfg.workspace_base, cfg.regions.g_done, 0u) == 0u);
+        CHECK(*combine_ready_ring_ptr(cfg.workspace_base, cfg.regions) == 0u);
+    }
+    std::puts("[PASS] test_late_g2_fault");
+}
+
 void test_schedule_contract() {
     WgsEnv env;
     env.init(6u, 1u, 32u, 32u, 1024u, 1280u, 16u, 8u, 8u, 8u);
@@ -964,6 +1001,7 @@ int main() {
     test_l7_rotation_empty_and_f2_shared_zerocopy();
     test_three_pool_abort();
     test_ring2_ring3_and_halfdom_locality();
+    test_late_g2_fault();
     test_schedule_contract();
     test_unified_wsg_simt_scheduler();
     std::printf("ALL Stage 2 W+G+S CPU 3-pool integration tests PASSED.\n");

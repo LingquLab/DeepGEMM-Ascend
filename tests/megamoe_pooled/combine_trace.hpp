@@ -348,6 +348,15 @@ struct Observer : c::DeviceIO {
         Base::prepare_sentinel_meta(begin, count);
         if (wt != nullptr) emit_event(t0, now(), CombineTraceKind::kClaimMeta, begin, count);
     }
+    __aicore__ bool preload_full_sentinel_meta() {
+        flush_tail_wait();
+        flush_reduce_waits();
+        reduce_step_t0 = 0u;
+        const auto t0 = wt != nullptr ? now() : 0u;
+        const bool ok = Base::preload_full_sentinel_meta();
+        if (ok && wt != nullptr) emit_event(t0, now(), CombineTraceKind::kClaimMeta, 0u, Base::run.shape.num_tokens);
+        return ok;
+    }
     __aicore__ void prepare_token_meta(uint32_t begin, uint32_t count) {
         flush_tail_wait();
         flush_reduce_waits();

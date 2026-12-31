@@ -124,12 +124,25 @@ inline constexpr uint32_t kFlagCombinePrebuildWqe = 1u << 27;
 // Optional RunConfig::flags bit 28: in Combine sentinel mode, emit Dispatch-style
 // RO (0x01) + 0-SO / 0-CQE unsignaled data WQEs + merged tail 0x2D fencing NOP CQE.
 inline constexpr uint32_t kFlagCombineRoUnsignaledWqe = 1u << 28;
-// Optional RunConfig::flags bit 29 (Batch 2/3 O6b): enable the 1-word 64-bit
-// unidirectional c_ready_ring pushed by the SPSC 1W GMM AIV dispatcher inside
-// unused g_private lines [200..215] (256 entries, B <= 128), replacing Combine
-// Send's 128-slot vf_probe_ooo_ready + BlockDesc GM scans and feeding directly
-// into kFlagCombinePrebuildWqe / SIMT batch send.
-inline constexpr uint32_t kFlagCombineReadyRing = 1u << 29;
+// Optional RunConfig::flags bit 29: in Combine dynamic sentinel Reduce, enable
+// safe fallback from zero-probe streaming to 1-warp 4B probe on consecutive misses
+// + finer tail chunking (max 12, min 4, ultra-fine 2) to eliminate post-data_done
+// 60 KB wasted HBM reads and 47-core hoarding.
+inline constexpr uint32_t kFlagCombineReduceSafeStream = 1u << 29;
+// Optional RunConfig::flags bit 30: in Combine Send, poll compact 128b g_done_bitmap
+// in 1-2 scalar load64s with a tight inner wait loop inside push_burst() + scalar
+// in-place WQE patch for single-block prebuilt tail batches (skipping 192T SIMT VF).
+inline constexpr uint32_t kFlagCombineFastSendLoop = 1u << 30;
+// Optional RunConfig::flags bit 31: 1-warp SIMT parallel block_free bulk write +
+// lean S0 post-notified finish spin + targeted immediate Fixpipe flush on the final
+// Routed GMM2 block of the last expert (covering both --shared 1 and --shared 0).
+inline constexpr uint32_t kFlagCombineFastFinish = 1u << 31;
+// Optional RunConfig::flags_ext bit 0 (Batch 2/3 O6b; RunConfig::flags bits 0..31
+// are full): enable the 1-word 64-bit unidirectional c_ready_ring pushed by the
+// SPSC 1W GMM AIV dispatcher inside unused g_private lines [200..215] (256 entries,
+// B <= 128), replacing Combine Send's 128-slot vf_probe_ooo_ready + BlockDesc GM
+// scans and feeding directly into kFlagCombinePrebuildWqe / SIMT batch send.
+inline constexpr uint32_t kFlagExtCombineReadyRing = 1u << 0;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS
 #define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 16u

@@ -597,12 +597,24 @@ __aicore__ inline __gm__ uint32_t* routed_tail_ready_ptr(uint64_t ws_base, const
     return reinterpret_cast<__gm__ uint32_t*>(ws_base + rt.g_end.offset + 64u);
 }
 
+// Cross-pool compact 128-slot gen-1 g_done bitmap (zeroed every epoch with
+// local_signal_zero_begin..bytes). Lives in its own alignas(128) SignalSlot
+// inside GmmPoolHeader (rt.g_private + 7 * 128 B), 100% isolated from d_end
+// and every other cross-pool writer. Written exclusively by the single-core
+// Pool G SPSC-1W dispatcher right after publishing g_done[s] = 1 so Combine
+// Send polls all ready blocks in 1-2 scalar load64 instructions instead of
+// launching a 32T SIMT VF over 56+ strided 128 B slots.
+inline constexpr uint64_t kGmmDoneBitmapPrivateOffset = 7u * kSignalStrideBytes;
+__aicore__ inline __gm__ uint64_t* g_done_bitmap_ptr(uint64_t ws_base, const RegionTable& rt) {
+    return reinterpret_cast<__gm__ uint64_t*>(ws_base + rt.g_private.offset + kGmmDoneBitmapPrivateOffset);
+}
+
 // Batch 2/3 (O6b): Unidirectional 1-word 64-bit completed-block broadcast ring
 // written by the SPSC 1W GMM AIV dispatcher and read sequentially by all Combine
-// Send AIVs when kFlagCombineReadyRing is set (requires B <= 128).
+// Send AIVs when kFlagExtCombineReadyRing is set (requires B <= 128).
 // Located in unused lines [200..215] (16 x 128 B = 2048 B = 256 x uint64_t) inside
 // g_private (auto-zeroed every epoch with local_signal_zero_begin..bytes, zero ABI
-// change and disjoint from both 1W SPSC lines [103..134] and WSG lines [103..198]).
+// change and disjoint from both 1W SPSC lines [104..135] and WSG lines [104..199]).
 inline constexpr uint32_t kCombineReadyRingLine = 200u;
 inline constexpr uint32_t kCombineReadyRingCap = 256u;
 inline constexpr uint32_t kCombineReadyRingMask = kCombineReadyRingCap - 1u;

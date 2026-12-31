@@ -2188,7 +2188,9 @@ static void test_full5_batch3_spsc1w_scheme_b_ready_ring() {
             kFlagGmmTailFlushOnShared |
             kFlagCombinePrebuildWqe |
             kFlagCombineRoUnsignaledWqe |
-            kFlagCombineReadyRing;
+            kFlagCombineReduceSafeStream |
+            kFlagCombineFastSendLoop |
+            kFlagCombineFastFinish;
         std::vector<std::unique_ptr<Full5Rank>> ranks;
         std::mt19937 rng(20261231u + B);
         for (uint32_t r = 0u; r < R; ++r) {
@@ -2196,6 +2198,7 @@ static void test_full5_batch3_spsc1w_scheme_b_ready_ring() {
             init_rank(*ranks[r], R, r, E, F, T, Tmax, P, H, I, B, ng, nd, nw, ns, nc, 1u,
                       /*fp32=*/false, /*rms=*/false, 7.0f, b3_flags);
             auto& st = *ranks[r];
+            st.cfg.flags_ext |= kFlagExtCombineReadyRing;
             st.cfg.reserved |= 134217728u;  // Bit 27: SPSC 1-word 64-bit dispatcher
             CHECK(spsc_1w_eligible(st.cfg));
             CHECK(comb::combine_ready_ring_eligible(st.cfg));

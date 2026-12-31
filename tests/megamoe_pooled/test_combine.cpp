@@ -540,7 +540,7 @@ struct World {
                     for (uint32_t j = 0; j < run.shape.num_z_slices(); ++j)
                         *signal_ptr(run.workspace_base, run.regions.z_ready, z_ready_flat_idx(s, j, run.shape.num_z_slices())) = g;
                     *signal_ptr(run.workspace_base, run.regions.g_done, s) = g;
-                    if (prev_gd < g && (run.flags & kFlagCombineReadyRing) != 0u) {
+                    if (prev_gd < g && (run.flags_ext & kFlagExtCombineReadyRing) != 0u) {
                         const auto bd = *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s);
                         const uint32_t seq = ++r.ready_ring_seq;
                         combine_ready_ring_ptr(run.workspace_base, run.regions)[(seq - 1u) & kCombineReadyRingMask] =
@@ -3526,7 +3526,8 @@ static void test_batch2_ready_ring() {
         const uint32_t tokens = 256u * (kBlockM / 128u);
         World world(2, tokens, 4, 1, slots, 4);
         for (auto& r : world.ranks) {
-            r->run.flags |= kFlagCombineReadyRing | kFlagCombinePrebuildWqe;
+            r->run.flags |= kFlagCombinePrebuildWqe | kFlagCombineFastSendLoop;
+            r->run.flags_ext |= kFlagExtCombineReadyRing;
             for (auto& a : r->adapters) {
                 a->enable_simt_batch = true;
                 a->queue_capacity = 4u;
@@ -3552,7 +3553,7 @@ static void test_batch2_ready_ring() {
         World world(1, tokens, 6, 0, slots, 4);
         auto& r0 = *world.ranks[0];
         REQUIRE(r0.blocks.size() > kCombineReadyRingCap);
-        r0.run.flags |= kFlagCombineReadyRing;
+        r0.run.flags_ext |= kFlagExtCombineReadyRing;
         for (auto& a : r0.adapters) {
             a->enable_simt_batch = true;
             a->queue_capacity = 1024u;

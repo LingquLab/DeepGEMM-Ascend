@@ -215,49 +215,59 @@ struct Clos24Route2D {
 //         intra-cab peers per 2p QP); 3/group -> 16x 6p QPs (exact 6..7 buckets/QP).
 //   - Total across 336 cross-node buckets: 16x 6p = 15..16 buckets each (75%),
 //     8x 2p = 10..11 buckets each (25%, <=9 distinct peers/2p QP vs 56 in TS-24!).
-DG_COMBINE_SIMT_CALLEE inline Clos24Route2D clos24_2d_route(
+#define DG_COMBINE_CLOS24_2D_ROUTE_BODY                                          \
+    const uint32_t r = self_rank;                                                \
+    const uint32_t e = e_local;                                                  \
+    uint32_t q_lane = 0u;                                                        \
+    bool is_2p = false;                                                          \
+    if ((peer >> 5u) != (r >> 5u)) {                                             \
+        const uint32_t s = (((peer >> 3u) & 3u) << 3u) | (peer & 7u);            \
+        const uint32_t g = s >> 2u;                                              \
+        const uint32_t u = s & 3u;                                               \
+        const uint32_t pick = (e + g + (((r >> 4u) & 1u) << 1u)) & 3u;           \
+        if (u == pick) {                                                         \
+            is_2p = true;                                                        \
+            q_lane = (g + r) & 7u;                                               \
+        } else {                                                                 \
+            const uint32_t idx3 = ((u + 4u - pick) & 3u) - 1u;                   \
+            const uint32_t slot24 = g * 3u + idx3;                               \
+            q_lane = (slot24 + ((e & 1u) << 3u) + r) & 15u;                      \
+        }                                                                        \
+    } else {                                                                     \
+        const uint32_t other_node = (((peer >> 3u) + 4u - (r >> 3u)) & 3u) - 1u; \
+        const uint32_t s = (other_node << 3u) | (peer & 7u);                     \
+        const uint32_t g = s >> 2u;                                              \
+        const uint32_t u = s & 3u;                                               \
+        const uint32_t pick = (e + g + r) & 3u;                                  \
+        if (u == pick) {                                                         \
+            is_2p = true;                                                        \
+            q_lane = (e * 6u + g + r) & 7u;                                      \
+        } else {                                                                 \
+            const uint32_t idx3 = ((u + 4u - pick) & 3u) - 1u;                   \
+            const uint32_t t6 = e * 18u + g * 3u + idx3;                         \
+            q_lane = (t6 + r) & 15u;                                             \
+        }                                                                        \
+    }                                                                            \
+    if (is_2p) {                                                                 \
+        const uint32_t dual_lane = (q_lane + 8u - (r & 7u)) & 7u;                \
+        const uint32_t w = (dual_lane == 7u) ? 15u : (dual_lane + 1u);           \
+        return {static_cast<uint8_t>(w), 1u};                                    \
+    }                                                                            \
+    const uint32_t w = (q_lane + 16u - (r & 15u)) & 15u;                         \
+    return {static_cast<uint8_t>(w), 0u};
+
+__aicore__ inline Clos24Route2D clos24_2d_route(
     uint32_t self_rank, uint32_t peer, uint32_t e_local
 ) {
-    const uint32_t r = self_rank;
-    const uint32_t e = e_local;
-    uint32_t q_lane = 0u;
-    bool is_2p = false;
-    if ((peer >> 5u) != (r >> 5u)) {
-        const uint32_t s = (((peer >> 3u) & 3u) << 3u) | (peer & 7u);
-        const uint32_t g = s >> 2u;
-        const uint32_t u = s & 3u;
-        const uint32_t pick = (e + g + (((r >> 4u) & 1u) << 1u)) & 3u;
-        if (u == pick) {
-            is_2p = true;
-            q_lane = (g + r) & 7u;
-        } else {
-            const uint32_t idx3 = ((u + 4u - pick) & 3u) - 1u;
-            const uint32_t slot24 = g * 3u + idx3;
-            q_lane = (slot24 + ((e & 1u) << 3u) + r) & 15u;
-        }
-    } else {
-        const uint32_t other_node = (((peer >> 3u) + 4u - (r >> 3u)) & 3u) - 1u;
-        const uint32_t s = (other_node << 3u) | (peer & 7u);
-        const uint32_t g = s >> 2u;
-        const uint32_t u = s & 3u;
-        const uint32_t pick = (e + g + r) & 3u;
-        if (u == pick) {
-            is_2p = true;
-            q_lane = (e * 6u + g + r) & 7u;
-        } else {
-            const uint32_t idx3 = ((u + 4u - pick) & 3u) - 1u;
-            const uint32_t t6 = e * 18u + g * 3u + idx3;
-            q_lane = (t6 + r) & 15u;
-        }
-    }
-    if (is_2p) {
-        const uint32_t dual_lane = (q_lane + 8u - (r & 7u)) & 7u;
-        const uint32_t w = (dual_lane == 7u) ? 15u : (dual_lane + 1u);
-        return {static_cast<uint8_t>(w), 1u};
-    }
-    const uint32_t w = (q_lane + 16u - (r & 15u)) & 15u;
-    return {static_cast<uint8_t>(w), 0u};
+    DG_COMBINE_CLOS24_2D_ROUTE_BODY
 }
+
+DG_COMBINE_SIMT_CALLEE inline Clos24Route2D clos24_2d_route_simt(
+    uint32_t self_rank, uint32_t peer, uint32_t e_local
+) {
+    DG_COMBINE_CLOS24_2D_ROUTE_BODY
+}
+#undef DG_COMBINE_CLOS24_2D_ROUTE_BODY
 __aicore__ inline uint32_t effective_pool_size(const RunConfig& run) {
     if (is_fused_dc32(run)) {
         return run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)];

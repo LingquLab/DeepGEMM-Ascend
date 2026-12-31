@@ -1363,7 +1363,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_clos24_2d_vf
                 } else if ((src_rank >> 3u) == self_node) {
                     if (peers[src_rank].backend == kMeshBackendTag) is_mesh = true;
                 } else {
-                    const auto rt = clos24_2d_route(self_rank, src_rank, e_local);
+                    const auto rt = clos24_2d_route_simt(self_rank, src_rank, e_local);
                     if (rt.worker == worker_id) {
                         const uint32_t bk = peers[src_rank].backend;
                         if (bk == static_cast<uint32_t>(CommBackend::kMte) ||

@@ -224,11 +224,11 @@ void vf_split32_tx_init_map(
         bool hit0 = false;
         bool hit1 = false;
         if (p0 < R && p0 != self) {
-            const auto tgt = split32_route_target(mode, self, p0, el);
+            const auto tgt = split32_route_target(mode, self, p0, el, R, L);
             hit0 = (tgt.worker == worker && tgt.sq_slot == sq && tgt.phase == ph);
         }
         if (p1 < R && p1 != self) {
-            const auto tgt = split32_route_target(mode, self, p1, el);
+            const auto tgt = split32_route_target(mode, self, p1, el, R, L);
             hit1 = (tgt.worker == worker && tgt.sq_slot == sq && tgt.phase == ph);
         }
         const uint32_t m0 = asc_ballot(hit0);
@@ -273,11 +273,11 @@ void vf_split32_tx_init_map(
         bool hit0 = false;
         bool hit1 = false;
         if (p0 < R && p0 != self) {
-            const auto tgt = split32_route_target(mode, self, p0, el);
+            const auto tgt = split32_route_target(mode, self, p0, el, R, L);
             hit0 = (tgt.worker == worker && tgt.sq_slot == sq && tgt.phase == ph);
         }
         if (p1 < R && p1 != self) {
-            const auto tgt = split32_route_target(mode, self, p1, el);
+            const auto tgt = split32_route_target(mode, self, p1, el, R, L);
             hit1 = (tgt.worker == worker && tgt.sq_slot == sq && tgt.phase == ph);
         }
         const uint32_t m0 = asc_ballot(hit0);
@@ -6151,7 +6151,7 @@ struct DeviceIO {
         uint32_t& err_expected,
         uint32_t& err_observed
     ) {
-        if (pool_size != kSplit32PoolSize || run.shape.num_ranks != kSplit32Ranks ||
+        if (pool_size != kSplit32PoolSize || !is_split32_supported_ranks(run.shape.num_ranks) ||
             run.shape.local_experts() == 0u || run.shape.local_experts() > kFastWqeMaxLocalExperts) {
             err_code = ErrorCode::kInvalidParamOrRoute;
             err_kind = ObjectKind::kNone;

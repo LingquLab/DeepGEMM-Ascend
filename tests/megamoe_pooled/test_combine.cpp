@@ -142,7 +142,7 @@ struct IO {
     void observed_ready(uint32_t peer) { last_ready = peer; }
     BlockDesc cached_descs[c::kRowBatchBlocks]{};
     uint32_t cached_desc_count = 0, fast_probe_calls = 0, fast_desc_calls = 0;
-    uint32_t ooo_probe_calls = 0, ooo_desc_calls = 0;
+    uint32_t ooo_probe_calls = 0, ooo_desc_calls = 0, ooo_skip_plan_calls = 0;
     bool probe_ready_batch(uint32_t first_slot, uint32_t slots, uint32_t count,
                            uint32_t* ready_vals, uint32_t* done_vals) {
         if (!enable_simt_batch || !count || count > c::kRowBatchBlocks) return false;
@@ -168,21 +168,29 @@ struct IO {
     }
     bool probe_ooo_ready(uint32_t first_slot, uint32_t slots, uint32_t window,
                          uint32_t first_gen, const uint64_t (&skip_mask)[2],
-                         uint64_t (&ready_mask)[2], bool& any_bad) {
+                         uint64_t (&ready_mask)[2], bool& any_bad,
+                         bool skip_plan_ready = false) {
         ready_mask[0] = 0u;
         ready_mask[1] = 0u;
         any_bad = false;
         if (!enable_simt_batch || !window || window > c::kOooWindow || window > slots) return false;
         ++ooo_probe_calls;
+        if (skip_plan_ready) ++ooo_skip_plan_calls;
         for (uint32_t d = 0u; d < window; ++d) {
             if (skip_mask[d >> 6u] & (uint64_t{1} << (d & 63u))) continue;
             uint32_t s = first_slot + d;
             uint32_t gen = first_gen;
             if (s >= slots) { s -= slots; ++gen; }
-            const uint32_t pr = load_relaxed(run.regions.plan_ready, s);
-            const uint32_t gd = load_relaxed(run.regions.g_done, s);
-            if (pr > gen || gd > pr) any_bad = true;
-            else if (pr == gen && gd == gen) ready_mask[d >> 6u] |= uint64_t{1} << (d & 63u);
+            if (skip_plan_ready) {
+                const uint32_t gd = load_relaxed(run.regions.g_done, s);
+                if (gd > gen) any_bad = true;
+                else if (gd == gen) ready_mask[d >> 6u] |= uint64_t{1} << (d & 63u);
+            } else {
+                const uint32_t pr = load_relaxed(run.regions.plan_ready, s);
+                const uint32_t gd = load_relaxed(run.regions.g_done, s);
+                if (pr > gen || gd > pr) any_bad = true;
+                else if (pr == gen && gd == gen) ready_mask[d >> 6u] |= uint64_t{1} << (d & 63u);
+            }
         }
         return true;
     }
@@ -284,6 +292,15 @@ struct IO {
     bool uses_gmm_direct_shared_atomic_y() const {
         return uses_shared_atomic_y() &&
             ((run.flags & kFlagGmmDirectSharedAtomicY) != 0u);
+    }
+    mutable uint32_t ready_ring_loads = 0u;
+    bool uses_combine_ready_ring() const {
+        // This replay supplies its own ring producer, without a G pool.
+        return (run.flags_ext & kFlagExtCombineReadyRing) != 0u;
+    }
+    uint64_t load_ready_ring(uint32_t idx) const {
+        ++ready_ring_loads;
+        return combine_ready_ring_ptr(run.workspace_base, run.regions)[idx & kCombineReadyRingMask];
     }
     bool probe_token_coarse(uint32_t t, const uint32_t* ids, uint32_t count, uint8_t& probed);
     uint32_t reduce_sentinel_launch(uint32_t t, const uint32_t* ids, uint32_t count);
@@ -407,11 +424,13 @@ struct Rank {
     std::vector<std::vector<RowDesc>> blocks;
     std::vector<bool> shared;
     std::vector<uint32_t> ready_at;
-    uint32_t published = 0;
+    uint32_t published = 0, ready_ring_seq = 0;
     explicit Rank(ShapeConfig shape, uint32_t workers, bool fp32, bool rms) {
         run.shape = shape; run.epoch = 7; run.protocol_version = kProtocolVersion;
         run.pool_map = make_pool_map(1, 1, 1, 1, workers);
-        const auto plan = compute_workspace_layout(shape, c::private_sizes(shape, workers));
+        auto priv = c::private_sizes(shape, workers);
+        priv.g_private_bytes = kCombineReadyRingMinGPrivateBytes;
+        const auto plan = compute_workspace_layout(shape, priv);
         REQUIRE(plan.ok);
         memory.resize((plan.total_bytes + 128u) / 8u + 16u);
         run.workspace_base = (reinterpret_cast<uintptr_t>(memory.data()) + 127u) & ~uintptr_t{127};
@@ -518,9 +537,16 @@ struct World {
             for (uint32_t s = 0; s < run.shape.num_block_slots; ++s) {
                 const uint32_t g = *signal_ptr(run.workspace_base, run.regions.plan_ready, s);
                 if (g && tick >= r.ready_at[s] && run.shape.rank != hold_gdone) {
+                    const uint32_t prev_gd = *signal_ptr(run.workspace_base, run.regions.g_done, s);
                     for (uint32_t j = 0; j < run.shape.num_z_slices(); ++j)
                         *signal_ptr(run.workspace_base, run.regions.z_ready, z_ready_flat_idx(s, j, run.shape.num_z_slices())) = g;
                     *signal_ptr(run.workspace_base, run.regions.g_done, s) = g;
+                    if (prev_gd < g && (run.flags_ext & kFlagExtCombineReadyRing) != 0u) {
+                        const auto bd = *block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s);
+                        const uint32_t seq = ++r.ready_ring_seq;
+                        combine_ready_ring_ptr(run.workspace_base, run.regions)[(seq - 1u) & kCombineReadyRingMask] =
+                            pack_combine_ready_u64(s, bd.b, bd.valid, bd.kind, seq);
+                    }
                 }
             }
             if (!hold_dend && r.published == r.blocks.size()) {
@@ -1104,8 +1130,9 @@ static void test_partition_and_capacity() {
     const auto send_ub = c::send_ub_plan(5120);
     REQUIRE(send_ub.ok && send_ub.row_bytes == 10240u && send_ub.stride == 10240u);
     constexpr uint32_t start = c::kScratchBytes;
-    REQUIRE(c::kWqeBatch == 64u && start == 12288u);
-    REQUIRE(c::kQueueBytes * 2u <= c::kCopyOffset && c::kCopyOffset + 4096u == start);
+    constexpr uint32_t copy_tail = (kBlockM > 128u) ? 8192u : 4096u;
+    REQUIRE(c::kWqeBatch == 64u && start == c::kCopyOffset + copy_tail);
+    REQUIRE(c::kQueueBytes * 2u <= c::kCopyOffset && c::kCopyOffset + copy_tail == start);
     REQUIRE(send_ub.stages == c::kMaxSendMteStages && send_ub.stages == 5u);
     for (uint32_t st = 0; st < send_ub.stages; ++st)
         REQUIRE(send_ub.buffer[st] == start + st * 10240u);
@@ -2629,7 +2656,7 @@ static void test_stage14_32aiv_and_aggregation() {
     //    verify no wasted fast_probe_calls on stalled head and SIMT OOO covers d>=64.
     {
         constexpr uint32_t slots = 96u;
-        World world(1, 1600, 6, 0, slots, 4);
+        World world(1, 1600u * (kBlockM / 128u), 6, 0, slots, 4);
         world.hold_gdone = 0u;
         world.hold_dend = true;
         auto& r0 = *world.ranks[0];
@@ -2934,10 +2961,10 @@ static void test_stage15b_sentinel_reduce() {
     }
 }
 
-static void test_stage16d_fullmesh7x1() {
+static void test_stage16d_fullmesh7x1(uint32_t world) {
     // 1. Verify 1:1 bijection between workers [8..14] and the 7 intra-node peers
-    //    matching Dispatch's Split32 formula across all 64 ranks.
-    for (uint32_t self = 0u; self < 64u; ++self) {
+    //    matching Dispatch's Split32 formula across all ranks.
+    for (uint32_t self = 0u; self < world; ++self) {
         REQUIRE(c::fullmesh_owner_for_peer(self, self) == kNone);
         bool seen_worker[16]{};
         bool seen_peer[8]{};
@@ -2953,17 +2980,17 @@ static void test_stage16d_fullmesh7x1() {
         }
     }
 
-    // 2. Verify SendUBPlan reserves mesh_rows + mesh_wqe_out within UB budget on H=5120, ranks=64.
-    const auto ub = c::send_ub_plan(5120u, 64u);
+    // 2. Verify SendUBPlan reserves mesh_rows + mesh_wqe_out within UB budget on H=5120.
+    const auto ub = c::send_ub_plan(5120u, world);
     REQUIRE(ub.ok && ub.peers && ub.simt && ub.deferred_mte && ub.mesh_rows && ub.mesh_wqe_out);
     REQUIRE(ub.mesh_rows % 64u == 0u && ub.mesh_wqe_out % 64u == 0u && ub.used <= deep_gemm::UBSizeBytes);
 
-    // 3. Verify validate() accepts valid 64P fused split32 + kFlagCombineFullmesh7x1
+    // 3. Verify validate() accepts valid fused split32 + kFlagCombineFullmesh7x1
     //    on self_rank = 5 (where fm_peer == 0 occurs on worker 10!), and rejects domain conflict.
-    const uint32_t world = 64u, self = 5u, senders = 16u;
+    const uint32_t self = 5u, senders = 16u;
     ShapeConfig shape{};
     shape.num_ranks = world; shape.rank = self;
-    shape.num_experts = 384u; shape.num_shared_experts = 1u; shape.num_topk = 6u;
+    shape.num_experts = 6u * world; shape.num_shared_experts = 1u; shape.num_topk = 6u;
     shape.num_tokens = 1024u; shape.num_max_tokens_per_rank = 1024u;
     shape.hidden = 5120u; shape.intermediate_hidden = 2304u; shape.num_block_slots = 76u;
     const uint32_t flags = kFlagFusedDispatchCombine32 | kFlagCombineFullmesh7x1;
@@ -3097,9 +3124,9 @@ static void test_stage16d_fullmesh7x1() {
                     if (sr == fm_peer) { ++row_claims[m]; ++worker_sent[w]; }
                 }
             }
-            // Shared blocks must stay evenly split (8 rows each).
+            // Shared blocks must stay evenly split (kBlockM / senders rows each).
             const auto sh_seg = c::partition_block(kBlockM, b, 1u, w, senders, world, flags);
-            REQUIRE(sh_seg.end - sh_seg.begin == 8u);
+            REQUIRE(sh_seg.end - sh_seg.begin == kBlockM / senders);
         }
         for (uint32_t m = 0u; m < kBlockM; ++m) REQUIRE(row_claims[m] == 1u);
     }
@@ -3110,8 +3137,12 @@ static void test_stage16d_fullmesh7x1() {
         sum_sent += worker_sent[w];
     }
     REQUIRE(sum_sent == 48u * kBlockM);
-    // All 16 workers stay tightly balanced around 384 rows (within +-12 rows, vs 448 vs 352 in 16D!).
-    REQUIRE(min_sent >= 372u && max_sent <= 396u);
+    // The 4:3 load bound is specific to EP64. Other scales still require exact coverage.
+    if (world != 64u) return;
+    // All 16 workers stay tightly balanced around 48*kBlockM/16 rows (within +-12*(kBlockM/128) rows).
+    const uint32_t avg_sent = (48u * kBlockM) / senders;
+    const uint32_t tol_sent = 12u * (kBlockM / 128u);
+    REQUIRE(min_sent >= avg_sent - tol_sent && max_sent <= avg_sent + tol_sent);
 }
 
 static void test_stage18_dual_path_atomic_y() {
@@ -3257,8 +3288,8 @@ static void test_sentinel_fp32_rms_topk_gt6() {
     static_assert(sizeof(c::SentinelItem) == 48u, "SentinelItem must stay 48 B");
     REQUIRE(c::kSentinelMaxTopk == 10u);
     REQUIRE(c::sentinel_meta_max_tokens(6u) == 32u);
-    REQUIRE(c::sentinel_meta_max_tokens(8u) == 24u);
-    REQUIRE(c::sentinel_meta_max_tokens(10u) == 20u);
+    REQUIRE(c::sentinel_meta_max_tokens(8u) == (kBlockM > 128u ? 32u : 24u));
+    REQUIRE(c::sentinel_meta_max_tokens(10u) == (kBlockM > 128u ? 32u : 20u));
 
     auto make_cfg = [](uint32_t topk, uint32_t shared, bool fp32, bool rms, uint32_t hidden = 5120u) {
         RunConfig r{};
@@ -3402,12 +3433,154 @@ static void test_sentinel_fp32_rms_topk_gt6() {
     }
 }
 
+static void test_batch1_send_opts() {
+    // 1. O1: High rows-per-block SIMT batching (2 senders -> kBlockM/2 rows/block):
+    //    >= 12 ready blocks would exceed kSimtMaxRows (192) without row-budget capping;
+    //    verify zero silent SIMT fallbacks.
+    {
+        constexpr uint32_t slots = 32u;
+        const uint32_t tokens = 1024u * (kBlockM / 128u);
+        World world(2, tokens, 4, 0, slots, 4);
+        for (auto& r : world.ranks)
+            for (auto& a : r->adapters) {
+                a->enable_simt_batch = true;
+                a->queue_capacity = 512u;
+            }
+        world.finish();
+        world.verify();
+        for (const auto& r : world.ranks) {
+            for (uint32_t w = 0u; w < c::groups(4u).send; ++w) {
+                const auto& a = *r->adapters[w];
+                REQUIRE(a.simt_batches > 0u);
+                REQUIRE(a.simt_fallbacks == 0u);
+            }
+        }
+    }
+    // 2. O4a: Once DEnd caches blocks under kFlagCombinePrebuildWqe, OOO probes skip plan_ready reads.
+    {
+        constexpr uint32_t slots = 32u;
+        const uint32_t tokens = 1024u * (kBlockM / 128u);
+        World world(2, tokens, 4, 0, slots, 4);
+        world.peer_mte = true;
+        world.hold_gdone = 0u;
+        auto& r0 = *world.ranks[0];
+        r0.run.flags |= kFlagCombinePrebuildWqe;
+        REQUIRE(r0.blocks.size() >= 6u && r0.blocks.size() <= slots);
+        for (auto& r : world.ranks)
+            for (auto& a : r->adapters) {
+                a->enable_simt_batch = true;
+                a->queue_capacity = 512u;
+            }
+        for (uint32_t step = 0u; step < 60u; ++step) world.progress();
+        REQUIRE(*signal_ptr(r0.run.workspace_base, r0.run.regions.d_end) == r0.run.epoch);
+        for (uint32_t b = 2u; b < r0.blocks.size(); ++b) {
+            *signal_ptr(r0.run.workspace_base, r0.run.regions.g_done, b) = 1u;
+        }
+        for (uint32_t step = 0u; step < 6u; ++step) world.progress();
+        for (uint32_t w = 0u; w < c::groups(4u).send; ++w) {
+            const auto& a = *r0.adapters[w];
+            REQUIRE(a.ooo_skip_plan_calls > 0u);
+            REQUIRE(a.simt_fallbacks == 0u);
+        }
+        world.hold_gdone = kNone;
+        world.finish();
+        world.verify();
+    }
+    // 3. O4c: Non-wrapping 65..128 block epoch must NOT trigger spurious window drains (kPendingBlocks=128).
+    {
+        constexpr uint32_t slots = 96u;
+        const uint32_t tokens = 1600u * (kBlockM / 128u);
+        World world(1, tokens, 6, 0, slots, 4);
+        auto& r0 = *world.ranks[0];
+        REQUIRE(r0.blocks.size() > 64u && r0.blocks.size() <= slots);
+        for (auto& a : r0.adapters) {
+            a->enable_simt_batch = true;
+            a->queue_capacity = 2048u;
+        }
+        world.finish();
+        world.verify();
+        for (uint32_t w = 0u; w < c::groups(4u).send; ++w) {
+            const auto& a = *r0.adapters[w];
+            REQUIRE(a.drain_counts[static_cast<unsigned>(c::DrainReason::window)] == 0u);
+            REQUIRE(a.simt_fallbacks == 0u);
+        }
+    }
+}
+
+static void test_batch2_ready_ring() {
+    // 1. Exact division-free combine_ready_epoch8 and pack/unpack codec across ring wraps.
+    for (uint32_t seq : {1u, 2u, 256u, 257u, 512u, 513u, 254u * 256u + 1u, 255u * 256u + 1u,
+                         256u * 256u + 1u, 65535u * 256u + 1u, 65536u * 256u + 1u}) {
+        const uint32_t expected_ep = (((seq - 1u) >> 8u) % 255u) + 1u;
+        REQUIRE(combine_ready_epoch8(seq) == expected_ep);
+        const uint32_t s = seq % 128u;
+        const uint32_t b = (seq - 1u) & 0xffffffu;
+        const uint32_t valid = 1u + (seq % kBlockM);
+        const uint32_t kind = seq & 1u;
+        const uint64_t word = pack_combine_ready_u64(s, b, valid, kind, seq);
+        uint32_t us = 0u, ub = 0u, uv = 0u, uk = 0u, ue = 0u;
+        unpack_combine_ready_u64(word, us, ub, uv, uk, ue);
+        REQUIRE(us == s && ub == b && uv == valid && uk == kind && ue == expected_ep);
+    }
+
+    // 2. O6b c_ready_ring + kFlagCombinePrebuildWqe with OOO delivery, SIMT batch, and tight SQ backpressure.
+    {
+        constexpr uint32_t slots = 16u;
+        const uint32_t tokens = 256u * (kBlockM / 128u);
+        World world(2, tokens, 4, 1, slots, 4);
+        for (auto& r : world.ranks) {
+            r->run.flags |= kFlagCombinePrebuildWqe | kFlagCombineFastSendLoop;
+            r->run.flags_ext |= kFlagExtCombineReadyRing;
+            for (auto& a : r->adapters) {
+                a->enable_simt_batch = true;
+                a->queue_capacity = 4u;
+            }
+        }
+        world.finish();
+        world.verify();
+        for (const auto& r : world.ranks) {
+            for (uint32_t w = 0u; w < c::groups(4u).send; ++w) {
+                const auto& a = *r->adapters[w];
+                REQUIRE(a.ready_ring_loads > 0u);
+                REQUIRE(a.ooo_probe_calls == 0u);
+                REQUIRE(a.ooo_desc_calls == 0u);
+                REQUIRE(r->engines[w]->ready_ring_seq == r->blocks.size() + 1u);
+            }
+        }
+    }
+
+    // 3. O6b 256-entry c_ready_ring wraparound (total_blocks > 256, B = 4).
+    {
+        constexpr uint32_t slots = 4u;
+        const uint32_t tokens = 6400u * (kBlockM / 128u);
+        World world(1, tokens, 6, 0, slots, 4);
+        auto& r0 = *world.ranks[0];
+        REQUIRE(r0.blocks.size() > kCombineReadyRingCap);
+        r0.run.flags_ext |= kFlagExtCombineReadyRing;
+        for (auto& a : r0.adapters) {
+            a->enable_simt_batch = true;
+            a->queue_capacity = 1024u;
+        }
+        world.finish();
+        world.verify();
+        for (uint32_t w = 0u; w < c::groups(4u).send; ++w) {
+            const auto& a = *r0.adapters[w];
+            REQUIRE(a.ready_ring_loads >= r0.blocks.size());
+            REQUIRE(a.ooo_probe_calls == 0u);
+            REQUIRE(r0.engines[w]->ready_ring_seq == r0.blocks.size() + 1u);
+        }
+    }
+}
+
 int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
-    test_stage16d_fullmesh7x1(); std::puts("PASS Stage 16D FullMesh 7x1 bijection, UB plan, validation and row ownership");
+    for (uint32_t world = 8; world <= 64; world += 8) test_stage16d_fullmesh7x1(world);
+    std::puts("PASS Stage 16D FullMesh 7x1 bijection, UB plan, validation and row ownership");
     test_stage18_dual_path_atomic_y(); std::puts("PASS Stage 18 dual-path BF16 atomic-add to output_y (commutative bit-exact)");
     test_sentinel_fp32_rms_topk_gt6(); std::puts("PASS extended sentinel Reduce (FP32, RMSNorm, TopK 8/10, TopK 11 fallback, standalone FullMesh)");
     test_simt_batch_send(); std::puts("PASS SIMT batch send, URMA-first overlap, backpressure and bad-route fallback");
+    test_batch1_send_opts(); std::puts("PASS Batch 1 O1/O4 send opts (kSimtMaxRows cap, skip_plan_ready OOO, 128-block no-window-drain)");
+    test_batch2_ready_ring(); std::puts("PASS Batch 2/3 O6b c_ready_ring (codec, OOO+Prebuild+backpressure, >256-block epoch8 wrap)");
     test_stage14_32aiv_and_aggregation(); std::puts("PASS Stage 14 32-AIV (8+24), R0 AllRankReady, S0 PeerAbort and late Reduce helpers");
     test_stage15b_sentinel_reduce(); std::puts("PASS Stage 15B dual-bank 512B-start 2B in-place sentinel streaming Reduce");
     test_segment_mte(5120, 5); test_segment_mte(51200, 2); std::puts("PASS whole-row two to five-stage MTE, odd segments, reuse and empty drains");

@@ -14,7 +14,8 @@ namespace deep_gemm::megamoe_pooled {
 // Protocol version and global cross-module geometry constants
 // -----------------------------------------------------------------------------
 
-inline constexpr uint32_t kProtocolVersion = 2u;
+// ABI v3 adds the extended Combine flags and W/S scheduling controls.
+inline constexpr uint32_t kProtocolVersion = 3u;
 inline constexpr uint32_t kNone = 0xffffffffu;
 
 #ifndef DEEP_GEMM_POOLED_BLOCK_M
@@ -31,6 +32,8 @@ inline constexpr uint32_t kBlockM = DEEP_GEMM_POOLED_BLOCK_M;
 inline constexpr uint32_t kBlockN = DEEP_GEMM_POOLED_BLOCK_N;
 inline constexpr uint32_t kBlockK = DEEP_GEMM_POOLED_BLOCK_K;
 
+inline constexpr uint32_t kGmm2BurstWatermark = kBlockM >= 256u ? 2u : 3u;
+inline constexpr uint32_t kGmm2FifoReserve = 3u;
 inline constexpr uint32_t kMxGroupSize = 32u;
 inline constexpr uint32_t kMxSfDivisor = MX_SF_DIVISOR;  // 64
 
@@ -137,6 +140,27 @@ inline constexpr uint32_t kFlagCombineFastSendLoop = 1u << 30;
 // lean S0 post-notified finish spin + targeted immediate Fixpipe flush on the final
 // Routed GMM2 block of the last expert (covering both --shared 1 and --shared 0).
 inline constexpr uint32_t kFlagCombineFastFinish = 1u << 31;
+// Optional RunConfig::flags_ext bit 0 (Batch 2/3 O6b; RunConfig::flags bits 0..31
+// are full): enable the 1-word 64-bit unidirectional c_ready_ring pushed by the
+// SPSC 1W GMM AIV dispatcher inside unused g_private lines [200..215] (256 entries,
+// B <= 128), replacing Combine Send's 128-slot vf_probe_ooo_ready + BlockDesc GM
+// scans and feeding directly into kFlagCombinePrebuildWqe / SIMT batch send.
+inline constexpr uint32_t kFlagExtCombineReadyRing = 1u << 0;
+
+// RunConfig::w_pace_flags bit definitions (all 32 bits of RunConfig::flags are allocated):
+//   bit  0 (1)    : fastE0 (skip W HBM pacing on W1[e=0])
+//   bit  1 (2)    : w1_e0_first_victim (store W1[e=0] as NORMAL_FIRST_VICTIM to preserve SharedW1 L2)
+//   bit  4 (16)   : flat_dom_w (1D contiguous Die-local K160 strip expansion in Pool W)
+//   bit  5 (32)   : s_atomic_act (1-word atomic block_act_done + AIC skip K-loop ActReady)
+//   bit  6 (64)   : fast_sched (SPSC-1W depth=4 + per-n_tile SafeWDrop + GMM2 priority + EarlyShutdown)
+//   bit  8 (256)  : simt_poll (32-lane 1-warp SIMT parallel done_seq poll in SPSC-1W dispatcher)
+//   bit 10 (1024) : tail_shared_g2 (StrictTailShG2 + SharedW last-reader L2 demote)
+//   bit 11 (2048) : shared_steal (O(need) rotated idle-only peer steal)
+//   bit 12 (4096) : simt_push (32-lane SIMT scatter push64)
+//   bit 13 (8192) : FIFO for fully ready routed GMM2 blocks, retaining three until GMM1 issue ends
+//   bit 15 (32768): unified_wsg_simt_sched (single borrowed AIV manages W+S+G via 1-word SPSC rings)
+inline constexpr uint32_t kWsgPaceFlagGmm2Fifo = 1u << 13;
+inline constexpr uint32_t kWsgPaceFlagUnifiedSched = 1u << 15;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS
 #define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 16u
@@ -178,6 +202,38 @@ __aicore__ constexpr uint32_t compute_early_shared_blocks(
     if (num_block_slots >= total_shared) return total_shared;
     const uint32_t half = num_block_slots / 2u;
     return half > 0u ? half : 1u;
+}
+
+// Activation ring slot mapping for GU / X2 / SF2:
+//   - act_ring_slots == 0: identity mapping (returns physical block slot s).
+//   - tail_shared_g2 (w_pace_flags bit 10 = 1024) with act_ring_slots > early_sh > 0:
+//       dedicated slots [0, early_sh) for early shared blocks + compact ring [early_sh, act_ring_slots)
+//       for routed blocks (e.g. 24A = 8 shared + 16 routed), keeping SharedGMM2 strictly at tail
+//       without colliding with routed L2 working set.
+//   - otherwise: flat b % act_ring_slots.
+__aicore__ constexpr uint32_t megamoe_act_ring_slot(
+    uint32_t b, uint32_t slot, uint32_t act_ring_slots, uint32_t early_sh, bool tail_shared_g2
+) {
+    if (act_ring_slots == 0u) return slot;
+    if (tail_shared_g2 && early_sh > 0u && act_ring_slots > early_sh) {
+        if (b < early_sh) return b;
+        const uint32_t rring = act_ring_slots - early_sh;
+        return early_sh + ((b - early_sh) % rring);
+    }
+    return b % act_ring_slots;
+}
+
+__aicore__ constexpr uint32_t megamoe_act_ring_prev_block(
+    uint32_t b, uint32_t act_ring_slots, uint32_t early_sh, bool tail_shared_g2
+) {
+    if (act_ring_slots == 0u) return kNone;
+    if (tail_shared_g2 && early_sh > 0u && act_ring_slots > early_sh) {
+        if (b < early_sh) return kNone;
+        const uint32_t rring = act_ring_slots - early_sh;
+        const uint32_t rb = b - early_sh;
+        return (rb >= rring) ? (b - rring) : kNone;
+    }
+    return (b >= act_ring_slots) ? (b - act_ring_slots) : kNone;
 }
 
 __aicore__ constexpr uint32_t pool_mask(PoolId pool) {

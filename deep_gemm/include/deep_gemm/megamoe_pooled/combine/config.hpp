@@ -579,6 +579,10 @@ __aicore__ inline bool gmm_direct_shared_atomic_y(const RunConfig& run, uint32_t
         shared_atomic_y_eligible(run, workers);
 }
 
+__aicore__ inline bool combine_ready_ring_eligible(const RunConfig& run) {
+    return uses_ready_ring(run);
+}
+
 __aicore__ inline uint32_t sentinel_reset_workers(const RunConfig& run, uint32_t workers) {
     const auto g = groups(workers, run.flags);
     return (is_fused_dc32(run) && workers > kFusedDispatchCombinePoolSize)
@@ -729,8 +733,9 @@ inline void validate(const RunConfig& run) {
         throw std::invalid_argument("Combine output/RMS parameters");
     const auto* channels = reinterpret_cast<const CommChannelDesc*>(run.comm_channels_ptr);
     const bool fullmesh = is_combine_fullmesh(run);
-    if (fullmesh && (s.num_ranks <= 8u || g.send < 15u || !send_ub_plan(s.hidden, s.num_ranks).mesh_wqe_out))
-        throw std::invalid_argument("Combine FullMesh 7x1 requires >=15 senders, >8 ranks, and UB capacity");
+    if (fullmesh && (s.num_ranks < 8u || s.num_ranks % 8u != 0u || g.send < 15u ||
+                     !send_ub_plan(s.hidden, s.num_ranks).mesh_wqe_out))
+        throw std::invalid_argument("Combine FullMesh 7x1 requires complete 8-rank nodes, >=15 senders and UB capacity");
     RemoteRegion peer_return[kMaxRanks]{}, peer_ready[kMaxRanks]{};
     const uint64_t control_bytes = uint64_t{s.num_ranks} * kSignalStrideBytes;
     for (uint32_t worker = 0; worker < g.send; ++worker) {

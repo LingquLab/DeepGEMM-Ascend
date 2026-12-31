@@ -58,11 +58,11 @@ __aicore__ inline uint32_t effective_batch_rows(const RunConfig& run) {
 }
 
 // Optional RunConfig::flags bit 8: enable 32-core 16 TX + 16 RX (16+8+7 split-domain URMA,
-// expert-indexed inbox with 64 B stride / 8 B wire count-in-Ready) fast path for 64P.
+// expert-indexed inbox with 64 B stride / 8 B wire count-in-Ready) fast path for complete 8-rank nodes.
 // (Bits 6..7 are reserved in constants.hpp for kFlagSwigluEmitEarlyShared & kFlagFusedDispatchCombine32.)
 inline constexpr uint32_t kFlagSplit32Core16Tx16Rx = 1u << 8;
 
-// Optional RunConfig::flags bits 9..10: two-phase 64P half16 send-order selector.
+// Optional RunConfig::flags bits 9..10: two-phase half16 send-order selector.
 inline constexpr uint32_t kFlagSendOrderShift = 9u;
 inline constexpr uint32_t kFlagSendOrderMask = 3u << kFlagSendOrderShift;
 
@@ -74,6 +74,16 @@ enum class SendOrderMode : uint32_t {
 
 // Optional RunConfig::flags bit 11: disable Phase-0->Phase-1 rank_cq barrier (default 0 = enabled).
 inline constexpr uint32_t kFlagDisableRankCqSync = 1u << 11;
+
+static_assert(
+    ((kFlagCompactReturnId | kFlagEnableTrace | kFlagTileXRFastWqe | kFlagUrmaPeerMemMeta |
+      kFlagBatchMetadata | kFlagSmallBatch4 | kFlagSplit32Core16Tx16Rx | kFlagSendOrderMask |
+      kFlagDisableRankCqSync) &
+     (kFlagSwigluEmitEarlyShared | kFlagFusedDispatchCombine32 | kFlagCombineFullmesh7x1 |
+      kFlagGmmDirectSharedAtomicY | kFlagEarlyPoolWReduce | kFlagCombineSendEarlyReduce |
+      kFlagGmmTailFlushOnShared | kFlagCombinePrebuildWqe | kFlagCombineRoUnsignaledWqe |
+      kFlagCombineReduceSafeStream | kFlagCombineFastSendLoop | kFlagCombineFastFinish)) == 0u,
+    "RunConfig::flags bit collision between dispatch/config.hpp and constants.hpp");
 
 __aicore__ constexpr uint32_t encode_send_order_flags(SendOrderMode mode) {
     return (static_cast<uint32_t>(mode) << kFlagSendOrderShift) & kFlagSendOrderMask;
@@ -100,7 +110,13 @@ inline constexpr uint32_t kSplit32RxWorkers = 16u;
 inline constexpr uint32_t kSplit32NumSqs = 31u;  // 16 six-port + 8 two-port + 7 fullmesh
 inline constexpr uint32_t kSplit32MaxSqsPerTx = 2u;
 inline constexpr uint32_t kSplit32MaxPeersPerSq = 8u;
+// Fixed UB capacity and peer-cache stride. Active peers are always bounded by the runtime world.
 inline constexpr uint32_t kSplit32Ranks = 64u;
+inline constexpr uint32_t kSplit32NodeSize = 8u;
+__aicore__ constexpr bool is_split32_supported_ranks(uint32_t num_ranks) {
+    return num_ranks >= kSplit32NodeSize && num_ranks <= kSplit32Ranks &&
+           num_ranks % kSplit32NodeSize == 0u;
+}
 inline constexpr uint32_t kSplit32ReadyStrideBytes = 64u;  // 64 B RX slot stride, 8 B wire payload
 inline constexpr uint32_t kSplit32MaxBuckets = 64u;
 inline constexpr uint32_t kSplit32UbRouteCap = 128u;       // 128 rows/bucket (8 B packed) = 8x BS1024 avg, 0 UB growth
@@ -404,11 +420,33 @@ struct Split32RouteTarget {
 // Guarantees exact 3:1 (6-port : 2-port) TX and RX traffic balance per phase and per expert,
 // while reducing peak per-TX-core load from 5.25p to 4.50p with <=2 SQs/core.
 DG_DISPATCH_SIMT_CALLEE constexpr Split32RouteTarget split32_route_target(
-    SendOrderMode mode, uint32_t r, uint32_t p, uint32_t e_local
+    SendOrderMode mode, uint32_t r, uint32_t p, uint32_t e_local,
+    uint32_t num_ranks = kSplit32Ranks, uint32_t local_experts = 6u
 ) {
     if (same_node_8p(r, p)) {
         const uint32_t fm_lane = (((p & 7u) + 8u - (r & 7u)) & 7u) - 1u;
         return Split32RouteTarget{static_cast<uint8_t>(8u + fm_lane), 1u, 0u, 1u};
+    }
+    // Rotate complete nodes without a power-of-two assumption. Each remote node
+    // contributes exactly six SQ0 and two SQ1 peers per rank in both directions.
+    // At 64 ranks and L >= 15, the cabinet rotation below can exceed 64 UB buckets.
+    const bool dense = num_ranks == kSplit32Ranks && local_experts > 14u;
+    if (num_ranks <= 32u || dense) {
+        const uint32_t src = r >> 3u, dst = p >> 3u;
+        const uint32_t rel_node = dst > src ? dst - src : dst + (num_ranks >> 3u) - src;
+        const uint32_t slot = (rel_node - 1u) * 8u + (((p & 7u) + r) & 7u);
+        const uint8_t ph = static_cast<uint8_t>(peer_send_phase(mode, r, p));
+        if ((slot & 3u) == 0u) {
+            const uint32_t idx2 = slot >> 2u;
+            const uint32_t w = dense ? (idx2 & 7u) : ((r + 1u + idx2) & 7u);
+            return Split32RouteTarget{static_cast<uint8_t>(w), 1u, ph, 0u};
+        }
+        const uint32_t idx6 = (slot >> 2u) * 3u + ((slot & 3u) - 1u);
+        // Dense: TX 0..5 own two SQ1 peers, 6..7 own one, 8..14 own a mesh peer.
+        // Place the ten extra SQ0 peers on 6..15 so each worker has <=4 peers.
+        if (dense) return Split32RouteTarget{static_cast<uint8_t>((idx6 + 6u) & 15u), 0u, ph, 0u};
+        const uint32_t w = (idx6 < 16u) ? ((idx6 + r) & 15u) : ((idx6 == 16u) ? 15u : (r & 7u));
+        return Split32RouteTarget{static_cast<uint8_t>(w), 0u, ph, 0u};
     }
     const bool intra_cab = same_cabinet_32p(r, p);
     const uint32_t slot = split32_domain_peer_slot(r, p);
@@ -523,6 +561,9 @@ inline void populate_split32_tx_static_tables(
     uint32_t self,
     const void* sq_peer_cache_flat = nullptr
 ) {
+    if (!is_split32_supported_ranks(R) || self >= R || !L || L > kFastWqeMaxLocalExperts) {
+        throw std::invalid_argument("Invalid Split32 routing shape");
+    }
     const uint32_t num_phases = (mode == SendOrderMode::kFlat) ? 1u : 2u;
     const auto* flat_cache = static_cast<const Split32PeerCacheRaw*>(sq_peer_cache_flat);
     for (uint32_t w = 0u; w < kSplit32TxWorkers; ++w) {
@@ -552,7 +593,7 @@ inline void populate_split32_tx_static_tables(
                             p = ((R & (R - 1u)) == 0u) ? (step ^ self) : ((self + step) % R);
                         }
                         if (p == self) continue;
-                        const auto tgt = split32_route_target(mode, self, p, el);
+                        const auto tgt = split32_route_target(mode, self, p, el, R, L);
                         if (tgt.worker == w && tgt.sq_slot == sq && tgt.phase == ph) {
                             uint32_t cidx = sq_peer_cnt[sq];
                             for (uint32_t k = 0u; k < sq_peer_cnt[sq]; ++k) {
@@ -577,11 +618,12 @@ inline void populate_split32_tx_static_tables(
                                     if (ph == 0u && el == 0u) e0_cache_ok = false;
                                 }
                             }
-                            if (cursor < kSplit32MaxBuckets) {
-                                tbl.own_map[p * L + el] = static_cast<uint8_t>(cursor);
-                                tbl.bucket_info[cursor] = Split32BucketInfo{
-                                    p, el, ph, static_cast<uint16_t>(sq), static_cast<uint16_t>(cidx)};
+                            if (cursor >= kSplit32MaxBuckets) {
+                                throw std::invalid_argument("Split32 TX bucket table overflow");
                             }
+                            tbl.own_map[p * L + el] = static_cast<uint8_t>(cursor);
+                            tbl.bucket_info[cursor] = Split32BucketInfo{
+                                p, el, ph, static_cast<uint16_t>(sq), static_cast<uint16_t>(cidx)};
                             ++cursor;
                         }
                     }
@@ -1686,10 +1728,10 @@ inline void validate_dispatch_config(
     }
 
     if (split32) {
-        if (d_workers != kSplit32PoolSize || s.num_ranks != kSplit32Ranks ||
+        if (d_workers != kSplit32PoolSize || !is_split32_supported_ranks(s.num_ranks) ||
             s.local_experts() == 0u || s.local_experts() > kFastWqeMaxLocalExperts ||
             is_compact_return_id(run) || !is_tilexr_fast_wqe_enabled(run)) {
-            throw std::invalid_argument("Split32 16TX+16RX mode requires N_D=32, R=64, L<=16, non-compact Fast-WQE");
+            throw std::invalid_argument("Split32 16TX+16RX mode requires N_D=32, 1..8 complete 8-rank nodes, L<=16, non-compact Fast-WQE");
         }
         if (!require_comm_table) return;
         if (run.num_comm_channels < kSplit32NumSqs) {

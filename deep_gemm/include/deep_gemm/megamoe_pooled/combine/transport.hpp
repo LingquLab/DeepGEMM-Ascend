@@ -39,6 +39,9 @@ struct Queue {
     __gm__ TileXR::UDMAWQCtx* sq = nullptr;
     __gm__ TileXR::UDMACQCtx* cq = nullptr;
     __ubuf__ uint8_t* scratch;
+    uint64_t sq_buf_addr = 0, sq_head_addr = 0, sq_tail_addr = 0, sq_db_addr = 0, sq_wqe_cnt_addr = 0;
+    uint64_t cq_buf_addr = 0, cq_tail_addr = 0, cq_db_addr = 0;
+    uint32_t sq_depth = 0, sq_local_token = 0, cq_depth = 0, cq_entry_shift = 0;
     uint32_t head = 0, committed = 0, last_cqe_head = 0, tail = 0, cq_tail = 0, posted_cq = 0, staged = 0;
     uint32_t error = 0, qp = 0, domain = 0, device = 0, physical_sq = 0, physical_cq = 0;
     uint64_t issued = 0, retired = 0;
@@ -74,14 +77,30 @@ struct Queue {
             (1u << cq->baseBkShift) < sizeof(TileXR::UDMACqeCtx)) {
             error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
         }
+        sq_buf_addr = sq->bufAddr;
+        sq_head_addr = sq->headAddr;
+        sq_tail_addr = sq->tailAddr;
+        sq_db_addr = sq->dbAddr;
+        sq_wqe_cnt_addr = sq->wqeCntAddr;
+        sq_depth = sq->depth;
+        sq_local_token = sq->localTokenId;
+        cq_buf_addr = cq->bufAddr;
+        cq_tail_addr = cq->tailAddr;
+        cq_db_addr = cq->dbAddr;
+        cq_depth = cq->depth;
+        cq_entry_shift = cq->baseBkShift;
         TileXR::UDMADeviceQueueState mem;
-        head = committed = last_cqe_head = mem.Load(sq->headAddr);
-        tail = mem.Load(sq->tailAddr);
-        cq_tail = posted_cq = mem.Load(cq->tailAddr);
+        head = committed = last_cqe_head = mem.Load(sq_head_addr);
+        tail = mem.Load(sq_tail_addr);
+        cq_tail = posted_cq = mem.Load(cq_tail_addr);
         if (head != tail) { error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false; }
         domain = desc.domain_id; device = desc.device_id;
         physical_sq = desc.physical_sq_id; physical_cq = desc.physical_cq_id;
         return true;
+    }
+
+    __aicore__ void emit_sq_mte3(__ubuf__ uint8_t* buf, uint32_t rows) const {
+        stage_external_mte3_at(buf, rows, committed);
     }
 
     __aicore__ void flush() {
@@ -90,22 +109,15 @@ struct Queue {
         last->flag = TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
         asc_sync_data_barrier(DSB_UB);
         fence<PIPE_S, PIPE_MTE3>(6u);
-        const uint32_t start = committed % sq->depth;
-        const uint32_t first = staged < sq->depth - start ? staged : sq->depth - start;
-        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr + uint64_t{start} * kWqeBytes),
-            scratch, 1, first * kWqeBytes, static_cast<asc_store_l2_cache_mode>(12),
-            first * kWqeBytes, first * kWqeBytes);
-        if (first != staged) {
-            const uint32_t bytes = (staged - first) * kWqeBytes;
-            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr), scratch + first * kWqeBytes,
-                1, bytes, static_cast<asc_store_l2_cache_mode>(12), bytes, bytes);
-        }
+        emit_sq_mte3(scratch, staged);
         fence<PIPE_MTE3, PIPE_S>(6u);
         asc_sync_data_barrier(DSB_DDR);
         TileXR::UDMADeviceQueueState mem;
-        mem.Store(sq->headAddr, head);
-        mem.Store(sq->wqeCntAddr, ++posted_cq);
-        TileXR::UDMARingDoorbell(head, sq);
+        // Batch 1 (O3): ring hardware doorbell first so the NIC starts fetching
+        // WQEs while software persistence counters drain.
+        mem.Store(sq_db_addr, head);
+        mem.Store(sq_head_addr, head);
+        mem.Store(sq_wqe_cnt_addr, ++posted_cq);
         committed = head;
         last_cqe_head = head;
         staged = 0;
@@ -125,16 +137,18 @@ struct Queue {
 
     // Stage an externally built UB WQE slice into GM SQ at explicit logical SQ
     // position `sq_pos` via PIPE_MTE3 (enables multi-block zero-copy staging).
-    __aicore__ void stage_external_mte3_at(__ubuf__ uint8_t* buf, uint32_t rows, uint32_t sq_pos) {
+    __aicore__ void stage_external_mte3_at(__ubuf__ uint8_t* buf, uint32_t rows, uint32_t sq_pos) const {
         if (!rows || error) return;
-        const uint32_t start = sq_pos % sq->depth;
-        const uint32_t first = rows < sq->depth - start ? rows : sq->depth - start;
-        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr + uint64_t{start} * kWqeBytes),
+        constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+        static_assert((kSqDepth & (kSqDepth - 1u)) == 0u);
+        const uint32_t start = sq_pos & (kSqDepth - 1u);
+        const uint32_t first = rows < kSqDepth - start ? rows : kSqDepth - start;
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq_buf_addr + uint64_t{start} * kWqeBytes),
             buf, 1, first * kWqeBytes, static_cast<asc_store_l2_cache_mode>(12),
             first * kWqeBytes, first * kWqeBytes);
         if (first != rows) {
             const uint32_t bytes = (rows - first) * kWqeBytes;
-            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr), buf + first * kWqeBytes,
+            asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq_buf_addr), buf + first * kWqeBytes,
                 1, bytes, static_cast<asc_store_l2_cache_mode>(12), bytes, bytes);
         }
     }
@@ -158,11 +172,41 @@ struct Queue {
         issued += rows;
         if (emit_cqe) ++posted_cq;
         TileXR::UDMADeviceQueueState mem;
-        mem.Store(sq->headAddr, head);
-        mem.Store(sq->wqeCntAddr, posted_cq);
-        TileXR::UDMARingDoorbell(head, sq);
+        mem.Store(sq_db_addr, head);
+        mem.Store(sq_head_addr, head);
+        mem.Store(sq_wqe_cnt_addr, posted_cq);
         committed = head;
         if (emit_cqe) last_cqe_head = head;
+    }
+
+    // Batch 1 (O2+O3): Ring both hardware doorbells back-to-back before
+    // persisting software head/wqeCnt scalars.
+    __aicore__ static void ring_staged_pair(
+        Queue& a, uint32_t rows_a, bool cqe_a,
+        Queue& b, uint32_t rows_b, bool cqe_b
+    ) {
+        const bool do_a = rows_a != 0u && !a.error;
+        const bool do_b = rows_b != 0u && !b.error;
+        if (!do_a && !do_b) return;
+        if (!do_b) { a.ring_staged_external(rows_a, cqe_a); return; }
+        if (!do_a) { b.ring_staged_external(rows_b, cqe_b); return; }
+        a.head += rows_a;
+        a.issued += rows_a;
+        if (cqe_a) ++a.posted_cq;
+        b.head += rows_b;
+        b.issued += rows_b;
+        if (cqe_b) ++b.posted_cq;
+        TileXR::UDMADeviceQueueState mem;
+        mem.Store(a.sq_db_addr, a.head);
+        mem.Store(b.sq_db_addr, b.head);
+        mem.Store(a.sq_head_addr, a.head);
+        mem.Store(a.sq_wqe_cnt_addr, a.posted_cq);
+        mem.Store(b.sq_head_addr, b.head);
+        mem.Store(b.sq_wqe_cnt_addr, b.posted_cq);
+        a.committed = a.head;
+        b.committed = b.head;
+        if (cqe_a) a.last_cqe_head = a.head;
+        if (cqe_b) b.last_cqe_head = b.head;
     }
 
     // Stage a single hardware-validated fencing NOP CQE (0x2D, matching Dispatch
@@ -183,8 +227,8 @@ struct Queue {
         sqe->owner = ((head & TileXR::TILEXR_UDMA_SQ_BB_COUNT) == 0u) ? 1u : 0u;
         asc_sync_data_barrier(DSB_UB);
         fence<PIPE_S, PIPE_MTE3>(6u);
-        const uint32_t start = committed % sq->depth;
-        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq->bufAddr + uint64_t{start} * kWqeBytes),
+        const uint32_t start = committed & (TileXR::TILEXR_UDMA_SQ_BB_COUNT - 1u);
+        asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(sq_buf_addr + uint64_t{start} * kWqeBytes),
             scratch, 1, kWqeBytes, static_cast<asc_store_l2_cache_mode>(12), kWqeBytes, kWqeBytes);
         return true;
     }
@@ -239,21 +283,20 @@ struct Queue {
         TileXR::UDMAClearWqeScratch(wqe, kWqeBytes);
         if (!fill_header(desc, wqe, dst, head)) return false;
         TileXR::UDMAFillSgeCtx(reinterpret_cast<__ubuf__ TileXR::UDMASgeCtx*>(wqe + sizeof(TileXR::UDMASqeCtx)),
-            bytes, reinterpret_cast<__gm__ uint8_t*>(src), sq->localTokenId);
+            bytes, reinterpret_cast<__gm__ uint8_t*>(src), sq_local_token);
         return submit(sequence);
     }
 
     __aicore__ bool cache_header(__gm__ const CommChannelDesc& desc, __ubuf__ CachedPeer* peer) {
         if (error || !bind(desc)) return false;
-        peer->local_token = sq->localTokenId;
+        peer->local_token = sq_local_token;
         return fill_header(desc, reinterpret_cast<__ubuf__ uint8_t*>(peer->header), peer->return_base, 0u);
     }
 
     // Shared by V8 initialization and the standalone I5 setup kernel. Only
     // setup exports the row to GM, including the unused self and MTE bytes.
-    // Under kFlagCombineFullmesh7x1, cross-node peers determine the primary
-    // CLOS domain so a FullMesh peer at k == 0 (when self_rank in [1..7])
-    // binds to mesh_out instead of data.
+    // Match host validation by worker ownership. A single node has no remote
+    // peer from which to infer the CLOS domain, and peer 0 can be a mesh peer.
     template <class Channels>
     __aicore__ bool build_peers(const RunConfig& run, const Channels& channels,
                                 __ubuf__ CachedPeer* cache, uint32_t* binding = nullptr,
@@ -272,19 +315,6 @@ struct Queue {
         const bool use_fullmesh = is_combine_fullmesh(run);
         const uint32_t self_rank = run.shape.rank;
         const uint32_t self_node = self_rank >> 3u;
-        uint32_t primary_domain = 0u;
-        bool has_primary_domain = false;
-        if (use_fullmesh) {
-            for (uint32_t k = 0; k < run.shape.num_ranks; ++k) {
-                if (k == self_rank || (k >> 3u) == self_node) continue;
-                const auto* c = channels.get(k, false);
-                if (c && c->peer_rank == k && !is_mte(c->backend)) {
-                    primary_domain = c->domain_id;
-                    has_primary_domain = true;
-                    break;
-                }
-            }
-        }
         for (uint32_t k = 0; k < run.shape.num_ranks; ++k) {
             if (k == self_rank) continue;
             const auto* c = channels.get(k, false);
@@ -297,7 +327,7 @@ struct Queue {
             bool ctrl_ok = remote_address(*c, true, 0, ctrl_bytes, ctrl_base);
             const bool same_node = (k >> 3u) == self_node;
             const bool is_mesh_chan = use_fullmesh && same_node && !is_mte(c->backend) &&
-                has_primary_domain && c->domain_id != primary_domain;
+                c->owner_worker_id == fullmesh_owner_for_peer(self_rank, k);
             if (!is_mte(c->backend)) {
                 if (!registered_source(*c, z, run.regions.z.bytes)) return false;
                 if (is_mesh_chan) {
@@ -369,16 +399,16 @@ struct Queue {
     __aicore__ bool poll_one() {
         if (!can_poll()) return false;
         auto* entry = reinterpret_cast<__gm__ TileXR::UDMACqeCtx*>(
-            cq->bufAddr + uint64_t{1u << cq->baseBkShift} * (cq_tail % cq->depth));
+            cq_buf_addr + uint64_t{1u << cq_entry_shift} * (cq_tail % cq_depth));
         TileXR::UDMACleanCacheLines(reinterpret_cast<__gm__ uint8_t*>(entry), sizeof(*entry));
-        const bool previous_owner = ((cq_tail / cq->depth) & 1u) != 0u;
+        const bool previous_owner = ((cq_tail / cq_depth) & 1u) != 0u;
         if ((entry->owner != 0u) == previous_owner) return false;
         if (entry->status || entry->substatus) {
             error = (static_cast<uint32_t>(entry->status) << 8) | entry->substatus;
             return false;
         }
         uint32_t delta = 0;
-        if (!completion_span(tail, committed, entry->entryIdx, sq->depth, delta) || posted_cq == cq_tail) {
+        if (!completion_span(tail, committed, entry->entryIdx, sq_depth, delta) || posted_cq == cq_tail) {
             error = TileXR::TILEXR_UDMA_STATUS_INVALID; return false;
         }
         tail += delta;
@@ -387,7 +417,10 @@ struct Queue {
         return true;
     }
     __aicore__ void commit_poll() {
-        TileXR::UDMAPollCQUpdateInfo(cq_tail, tail, cq, sq);
+        TileXR::UDMADeviceQueueState mem;
+        mem.Store(cq_tail_addr, cq_tail);
+        mem.Store(sq_tail_addr, tail);
+        mem.Store(cq_db_addr, static_cast<uint32_t>(cq_tail & 0xFFFFFFu));
         asc_sync_data_barrier(DSB_DDR);
     }
     __aicore__ bool drained() const { return !error && !staged && tail == head; }

@@ -246,7 +246,9 @@ public:
         const uint64_t t0 = trace_.now();
         asc_sync_wait(PIPE_FIX, PIPE_S, pending_fix_.evt);
         asc_sync_data_barrier(DSB_DDR);
-        asc_store_dev(pending_fix_.sig_ptr, pending_fix_.value);
+        if (pending_fix_.sig_ptr != nullptr) {
+            asc_store_dev(pending_fix_.sig_ptr, pending_fix_.value);
+        }
         if (pending_fix_.done_sig != nullptr) {
             if (pending_fix_.done_val != 0u) {
                 // Atomic-free SPSC retirement store (bit 25 / bit 27): line 234 DSB_DDR already
@@ -364,6 +366,14 @@ public:
         const __gm__ int16_t* x_sf_base = nullptr;
         uint32_t x_row_stride = 0u;
         uint32_t x_sf_stride = 0u;
+        const bool tail_shared_g2 = ((cfg.w_pace_flags & 1024u) != 0u);
+        uint32_t act_s = task.slot;
+        if (__builtin_expect(cfg.act_ring_slots != 0u, 0)) {
+            const uint32_t early_sh_cnt = compute_early_shared_blocks(
+                cfg.shape.num_shared_experts, cfg.shape.num_tokens, cfg.shape.num_block_slots);
+            act_s = megamoe_act_ring_slot(
+                task.b, task.slot, cfg.act_ring_slots, early_sh_cnt, tail_shared_g2);
+        }
         if (is_linear1) {
             if (is_shared) {
                 // MM-012: Shared GMM1 reads read-only Run.input_x / input_x_sf zero-copy
@@ -382,9 +392,9 @@ public:
         } else {
             // MM-003: X2 & SF2 always use physical stride Jmax even for routed blocks
             x_base = region_ptr<const uint8_t>(cfg.workspace_base, cfg.regions.x2,
-                                               x2_byte_offset(task.slot, 0u, 0u, 0u, Jmax));
+                                               x2_byte_offset(act_s, 0u, 0u, 0u, Jmax));
             x_sf_base = region_ptr<const int16_t>(cfg.workspace_base, cfg.regions.sf2,
-                                                  sf2_byte_offset(task.slot, 0u, 0u, 0u, Jmax));
+                                                  sf2_byte_offset(act_s, 0u, 0u, 0u, Jmax));
             x_row_stride = Jmax;
             x_sf_stride = kBlockM;  // Major::MN: [Jmax/64, 128] of int16_t
         }
@@ -430,10 +440,14 @@ public:
         if (is_linear1) {
             out_dst = region_ptr<bfloat16_t>(
                 cfg.workspace_base, cfg.regions.gu,
-                gu_elem_offset(task.slot, task.n_tile, 0u, 0u, Amax) * sizeof(bfloat16_t));
+                gu_elem_offset(act_s, task.n_tile, 0u, 0u, Amax) * sizeof(bfloat16_t));
             out_stride_elems = kBlockN;
-            ready_sig = signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
-                                   gu_ready_flat_idx(task.slot, task.n_tile, Amax));
+            // Unified 1-AIV W+S+G scheduler enqueues SwiGLU slices directly upon observing g_done_seq,
+            // eliminating all internal GUReady GM stores.
+            ready_sig = unified_wsg_eligible(cfg)
+                            ? nullptr
+                            : signal_ptr(cfg.workspace_base, cfg.regions.gu_ready,
+                                         gu_ready_flat_idx(task.slot, task.n_tile, Amax));
         } else if (direct_shared_atomic_y) {
             out_dst = reinterpret_cast<__gm__ bfloat16_t*>(static_cast<uintptr_t>(cfg.output_y)) +
                       static_cast<uint64_t>(task.first) * H + static_cast<uint64_t>(task.n_tile) * kBlockN;
@@ -453,10 +467,13 @@ public:
         // NOTALLOC_DROP, because W1Pool/W2Pool are written by AIV MTE3 into dirty L2 lines and a
         // faster last-dispatched sibling block (e.g., tail valid=3) can overtake a concurrent 128-row
         // block of the same expert.
+        // In the block protocol Combine consumes the ring after all Fixpipe
+        // completions. Keep per-tile ZReady for every other consumer.
+        if (!is_linear1 && uses_ready_ring(cfg)) ready_sig = nullptr;
         const bool auto_l2 = (cfg.reserved & kGmmOptAutoL2Cache) != 0u;
         const bool keep_z_fv = (cfg.reserved & kGmmOptAutoL2KeepZ) != 0u;
         const bool is_last_reader =
-            (!is_shared) &&
+            ((!is_shared) || tail_shared_g2) &&
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsLastWeightReader)) != 0u);
         const bool is_cross_steal =
             ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kIsCrossDomainSteal)) != 0u);
@@ -494,10 +511,16 @@ public:
         const uint64_t tile_t0 = trace_.now();
         bool aborted_mid_tile = false;
         // Early mid-tile Opt-4 flush: after issuing 4 K-blocks for GMM1 (~10 us MMA queued)
-        // or 3 K-blocks for GMM2 (~6 us MMA queued), the previous tile's ~3 us PIPE_FIX has
-        // completely drained. Publishing GUReady/ZReady + done_tiles here preserves 100% FixSync
-        // overlap (minimal FixSync wait) while waking SwiGLU and WFree ~15 us earlier than is_last_k.
-        const uint32_t early_flush_k = is_linear1 ? (3u * kBlockK) : (2u * kBlockK);
+        // or 3 K-blocks for GMM2 (~2.7-3.5 us MMA queued), the previous tile's ~2.5 us
+        // PIPE_FIX has completely drained. Batch 3 (O5-tuned): when the deferred tile is
+        // GMM2, flush at 2*kBlockK (3 K-blocks, 100% FixSync overlap on both M128 & M256,
+        // still 1 K-block earlier on GMM2->GMM1 transitions while Routed->Shared boundary
+        // is flushed immediately by kFlagGmmTailFlushOnShared).
+        const uint32_t gmm2_flush_k = (num_k > 2u * kBlockK) ? (2u * kBlockK) : 0u;
+        const uint32_t early_flush_k =
+            (pending_fix_.active && !pending_fix_.is_linear1)
+                ? gmm2_flush_k
+                : (is_linear1 ? (3u * kBlockK) : (2u * kBlockK));
         // JIT SPSC prefetch trigger (~4.5 us before tile end, strictly >= early_flush_k):
         //   - GMM1 (H=5120 -> 20 K-blocks): k_idx = 16*256 (3 K-blocks left to issue)
         //   - GMM2 (I=2304 ->  9 K-blocks): k_idx =  5*256 (3 K-blocks left to issue)
@@ -511,6 +534,17 @@ public:
         const bool has_m1 = (valid_m > 128u);
         const uint32_t valid_m1 = has_m1 ? (valid_m - 128u) : 0u;
         const uint32_t am1 = has_m1 ? aligned(valid_m1, FRAC_MN) : 0u;
+
+        // Unified W+S+G scheduler (kAllActReady) or w_pace_flags bit 5 (block_act_done)
+        // only stages GMM2 once all SwiGLU slices of the block retired, replacing per-K ActReady
+        // GM loads + mid-K DSB_DDRs with 1 DSB_DDR.
+        const bool skip_act_ready_poll =
+            (!is_linear1) &&
+            (((task.flags & static_cast<uint32_t>(GmmTaskFlags::kAllActReady)) != 0u) ||
+             ((cfg.w_pace_flags & 32u) != 0u));
+        if (skip_act_ready_poll) {
+            asc_sync_data_barrier(DSB_DDR);
+        }
 
         // Deterministic ascending K-block loop
         for (uint32_t k_idx = 0u; k_idx < num_k; k_idx += kBlockK) {
@@ -555,7 +589,7 @@ public:
             }
 
             // 2. For GMM2, wait on all SwiGLU ActReady slices covering this k_block / SF chunk
-            if (!is_linear1) {
+            if (!is_linear1 && !skip_act_ready_poll) {
                 constexpr uint32_t kActsPerK = (kBlockK >= (kBlockN / 2u)) ? (kBlockK / (kBlockN / 2u)) : 1u;
                 const uint32_t num_a_cur = is_shared ? A_shared : A_routed;
                 const uint32_t sf_k_blocks = load_sf_chunk ? (num_chunk_pairs / kSFPairsPerKBlock) : 1u;
@@ -925,7 +959,13 @@ public:
             pending_fix_.evt = fev;
         } else {
             const uint64_t ft0 = trace_.now();
-            release_signal_after_fix(ready_sig, task.gen, static_cast<uint32_t>(fev));
+            if (ready_sig != nullptr) {
+                release_signal_after_fix(ready_sig, task.gen, static_cast<uint32_t>(fev));
+            } else {
+                asc_sync_notify(PIPE_FIX, PIPE_S, fev);
+                asc_sync_wait(PIPE_FIX, PIPE_S, fev);
+                asc_sync_data_barrier(DSB_DDR);
+            }
             trace_.record(ft0, trace_.now(), GmmTraceKind::kFixSync,
                           task.slot, task.n_tile, task.expert);
         }

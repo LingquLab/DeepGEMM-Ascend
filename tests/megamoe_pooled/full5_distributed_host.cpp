@@ -13,6 +13,7 @@
 #include "combine_clock.hpp"
 #include "combine_distributed.hpp"
 #include "full5_profile_report.hpp"
+#include "full5_qp_plan.hpp"
 #include "swiglu_ref.hpp"
 
 #include <deep_gemm/comm/tilexr_channel.hpp>
@@ -58,7 +59,7 @@ using namespace deep_gemm::megamoe_pooled::test_ref;
 
 namespace {
 
-constexpr uint32_t kSharedQps = 32u;
+using pooled_full5::kSharedQps;
 constexpr uint64_t kPayloadOffset = TileXR::TILEXR_FLAG_BUFF_BYTES;  // 4 MiB
 constexpr uint64_t kColdL2FlushBytes = 256ull * 1024ull * 1024ull;
 
@@ -156,7 +157,7 @@ struct Full5Options {
     std::string route = "balanced";            // balanced | empty-last
     std::string intra_node = "auto";           // auto | mte | urma
     std::string combine_intra = "";            // "" (auto: clos if force_urma else mte) | mte | clos | mesh
-    std::string qp_ports = "auto";             // auto (6+2 on world>=32) | six (all 32 six-port)
+    std::string qp_ports = "auto";             // auto | mixed (6+2) | six (all 32 six-port)
     std::string batch_metadata = "auto";       // auto | 0 | 1
     std::string shared_emit = "swiglu";        // swiglu | dispatch
     std::string send_order = "flat";           // flat | out_fm_first | in_first (split32; flat avoids Ring3 2-phase stall)
@@ -173,6 +174,7 @@ struct Full5Options {
     uint32_t combine_reduce_safe = 1u;         // 1: Combine Reduce safe fallback to 4B probe + finer tail chunking (bit 29)
     uint32_t combine_fast_send = 1u;           // 1: Combine Send g_done_bitmap tight wait + single-block scalar WQE patch (bit 30)
     uint32_t combine_fast_finish = 1u;         // 1: Combine S0 SIMT block_free + lean finish + final-block Routed GMM2 flush (bit 31)
+    uint32_t combine_ready_ring = 1u;          // 1: Batch 2/3 (O6b) unidirectional 1-word 64-bit c_ready_ring (flags_ext bit 0)
 
     uint32_t nnodes = 1u;
     uint32_t node_rank = 0u;
@@ -210,6 +212,11 @@ struct Full5Options {
     uint32_t w_rotate_fast_e0 = 0u;   // 1=all W AIVs expand task 0 (W1[0]) before rotating
     uint32_t w_rotate_strict = 0u;    // 1=drain_writes + publish before baton handoff
     uint32_t w_rotate_backoff = 0u;   // 0=64, 1=256, 2=512, 3=1024 poll backoff cycles
+    uint32_t wsg_unified = 0u;        // 1=enable unified 1-AIV SIMT W+S+G scheduler (kWsgPaceFlagUnifiedSched)
+    uint32_t w_pace_cyc = 0u;         // Pool W K32 pacing period in cycles (1 GHz; 0=unthrottled, ~585=14 GB/s)
+    uint32_t s_pace_cyc = 0u;         // Pool S GU-tile pacing period in cycles (1 GHz; 0=unthrottled)
+    uint32_t w_pace_flags = 0u;       // bitmask: 1=fastE0, 16=flat_dom_w, 32=s_atomic_act, 64=spsc_d4_safedrop_earlyshut
+    uint32_t act_ring_slots = 0u;     // 0=full B slots; >0=compact activation ring mod act_ring_slots
     uint32_t timeout = 300u;
     bool fp32 = false;
     bool rms = false;
@@ -271,7 +278,8 @@ struct Full5Options {
                 "--combine-intra must be mte, clos, or mesh");
         require(combine_intra != "mesh" || fused_dc32(),
                 "--combine-intra mesh requires --split32 1");
-        require(qp_ports == "auto" || qp_ports == "six", "--qp-ports must be auto or six");
+        require(qp_ports == "auto" || qp_ports == "mixed" || qp_ports == "six",
+                "--qp-ports must be auto, mixed or six");
         require(batch_metadata == "auto" || batch_metadata == "0" || batch_metadata == "1",
                 "--batch-metadata must be auto, 0, or 1");
         require(shared_emit == "swiglu" || shared_emit == "dispatch",
@@ -291,7 +299,8 @@ struct Full5Options {
         require(effective_tmax() >= tokens && effective_tmax() > 0u, "--tmax must be >= --tokens and > 0");
         require(ng >= 1u && ng <= p::kMaxAICores, "--ng must be in [1, 32]");
         if (fused_dc32()) {
-            require(world() == d::kSplit32Ranks, "--split32 fused D+C requires world=64");
+            require(local_ranks == 8u, "Split32 requires 8 ranks per node");
+            require(d::is_split32_supported_ranks(world()), "--split32 fused D+C requires 1..8 complete 8-rank nodes");
             require(nd == p::kFusedDispatchCombinePoolSize && nc == 0u,
                     "--split32 fused D+C requires nd=32 and nc=0 (Combine runs on last 32 AIVs after Dispatch)");
             require(nw >= 1u && ns >= 1u && nw + ns <= 32u && nw + nd + ns <= p::kMaxAIVCores,
@@ -310,7 +319,8 @@ struct Full5Options {
                     "nd + c_send + 2 exceeds 32 shared TileXR QPs (e.g. default 16 + 8 + 2 = 26 <= 32)");
         }
         require(iterations >= 1u && warmup < iterations, "require 0 <= warmup < iterations");
-        require(verify <= 1u && clock_align <= 1u && cold_l2 <= 1u && profile <= 1u,
+        require(verify <= 1u && clock_align <= 1u && cold_l2 <= 1u && profile <= 1u &&
+                combine_ready_ring <= 1u,
                 "boolean flags must be 0 or 1");
         require(w_rotate == 0u || w_rotate == 4u || w_rotate == 8u,
                 "--w-rotate must be 0, 4, or 8");
@@ -320,6 +330,21 @@ struct Full5Options {
                 "--w-rotate-fast-e0 and --w-rotate-strict must be 0 or 1");
         require(w_rotate_backoff <= 3u,
                 "--w-rotate-backoff must be in [0, 3]");
+        require(wsg_unified <= 1u,
+                "--wsg-unified must be 0 or 1");
+        if (w_pace_flags & p::kWsgPaceFlagGmm2Fifo) {
+            // A retained block can pin the next slot needed by Dispatch
+            // before DEnd. For the launcher's balanced routes, each source
+            // sends at most ceil(T * topk / E) rows to any one expert.
+            const uint64_t experts = world() * local_experts;
+            const uint64_t rows = world() * ((uint64_t{tokens} * topk + experts - 1u) / experts);
+            const uint64_t needed = local_experts * ((rows + p::kBlockM - 1u) / p::kBlockM) +
+                (shared ? d::ceil_div_u32(tokens, p::kBlockM) : 0u);
+            require(effective_block_slots() >= needed && !act_ring_slots,
+                    "GMM2 FIFO requires full activation storage and enough block slots to avoid reuse before DEnd");
+        }
+        require(!(act_ring_slots > 0u && p::wpool_ring_slots(gmm_opt & ~3u) != 0u),
+                "--act-ring-slots cannot be combined with WPool Ring2/3 under interleaved distributed Dispatch");
         require(clock_align_lead_us >= 1000u && clock_align_lead_us <= 9000000u,
                 "--clock-align-lead-us must be in [1000, 9000000]");
         require(timeout >= 1u && timeout <= UINT32_MAX / 1000u, "invalid --timeout");
@@ -357,6 +382,7 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--combine-reduce-safe") o.combine_reduce_safe = parse_u32(v);
         else if (k == "--combine-fast-send") o.combine_fast_send = parse_u32(v);
         else if (k == "--combine-fast-finish") o.combine_fast_finish = parse_u32(v);
+        else if (k == "--combine-ready-ring") o.combine_ready_ring = parse_u32(v);
         else if (k == "--clock-align-mode") o.clock_align_mode = v;
         else if (k == "--nnodes") o.nnodes = parse_u32(v);
         else if (k == "--node-rank") o.node_rank = parse_u32(v);
@@ -391,6 +417,11 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--w-rotate-fast-e0") o.w_rotate_fast_e0 = parse_u32(v);
         else if (k == "--w-rotate-strict") o.w_rotate_strict = parse_u32(v);
         else if (k == "--w-rotate-backoff") o.w_rotate_backoff = parse_u32(v);
+        else if (k == "--wsg-unified") o.wsg_unified = parse_u32(v);
+        else if (k == "--w-pace-cyc") o.w_pace_cyc = parse_u32(v);
+        else if (k == "--s-pace-cyc") o.s_pace_cyc = parse_u32(v);
+        else if (k == "--w-pace-flags") o.w_pace_flags = parse_u32(v);
+        else if (k == "--act-ring-slots") o.act_ring_slots = parse_u32(v);
         else if (k == "--timeout") o.timeout = parse_u32(v);
         else throw std::runtime_error("unknown option: " + k);
     }
@@ -998,11 +1029,9 @@ struct Runtime {
         const std::string endpoint = o.master_addr + ":" + std::to_string(o.master_port);
         const bool fused = o.fused_dc32();
         const uint32_t c_send = fused ? p::kFusedCombineSendWorkers : c::groups(o.nc).send;
-        const bool mixed_ports = (o.qp_ports == "auto") && (o.world() >= 32u);
-        const uint32_t d_two = fused ? 8u : (mixed_ports ? (o.nd / 4u) : 0u);
-        const uint32_t c_two = fused ? 0u : (mixed_ports ? (c_send / 4u) : 0u);
-        const uint32_t two_port_qps = fused ? 8u : (d_two + c_two);
-        const uint32_t six_port_qps = kSharedQps - two_port_qps;
+        const auto plan = pooled_full5::qp_plan(o.qp_ports, fused, o.nnodes, o.nd, c_send);
+        const uint32_t six_port_qps = plan.six_port_qps;
+        const uint32_t two_port_qps = plan.two_port_qps;
         const std::string shared_qp_count_str = std::to_string(kSharedQps);
         const std::string six_port_qp_count_str = std::to_string(six_port_qps);
         for (const auto& kv : std::array<std::pair<const char*, const char*>, 8>{{
@@ -1035,7 +1064,7 @@ struct Runtime {
                 std::printf(
                     "[TILEXR-PORTS] mode=%s world=%u N_D=%u C_send=%u six_port_qps=%u two_port_qps=%u d_split=%u:%u c_split=%u:%u\n",
                     o.qp_ports.c_str(), o.world(), o.nd, c_send, actual_six, actual_two,
-                    o.nd - d_two, d_two, c_send - c_two, c_two);
+                    plan.d_six, plan.d_two, plan.c_six, plan.c_two);
                 std::fflush(stdout);
             }
         }
@@ -1198,6 +1227,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     const uint32_t N_D = o.nd;
     const bool fused = o.fused_dc32();
     const uint32_t senders = fused ? p::kFusedCombineSendWorkers : c::groups(o.nc).send;
+    const auto plan = pooled_full5::qp_plan(o.qp_ports, fused, o.nnodes, N_D, senders);
 
     const TileXR::TileXRUDMARegistry* registry = nullptr;
     tilexr_check(TileXRGetUDMARegistryHost(rt.comm, &registry), "TileXRGetUDMARegistryHost");
@@ -1280,7 +1310,10 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         } else if (o.batch_metadata == "auto") {
             // Dispatch batch_metadata requires MTE or (Fast-WQE + UrmaPeerMemMeta + MTE abort)
             // and L <= kFastWqeMaxLocalExperts.
-            enable_batch_meta = (world > 1u) && (world <= d::kArrivalRanks) &&
+            // Use the same protocol on all ranks. With an empty source
+            // batch arrival can wait for metadata that never arrives.
+            enable_batch_meta = o.tokens > 0u && o.route != "empty-last" &&
+                                (world > 1u) && (world <= d::kArrivalRanks) &&
                                 (o.local_experts <= d::kFastWqeMaxLocalExperts) &&
                                 (!any_urma_dispatch || all_peers_mapped);
         }
@@ -1377,7 +1410,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
 
     const uint64_t local_ws_base = reinterpret_cast<uintptr_t>(local_reg.base) + kPayloadOffset;
     if (fused) {
-        // Fused 32-core Dispatch+Combine (64P):
+        // Fused 32-core Dispatch+Combine (mixed layout below, six keeps the same D indices):
         //   1) descs[0..30]: 31 indexed Split32 Dispatch SQs (16 six-port + 8 two-port + 7 FullMesh)
         //      w=0..7 : sq0=6p CLOS [0..3, 8..11], sq1=2p CLOS [28..31, 24..27]
         //      w=8..14: sq0=6p CLOS [4..7, 12..14], sq1=FullMesh [0..6]
@@ -1387,7 +1420,8 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         //      --qp-ports six) + Combine S0 Abort (QP 16, six-port, disjoint from all Send QPs).
         std::vector<d::DispatchTileXRPeerCacheEntry> h_sq_cache(
             static_cast<size_t>(d::kSplit32NumSqs) * d::kSplit32Ranks, d::DispatchTileXRPeerCacheEntry{});
-        const uint32_t rep_clos_peer = (rank + o.local_ranks) % world;
+        // On one node CLOS SQs are idle, but their descriptors still require a non-self peer.
+        const uint32_t rep_clos_peer = (rank + (world == o.local_ranks ? 1u : o.local_ranks)) % world;
         for (uint32_t idx = 0u; idx < d::kSplit32NumSqs; ++idx) {
             const uint32_t w = idx / d::kSplit32MaxSqsPerTx;
             const uint32_t s = idx % d::kSplit32MaxSqsPerTx;
@@ -1502,8 +1536,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
                     "--combine-intra mesh requires >=15 Combine senders and local_ranks=8");
             run.flags |= p::kFlagCombineFullmesh7x1;
         }
-        const bool c_mixed = (o.qp_ports == "auto");
-        const uint32_t c_six = c_mixed ? (senders - senders / 4u) : senders;
+        const uint32_t c_six = plan.c_six;
         const uint32_t c_abort_qp = 16u;  // six-port, disjoint from [0..15] and [24..27]
         auto combine_fused_qp = [&](uint32_t entry) -> uint32_t {
             const uint32_t slot = (entry + rank) % senders;
@@ -1583,15 +1616,9 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         return descs;
     }
 
-    // Partition the 32 shared QPs into [0..six_port_qps-1] (6-port) and [six_port_qps..31] (2-port),
-    // giving both Pool D and Pool C an independent 3:1 (6-port : 2-port) split on world >= 32 with
-    // per-rank rotation to keep TX/RX balanced and prevent 2-port RX incast.
-    const bool mixed_ports = (o.qp_ports == "auto") && (world >= 32u);
-    const uint32_t d_two = mixed_ports ? (N_D / 4u) : 0u;
-    const uint32_t d_six = N_D - d_two;
-    const uint32_t c_two = mixed_ports ? (senders / 4u) : 0u;
-    const uint32_t c_six = senders - c_two;
-    const uint32_t six_port_qps = kSharedQps - (d_two + c_two);
+    // Independent pools cannot share queues, even across different phases.
+    const uint32_t d_six = plan.d_six, d_two = plan.d_two, c_six = plan.c_six;
+    const uint32_t six_port_qps = plan.six_port_qps;
     const uint32_t d_abort_qp = d_six + c_six;
     const uint32_t c_abort_qp = d_six + c_six + 1u;
     require(c_abort_qp < six_port_qps, "shared QP 6+2 partition overflow");
@@ -2013,13 +2040,21 @@ void execute(Runtime& rt, const Full5Options& o) {
     const uint32_t E = world * o.local_experts;
 
     // Cross-rank launch contract check before interpreting any remote regions.
-    const std::array<uint64_t, 33> contract{
+    const auto contract = std::to_array<uint64_t>({
         o.nnodes, o.local_ranks, o.tokens, Tmax, o.local_experts, o.topk, o.shared, o.hidden,
         o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc, o.verify, o.warmup, o.iterations,
         o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms},
-        uint64_t{o.qp_ports == "six"}, o.split32, o.rank_cq, o.shared_fixpipe_atomic,
+        uint64_t{o.qp_ports == "six"}, uint64_t{o.qp_ports == "mixed"}, o.split32, o.rank_cq, o.shared_fixpipe_atomic,
         o.gmm_tail_flush, o.combine_prebuild, o.combine_ro_noso,
-        o.combine_reduce_safe, o.combine_fast_send, o.combine_fast_finish};
+        o.combine_reduce_safe, o.combine_fast_send, o.combine_fast_finish, o.combine_ready_ring,
+        o.wsg_unified, o.w_pace_cyc, o.s_pace_cyc, o.w_pace_flags, o.act_ring_slots,
+        o.gmm_opt, o.encode_w_rotate_flags(), o.early_w_reduce, o.send_early_reduce,
+        uint64_t{o.shared_emit == "swiglu"}, uint64_t{o.route == "empty-last"},
+        uint64_t{o.send_order == "flat"}, uint64_t{o.send_order == "in_first"},
+        uint64_t{o.intra_node == "auto"}, uint64_t{o.intra_node == "urma"}, uint64_t{o.force_urma},
+        uint64_t{o.effective_combine_intra() == "clos"}, uint64_t{o.effective_combine_intra() == "mesh"},
+        uint64_t{o.batch_metadata == "auto"}, uint64_t{o.batch_metadata == "1"},
+        uint64_t{o.clock_align_mode == "each"}, o.clock_align_lead_us, p::kBlockM, p::kBlockN});
     for (const auto& peer : rt.gather(contract)) {
         require(peer == contract, "rank configuration mismatch across cluster");
     }
@@ -2082,6 +2117,10 @@ void execute(Runtime& rt, const Full5Options& o) {
     if (o.combine_fast_finish != 0u) {
         run.flags |= p::kFlagCombineFastFinish;
     }
+    run.w_pace_period_cyc = o.w_pace_cyc;
+    run.s_pace_period_cyc = o.s_pace_cyc;
+    run.w_pace_flags = o.w_pace_flags | (o.wsg_unified != 0u ? p::kWsgPaceFlagUnifiedSched : 0u);
+    run.act_ring_slots = o.act_ring_slots;
 
     const auto d_priv = d::recommended_dispatch_private_sizes(
         run.shape, false, 0u, 0u, 0u, d::kDefaultPayloadBatchRows, 0u, p::kMaxAIVCores, fused);
@@ -2098,6 +2137,12 @@ void execute(Runtime& rt, const Full5Options& o) {
     priv.c_return_ctrl_bytes = c_priv.c_return_ctrl_bytes;
 
     require(p::build_region_table(run.shape, priv, run.regions), "build_region_table failed");
+    if (o.shared_emit == "swiglu" && o.shared) run.flags |= p::kFlagSwigluEmitEarlyShared;
+    require(p::valid_schedule(run), "unsupported WSG/ActReady/FIFO/activation-ring configuration");
+    if (o.combine_ready_ring && p::uses_one_word_dispatcher(run) &&
+        run.regions.g_private.bytes >= p::kCombineReadyRingMinGPrivateBytes) {
+        run.flags_ext |= p::kFlagExtCombineReadyRing;
+    }
     run.workspace_bytes = run.regions.total_bytes;
 
     const uint64_t ws_aligned = align128(run.workspace_bytes);
@@ -2240,12 +2285,15 @@ void execute(Runtime& rt, const Full5Options& o) {
     if (rank == 0u) {
         std::printf(
             "FULL5_CONFIG world=%u (nnodes=%u x %u) T=%u Tmax=%u E=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
-            "cores=(%uG+%uW+%uD+%uS+%uC) ws_mib=%.1f sym_mib=%.1f flags=0x%x combine_intra=%s fp32=%u rms=%u route=%s\n",
+            "cores=(%uG+%uW+%uD+%uS+%uC) ws_mib=%.1f sym_mib=%.1f flags=0x%x flags_ext=0x%x combine_intra=%s fp32=%u rms=%u route=%s "
+            "tile=%ux%u unified=%u ready_ring=%u pace_flags=0x%x act_slots=%u\n",
             world, o.nnodes, o.local_ranks, o.tokens, Tmax, E, o.local_experts, o.topk, o.shared,
             o.hidden, o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc,
             static_cast<double>(run.workspace_bytes) / (1024.0 * 1024.0),
             static_cast<double>(sym_total_bytes) / (1024.0 * 1024.0),
-            run.flags, o.effective_combine_intra().c_str(), unsigned(o.fp32), unsigned(o.rms), o.route.c_str());
+            run.flags, run.flags_ext, o.effective_combine_intra().c_str(), unsigned(o.fp32), unsigned(o.rms), o.route.c_str(),
+            p::kBlockM, p::kBlockN, unsigned(p::unified_wsg_eligible(run)), unsigned(p::uses_ready_ring(run)),
+            run.w_pace_flags, run.act_ring_slots);
         std::fflush(stdout);
     }
 

@@ -9,6 +9,7 @@
 #include <cstdint>
 
 #include <deep_gemm/megamoe_pooled/sync.hpp>
+#include <deep_gemm/megamoe_pooled/schedule_config.hpp>
 
 #ifndef __CCE__
 #include <cstring>
@@ -293,7 +294,7 @@ inline ValidateStatus validate_run_config_status(
 ) {
     if (cfg.protocol_version != kProtocolVersion) return ValidateStatus::kVersionMismatch;
     if (cfg.epoch == 0u) return ValidateStatus::kInvalidEpoch;
-    if (!validate_shape(cfg.shape)) return ValidateStatus::kInvalidShape;
+    if (!validate_shape(cfg.shape) || !valid_schedule(cfg)) return ValidateStatus::kInvalidShape;
     const bool fused_dc32 = (cfg.flags & kFlagFusedDispatchCombine32) != 0u;
     uint32_t eff_pool_mask = required_pool_mask;
     if (fused_dc32) {

@@ -12,6 +12,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -171,6 +172,8 @@ struct CpuWeightsExpander {
 
 // Real CPU backend for ③ GMM tile executor (matches gmm_kernel.hpp semantics).
 struct CpuGmmTileExecutor {
+    bool fail_last_g2 = false;
+
     template <typename AbortFn>
     void execute(const RunConfig& cfg, const GmmTask& task, GmmDoneRecord& rec, AbortFn&& should_abort) {
         rec.slot = task.slot;
@@ -184,6 +187,20 @@ struct CpuGmmTileExecutor {
         rec.err_observed = 0u;
         const bool is_linear1 = (task.layer == 1u);
         const bool is_shared = (task.kind == static_cast<uint32_t>(BlockKind::kShared));
+        if (fail_last_g2 && !is_linear1 && task.n_tile == 0u) {
+            // The other AICs can retire normally once the last tile is issued.
+            // Inject a fault only after at least one has left the worker loop.
+            auto* hdr = gmm_header_ptr(cfg);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!HostAtomicMemOps::load32(&hdr->aborted_workers.value)) {
+                CHECK(std::chrono::steady_clock::now() < deadline);
+                std::this_thread::yield();
+            }
+            rec.err_code = static_cast<uint32_t>(ErrorCode::kWaitTimeout);
+            rec.err_obj_kind = static_cast<uint32_t>(ObjectKind::kLogicalBlock);
+            rec.err_obj_id = task.b;
+            return;
+        }
         const uint32_t H = cfg.shape.hidden;
         const uint32_t I = cfg.shape.intermediate_hidden;
         const uint32_t Jmax = cfg.shape.j_max();
@@ -214,8 +231,14 @@ struct CpuGmmTileExecutor {
 
         std::vector<float> acc(static_cast<size_t>(task.valid) * kBlockN, 0.0f);
 
+        const bool skip_act_ready =
+            (!is_linear1) &&
+            ((task.flags & static_cast<uint32_t>(GmmTaskFlags::kAllActReady)) != 0u);
+        if (skip_act_ready) {
+            HostAtomicMemOps::barrier_ddr();
+        }
         for (uint32_t k_blk = 0u; k_blk < num_k; ++k_blk) {
-            if (!is_linear1) {
+            if (!is_linear1 && !skip_act_ready) {
                 auto* act_sig = signal_ptr(cfg.workspace_base, cfg.regions.act_ready,
                                            act_ready_flat_idx(task.slot, k_blk, Amax));
                 while (HostAtomicMemOps::load32(act_sig) != task.gen) {
@@ -460,7 +483,7 @@ struct WgsEnv {
         HostAtomicMemOps::store32(signal_ptr(cfg.workspace_base, cfg.regions.d_end, 0u), cfg.epoch);
     }
 
-    void run_wgs_threads(bool inject_abort = false, bool external_disp = false) {
+    void run_wgs_threads(bool inject_abort = false, bool external_disp = false, bool fail_last_g2 = false) {
         const uint32_t nw = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)];
         const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
         const uint32_t ns = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)];
@@ -487,7 +510,7 @@ struct WgsEnv {
         }
         for (uint32_t i = 0u; i < ng; ++i) {
             threads.emplace_back([&, i]() {
-                CpuGmmTileExecutor exec{};
+                CpuGmmTileExecutor exec{fail_last_g2};
                 run_gmm_worker<HostAtomicMemOps>(cfg, i, exec, external_disp);
             });
         }
@@ -767,6 +790,223 @@ void test_ring2_ring3_and_halfdom_locality() {
     std::printf("[PASS] test_wgs_ring2_ring3_and_halfdom_locality (OldRing & bit27+rot8 x Ring2/Ring3 + SwiGLU-HalfA + AutoL2)\n");
 }
 
+void test_late_g2_fault() {
+    for (bool unified : {false, true}) {
+        WgsEnv env;
+        env.init(1u, 0u, 4u, 4u, 1024u, 1024u, 4u, 4u, 8u, 4u);
+        auto& cfg = env.cfg;
+        cfg.reserved = 134217728u;
+        cfg.w_pace_flags = 64u | (unified ? kWsgPaceFlagUnifiedSched : 0u);
+        cfg.flags_ext = kFlagExtCombineReadyRing;
+        env.publish_dispatch_snapshot({{0u, 0u, 0u, 4u, {}}});
+        env.run_wgs_threads(false, true, true);
+        CHECK(gmm_header_ptr(cfg)->aborted_workers.value == 8u);
+        CHECK(error_slot_ptr(cfg.workspace_base, cfg.regions, PoolId::kG)->record.code ==
+              static_cast<uint32_t>(ErrorCode::kWaitTimeout));
+        CHECK(*signal_ptr(cfg.workspace_base, cfg.regions.g_end, 0u) == 0u);
+        CHECK(*signal_ptr(cfg.workspace_base, cfg.regions.g_done, 0u) == 0u);
+        CHECK(*combine_ready_ring_ptr(cfg.workspace_base, cfg.regions) == 0u);
+    }
+    std::puts("[PASS] test_late_g2_fault");
+}
+
+void test_schedule_contract() {
+    WgsEnv env;
+    env.init(6u, 1u, 32u, 32u, 1024u, 1280u, 16u, 8u, 8u, 8u);
+    auto& cfg = env.cfg;
+    cfg.w_pace_flags = kWsgPaceFlagUnifiedSched;
+    cfg.flags_ext |= kFlagExtCombineReadyRing;
+    CHECK(valid_schedule(cfg) && uses_ready_ring(cfg));
+    cfg.shape.num_block_slots = 129u;
+    CHECK(!valid_schedule(cfg) && !uses_ready_ring(cfg));
+    weights::WeightsPlan plan{};
+    weights::load_weights_plan(cfg, plan);
+    CHECK((plan.w_pace_flags & kWsgPaceFlagUnifiedSched) == 0u);
+    cfg.shape.num_block_slots = 16u;
+    cfg.reserved = 134217728u;
+    cfg.flags |= kFlagSwigluEmitEarlyShared;
+    cfg.w_pace_flags = 1024u;
+    cfg.act_ring_slots = 1u;
+    CHECK(!valid_schedule(cfg));
+    cfg.act_ring_slots = 2u;
+    CHECK(valid_schedule(cfg));
+    cfg.reserved |= kGmmOptWPoolRing2;
+    CHECK(!valid_schedule(cfg));
+    cfg.w_pace_flags = kWsgPaceFlagGmm2Fifo;
+    cfg.reserved = 1u << 27;
+    CHECK(!valid_schedule(cfg));
+    cfg.act_ring_slots = 0u;
+    CHECK(valid_schedule(cfg));
+    cfg.shape.num_block_slots = 3u;
+    CHECK(!valid_schedule(cfg));
+
+    ActivationCredits credits{};
+    credits.init(3u);
+    for (uint32_t b = 0u; b < 512u; ++b) {
+        const auto prev = megamoe_act_ring_prev_block(b, 3u, 1u, true);
+        CHECK(credits.available(prev, 3u, 1u, true));
+        CHECK(!credits.available(b, 3u, 1u, true));
+        credits.release(b, 3u, 1u, true);
+        if (prev != kNone) CHECK(!credits.available(prev, 3u, 1u, true));
+    }
+    GmmTask task{};
+    task.first = 65536u;
+    task.layer = 2u;
+    GmmTask decoded{};
+    unpack_spsc_1w_u64(pack_spsc_1w_u64(task, 1u), 16u, decoded);
+    CHECK(decoded.first == task.first && decoded.flags == 0u);
+    std::puts("[PASS] test_schedule_contract");
+}
+
+void test_unified_wsg_simt_scheduler() {
+    const uint32_t H = 1024u, I = 1280u, L = 6u, F = 1u;  // A_routed = 5 (odd -> 3:2 / 2:3 alt split)
+    const struct {
+        uint32_t ring_bit;
+        uint32_t w_flags;
+        uint32_t w_pace_flags;
+        bool unified;
+    } cases[] = {
+        {0u, weights::kFlagWeightsRotateEnable | weights::kFlagWeightsRotateActive8 |
+                 (2u << weights::kFlagWeightsRotateGranShift), 0u, true},
+        {kGmmOptWPoolRing2, weights::kFlagWeightsRotateEnable | weights::kFlagWeightsRotateActive8 |
+                                (2u << weights::kFlagWeightsRotateGranShift), 0u, true},
+        {kGmmOptWPoolRing3, weights::kFlagWeightsRotateEnable | weights::kFlagWeightsRotateActive8 |
+                                (2u << weights::kFlagWeightsRotateGranShift), 0u, true},
+        {kGmmOptWPoolRing3, weights::kFlagWeightsRotateEnable |
+                                (3u << weights::kFlagWeightsRotateGranShift), 0u, true},
+        // Unified v10: 1D flat Die-local strips + DynRing + fastE0 + depth=4 + per-n_tile SafeWDrop + ImmS
+        {kGmmOptWPoolRing3, 0u, 1u | 16u | 32u | 64u, true},
+        // Non-unified SPSC-1W + run_weights_worker_flat_dom (bit 4 + bit 6 + bit 8 SIMT poll, single dispatcher)
+        {kGmmOptWPoolRing3, 0u, 1u | 16u | 64u | 256u, false},
+        // Non-unified SPSC-1W Scheme B (kFlagSwigluEmitEarlyShared) + flat_dom + depth=4 + TailSharedG2 + SharedSteal + SIMT push
+        {kGmmOptWPoolRing3, kFlagSwigluEmitEarlyShared, 1u | 16u | 64u | 256u | 1024u | 2048u | 4096u, false},
+        // Only three G2s can become ready before W2[3] reuses W2[0].
+        // Even with FIFO holding all three, W1[4..5] must still make progress.
+        {kGmmOptWPoolRing3, weights::kFlagWeightsRotateEnable, kWsgPaceFlagGmm2Fifo, false},
+        {kGmmOptWPoolRing3, 0u, kWsgPaceFlagGmm2Fifo | 16u | 64u, false},
+        {kGmmOptWPoolRing3, 0u, kWsgPaceFlagGmm2Fifo, true},
+        {kGmmOptWPoolRing2, 0u, kWsgPaceFlagGmm2Fifo | 16u | 64u, true},
+    };
+    for (const auto& c : cases) {
+        WgsEnv env;
+        env.init(L, F, 4u, 32u, H, I, 16u, 8u, 8u, 8u, 19u, 7.0f);
+        for (uint32_t i = 0u; i < kMaxAIVCores; ++i) {
+            env.cfg.pool_map.aiv_pool[i] = kNone;
+            env.cfg.pool_map.aiv_local_id[i] = kNone;
+        }
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            env.cfg.pool_map.aiv_pool[2u * k] = static_cast<uint32_t>(PoolId::kW);
+            env.cfg.pool_map.aiv_local_id[2u * k] = k;
+            env.cfg.pool_map.aiv_pool[32u + 2u * k] = static_cast<uint32_t>(PoolId::kW);
+            env.cfg.pool_map.aiv_local_id[32u + 2u * k] = 4u + k;
+            env.cfg.pool_map.aiv_pool[2u * k + 1u] = static_cast<uint32_t>(PoolId::kS);
+            env.cfg.pool_map.aiv_local_id[2u * k + 1u] = k;
+            env.cfg.pool_map.aiv_pool[32u + 2u * k + 1u] = static_cast<uint32_t>(PoolId::kS);
+            env.cfg.pool_map.aiv_local_id[32u + 2u * k + 1u] = 4u + k;
+        }
+        for (uint32_t i = 0u; i < kMaxAICores; ++i) {
+            env.cfg.pool_map.aic_pool[i] = kNone;
+            env.cfg.pool_map.aic_local_id[i] = kNone;
+        }
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            env.cfg.pool_map.aic_pool[k] = static_cast<uint32_t>(PoolId::kG);
+            env.cfg.pool_map.aic_local_id[k] = k;
+            env.cfg.pool_map.aic_pool[16u + k] = static_cast<uint32_t>(PoolId::kG);
+            env.cfg.pool_map.aic_local_id[16u + k] = 4u + k;
+        }
+        env.cfg.reserved = c.ring_bit | 131072u | 524288u | 1048576u | 2097152u |
+                           4194304u | 67108864u | 134217728u |
+                           kGmmOptSwigluHalfDomA | kGmmOptAutoL2Cache;
+        env.cfg.flags |= c.w_flags;
+        env.cfg.flags_ext |= kFlagExtCombineReadyRing;
+        env.cfg.w_pace_flags = c.w_pace_flags | (c.unified ? kWsgPaceFlagUnifiedSched : 0u);
+
+        CHECK(uses_ready_ring(env.cfg));
+        const uint32_t active_experts[] = {0u, 1u, 2u, 4u, 5u};  // expert 3 empty
+        for (uint32_t e : active_experts) {
+            uint8_t* w1e = env.w4_l1.data() + w4_l1_expert_byte_offset(e, H, I);
+            uint8_t* w2e = env.w4_l2.data() + w4_l2_expert_byte_offset(e, H, I);
+            set_w4_elem(w1e, H, 0u, 0u, 0x2u);
+            set_w4_elem(w1e, H, 0u, 256u, 0x2u);
+            set_w4_elem(w1e, H, 0u, 4u * kBlockN + 0u, 0x2u);
+            set_w4_elem(w1e, H, 0u, 4u * kBlockN + 256u, 0x2u);
+            set_w4_elem(w2e, I, 0u, e, 0x2u);
+            set_w4_elem(w2e, I, 4u * 256u, kBlockN + e, 0x2u);
+        }
+        env.shared_w1.data()[weight_tile_byte_offset(0u, 0u, H) + 0u * 32u + 0u] = 0x38u;
+        env.shared_w1.data()[weight_tile_byte_offset(0u, 0u, H) + 256u * 32u + 0u] = 0x38u;
+        env.shared_w2.data()[weight_tile_byte_offset(0u, 0u, F * I) + 12u * 32u + 0u] = 0x38u;
+        for (uint32_t t = 0u; t < 4u; ++t) {
+            env.input_x.data()[static_cast<size_t>(t) * H + 0u] = 0x38u;
+        }
+        std::memset(region_ptr<uint8_t>(env.cfg.workspace_base, env.cfg.regions.sf1, 0u),
+                    0x7f, env.cfg.regions.sf1.bytes);
+
+        std::vector<BlockSpec> blocks = {
+            {1u, kNone, 0u, 4u, {}},
+            {0u, 0u, 0u, 2u, {0.5f, 0.5f}},
+            {0u, 1u, 0u, 2u, {0.5f, 0.5f}},
+            {0u, 2u, 0u, 2u, {0.5f, 0.5f}},
+            {0u, 4u, 0u, 2u, {0.5f, 0.5f}},
+            {0u, 5u, 0u, 2u, {0.5f, 0.5f}},
+        };
+        for (uint32_t b = 1u; b < blocks.size(); ++b) {
+            for (uint32_t m = 0u; m < blocks[b].valid; ++m) {
+                *region_ptr<uint8_t>(env.cfg.workspace_base, env.cfg.regions.x1, x1_byte_offset(b, m, 0u, H)) = 0x38u;
+            }
+        }
+
+        env.publish_dispatch_snapshot(blocks);
+        env.run_wgs_threads(/*inject_abort=*/false, /*external_disp=*/true);
+
+        const auto* ring = combine_ready_ring_ptr(env.cfg.workspace_base, env.cfg.regions);
+        uint32_t seen = 0u;
+        for (uint32_t i = 0; i < blocks.size(); ++i) {
+            uint32_t slot, b, valid, kind, epoch;
+            unpack_combine_ready_u64(ring[i], slot, b, valid, kind, epoch);
+            CHECK(epoch == 1u && b < blocks.size() && slot == b);
+            CHECK(valid == blocks[b].valid && kind == blocks[b].kind);
+            CHECK((seen & (1u << b)) == 0u);
+            seen |= 1u << b;
+        }
+        CHECK(ring[blocks.size()] == 0u);
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w_end, 0u) == 19u);
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.s_end, 0u) == 19u);
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u) == 19u);
+        for (uint32_t e = 0u; e < L; ++e) {
+            CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_ready, e) == 1u);
+            CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_ready, e) == 1u);
+            CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w1_free, e) == 19u);
+            CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.w2_free, e) == 19u);
+        }
+        const uint16_t* z = region_ptr<const uint16_t>(env.cfg.workspace_base, env.cfg.regions.z, 0u);
+        for (uint32_t m = 0u; m < 4u; ++m) {
+            CHECK(std::fabs(bf16_to_f32(z[z_elem_offset(0u, m, 0u, 12u, H)]) - 0.75f) < 1e-4f);
+        }
+        for (uint32_t b = 1u; b < blocks.size(); ++b) {
+            const uint32_t e = blocks[b].expert;
+            for (uint32_t m = 0u; m < blocks[b].valid; ++m) {
+                CHECK(bf16_to_f32(z[z_elem_offset(b, m, 0u, e, H)]) == 0.375f);
+                CHECK(bf16_to_f32(z[z_elem_offset(b, m, 1u, e, H)]) == 0.375f);
+            }
+        }
+    }
+
+    // Abort clean drain test under Unified W+S+G Scheduler (no hang, zero forged End signals)
+    {
+        WgsEnv env;
+        env.init(6u, 0u, 4u, 4u, H, I, 4u, 4u, 4u, 4u, 23u, 7.0f);
+        env.cfg.w_pace_flags |= kWsgPaceFlagUnifiedSched;
+        std::vector<BlockSpec> blocks = {{0u, 0u, 0u, 4u, {0.5f, 0.5f, 0.5f, 0.5f}}};
+        env.publish_dispatch_snapshot(blocks, /*publish_xready=*/false);
+        env.run_wgs_threads(/*inject_abort=*/true, /*external_disp=*/true);
+
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.s_end, 0u) == 0u);
+        CHECK(*signal_ptr(env.cfg.workspace_base, env.cfg.regions.g_end, 0u) == 0u);
+    }
+    std::printf("[PASS] test_unified_wsg_simt_scheduler (6-slot/Ring2/Ring3 + kAllActReady + clean abort)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -774,6 +1014,9 @@ int main() {
     test_l7_rotation_empty_and_f2_shared_zerocopy();
     test_three_pool_abort();
     test_ring2_ring3_and_halfdom_locality();
+    test_late_g2_fault();
+    test_schedule_contract();
+    test_unified_wsg_simt_scheduler();
     std::printf("ALL Stage 2 W+G+S CPU 3-pool integration tests PASSED.\n");
     return 0;
 }

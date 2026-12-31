@@ -2,6 +2,8 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
 """Unit tests for the full 5-pool distributed launcher (EP8 / EP32 / EP64)."""
 
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +12,50 @@ import run_full5_distributed as launcher
 
 
 class Full5LauncherTest(unittest.TestCase):
+    def test_gmm2_fifo(self):
+        for flags in (0, 1393):
+            args = launcher.parse_args(["--tokens", "1024", "--split32", "1", "--gmm2-fifo", "1",
+                                        "--w-pace-flags", str(flags)])
+            for proc in launcher.launch_plan(args)["processes"]:
+                argv = proc["argv"]
+                self.assertEqual(int(argv[argv.index("--w-pace-flags") + 1]), flags | 8192)
+        self.assertEqual(launcher.parse_args([]).w_pace_flags, 0)
+
+    def test_wsg_and_ready_ring_ep8(self):
+        args = launcher.parse_args(["--wsg-unified", "1", "--combine-ready-ring", "1",
+                                    "--w-pace-flags", "1393", "--s-pace-cyc", "120"])
+        for proc in launcher.launch_plan(args)["processes"]:
+            argv = proc["argv"]
+            for key, value in (("--wsg-unified", "1"), ("--combine-ready-ring", "1"),
+                               ("--w-pace-flags", "1393"), ("--s-pace-cyc", "120")):
+                self.assertEqual(argv[argv.index(key) + 1], value)
+
+    def test_empty_rank_metadata_protocol(self):
+        for opts in (["--route", "empty-last"], ["--tokens", "0"]):
+            plan = launcher.launch_plan(launcher.parse_args(opts))
+            for proc in plan["processes"]:
+                argv = proc["argv"]
+                self.assertEqual(argv[argv.index("--batch-metadata") + 1], "0")
+        explicit = launcher.parse_args(["--route", "empty-last", "--batch-metadata", "1"])
+        self.assertEqual(explicit.batch_metadata, "1")
+
+    def test_invalid_scheduler_combinations(self):
+        for opts in (
+            ["--wsg-unified", "1", "--block-slots", "129"],
+            ["--wsg-unified", "1", "--local-experts", "17"],
+            ["--wsg-unified", "1", "--ns", "1"],
+            ["--w-pace-flags", "32768", "--gmm-opt", "8"],
+            ["--w-pace-flags", "32", "--gmm-opt", "0"],
+            ["--gmm2-fifo", "1", "--gmm-opt", "0"],
+            ["--w-pace-flags", "8192", "--block-slots", "3"],
+            ["--gmm2-fifo", "1", "--act-ring-slots", "3", "--shared", "0", "--gmm-opt", "134217728"],
+            ["--w-pace-cyc", "-1"],
+            ["--act-ring-slots", "1", "--gmm-opt", "134217728", "--w-pace-flags", "1024"],
+            ["--split32", "1", "--nnodes", "8", "--local-ranks", "4", "--master-addr", "192.0.2.10"],
+        ):
+            with self.subTest(opts=opts), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                launcher.parse_args(opts)
+
     def test_ep32_plan_384_experts(self):
         args = launcher.parse_args([
             "--nnodes", "4", "--node-rank", "2",
@@ -76,23 +122,32 @@ class Full5LauncherTest(unittest.TestCase):
             self.assertEqual(argv[argv.index("--profile-dir") + 1], "/tmp/prof_out")
             self.assertIn("--force-urma", argv)
 
-    def test_ep64_split32_fused_plan(self):
-        args = launcher.parse_args([
-            "--nnodes", "8", "--node-rank", "0", "--local-ranks", "8",
-            "--master-addr", "192.0.2.10", "--tokens", "1024",
-            "--local-experts", "6", "--shared", "1", "--split32", "1", "--dry-run",
-        ])
-        self.assertEqual(args.nd, 32)
-        self.assertEqual(args.nc, 0)
-        plan = launcher.launch_plan(args)
-        argv0 = plan["processes"][0]["argv"]
-        self.assertEqual(argv0[argv0.index("--nd") + 1], "32")
-        self.assertEqual(argv0[argv0.index("--nc") + 1], "0")
-        self.assertEqual(argv0[argv0.index("--split32") + 1], "1")
-        self.assertEqual(argv0[argv0.index("--send-order") + 1], "flat")
-        self.assertEqual(argv0[argv0.index("--rank-cq") + 1], "0")
-        with self.assertRaises(SystemExit):
-            launcher.parse_args(["--nnodes", "4", "--master-addr", "192.0.2.10", "--split32", "1"])
+    def test_split32_world_and_port_modes(self):
+        for nodes in range(1, 9):
+            base = ["--nnodes", str(nodes), "--node-rank", str(nodes - 1), "--master-addr", "192.0.2.10",
+                    "--local-ranks", "8", "--tokens", "1024", "--shared", "1", "--dry-run"]
+            for mode in ("auto", "six", "mixed"):
+                for select in (["--split32", "1"], ["--nd", "32", "--nc", "0"], []):
+                    with self.subTest(nodes=nodes, mode=mode, select=select):
+                        args = launcher.parse_args(base + ["--qp-ports", mode] + select)
+                        plan = launcher.launch_plan(args)
+                        self.assertEqual(plan["world_size"], 8 * nodes)
+                        self.assertEqual(len(plan["processes"]), 8)
+                        argv = plan["processes"][0]["argv"]
+                        self.assertEqual(argv[argv.index("--qp-ports") + 1], mode)
+                        if select:
+                            self.assertEqual((args.nd, args.nc, args.split32), (32, 0, 1))
+                            for key, value in (("--nd", "32"), ("--nc", "0"), ("--split32", "1"),
+                                               ("--send-order", "flat"), ("--rank-cq", "0")):
+                                self.assertEqual(argv[argv.index(key) + 1], value)
+                        else:
+                            self.assertEqual((args.nd, args.nc, args.split32), (16, 16, 0))
+
+    def test_split32_limits(self):
+        for extra in (["--nnodes", "9"], ["--local-ranks", "4"], ["--local-experts", "17"],
+                      ["--nc", "16"], ["--nd", "16"]):
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                launcher.parse_args(["--master-addr", "192.0.2.10", "--split32", "1"] + extra)
 
     def test_w_rotate_and_spsc_1word_flags(self):
         # Default enables bit 27 1-word 64-bit SPSC + bit 28 SwiGLU-HalfA + bit 29 AutoL2(Z=NAC+StealNAK) + bit 31 Ring3 + w-rotate=8
@@ -114,12 +169,13 @@ class Full5LauncherTest(unittest.TestCase):
         self.assertEqual(argv_ovr[argv_ovr.index("--w-rotate") + 1], "0")
         self.assertNotIn("--w-rotate-gran", argv_ovr)
 
-        # Explicit custom Ring2 + KeepZ + w-rotate=4 + out_fm_first tuning
+        # Explicit custom Ring2 + KeepZ + w-rotate=4 + out_fm_first tuning + wsg-unified=1
         args = launcher.parse_args([
             "--nnodes", "8", "--local-ranks", "8", "--master-addr", "192.0.2.10",
             "--split32", "1", "--send-order", "out_fm_first",
             "--gmm-opt", "2113655271", "--w-rotate", "4", "--w-rotate-gran", "3",
-            "--w-rotate-fast-e0", "1", "--w-rotate-backoff", "1", "--dry-run",
+            "--w-rotate-fast-e0", "1", "--w-rotate-backoff", "1", "--wsg-unified", "1",
+            "--w-pace-cyc", "585", "--w-pace-flags", "81", "--dry-run",
         ])
         plan = launcher.launch_plan(args)
         argv0 = plan["processes"][0]["argv"]
@@ -129,6 +185,21 @@ class Full5LauncherTest(unittest.TestCase):
         self.assertEqual(argv0[argv0.index("--w-rotate-gran") + 1], "3")
         self.assertEqual(argv0[argv0.index("--w-rotate-fast-e0") + 1], "1")
         self.assertEqual(argv0[argv0.index("--w-rotate-backoff") + 1], "1")
+        self.assertEqual(argv0[argv0.index("--wsg-unified") + 1], "1")
+        self.assertEqual(argv0[argv0.index("--w-pace-cyc") + 1], "585")
+        self.assertEqual(argv0[argv0.index("--w-pace-flags") + 1], "81")
+        self.assertNotIn("--wsg-unified", argv_def)
+        self.assertNotIn("--w-pace-cyc", argv_def)
+
+        # Static b-modulo --act-ring-slots cannot combine with WPool Ring2/3 under interleaved Dispatch
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf), self.assertRaises(SystemExit):
+            launcher.parse_args([
+                "--nnodes", "8", "--node-rank", "0", "--local-ranks", "8",
+                "--master-addr", "192.0.2.10",
+                "--split32", "1", "--act-ring-slots", "32", "--dry-run",
+            ])
+        self.assertIn("--act-ring-slots", err_buf.getvalue())
 
 
 if __name__ == "__main__":

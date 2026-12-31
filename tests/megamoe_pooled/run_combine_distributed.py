@@ -48,8 +48,8 @@ def parse_args(argv=None):
     parser.add_argument("--clock-align-lead-us", type=int, default=200000)
     parser.add_argument("--intra-urma", choices=("auto", "0", "mte", "1", "clos", "2", "mesh"), default=None,
                         help="same-node transport: auto (default: FullMesh 7x1 URMA on nnodes>=2 & aivs>=32, else CLOS URMA), 2/mesh, 1/clos, or 0/mte (defaults to COMBINE_INTRA_URMA or auto)")
-    parser.add_argument("--qp-ports", choices=("auto", "six"), default=None,
-                        help="cross-node QP port split: auto (6+2 on world>=32) or six (all 6-port); defaults to COMBINE_QP_PORTS or auto")
+    parser.add_argument("--qp-ports", choices=("auto", "mixed", "six"), default=None,
+                        help="cross-node QP port split: auto (mixed on multiple nodes), mixed (6+2) or six (all 6-port); defaults to COMBINE_QP_PORTS or auto")
     parser.add_argument("--timeout", type=int, default=180, help="positive integer seconds for this node's launch")
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--rms", action="store_true")
@@ -94,15 +94,15 @@ def parse_args(argv=None):
     elif args.intra_urma in ("1", "clos"):
         args.intra_urma = 1
     elif args.intra_urma in ("2", "mesh"):
-        if args.nnodes < 2 or args.aivs < 32:
-            parser.error("--intra-urma mesh requires --nnodes >= 2 and --aivs >= 32")
+        if args.aivs < 32:
+            parser.error("--intra-urma mesh requires --aivs >= 32")
         args.intra_urma = 2
     else:
         args.intra_urma = 2 if (args.nnodes >= 2 and args.aivs >= 32) else 1
     if args.qp_ports is None:
         raw_ports = os.environ.get("COMBINE_QP_PORTS", "auto").strip() or "auto"
-        if raw_ports not in ("auto", "six"):
-            parser.error("COMBINE_QP_PORTS must be auto or six")
+        if raw_ports not in ("auto", "mixed", "six"):
+            parser.error("COMBINE_QP_PORTS must be auto, mixed or six")
         args.qp_ports = raw_ports
     args.build_dir = args.build_dir.expanduser().resolve()
     if args.log_dir is not None:

@@ -282,11 +282,15 @@ void test_qp_ports() {
     const uint32_t default_send = c::groups(16u).send;
     const uint32_t default_two = default_send / 4u;
     const uint32_t default_six = default_send - default_two;
-    // EP16 auto stays on 6-port only (0..send-1 data, send abort).
+    t::Options ep8;
+    ep8.nnodes = 1; ep8.aivs = 16;
+    t::require(!ep8.uses_mixed_ports(), "EP8 auto stays six-port");
+    ep8.qp_ports = "mixed";
+    t::require(ep8.uses_mixed_ports() && ep8.two_port_workers() == default_two, "EP8 explicit mixed");
     t::Options ep16;
     ep16.nnodes = 2; ep16.aivs = 16;
-    t::require(!ep16.uses_mixed_ports() && ep16.six_port_workers() == default_send && ep16.two_port_workers() == 0u,
-               "EP16 auto stays six-port");
+    t::require(ep16.uses_mixed_ports() && ep16.six_port_workers() == default_six && ep16.two_port_workers() == default_two,
+               "EP16 auto uses mixed ports");
     for (uint32_t e = 0; e <= 8u; ++e)
         t::require(t::combine_shared_qp_index(e, 8u, 5u, 0u, 16u) == e, "six-port identity map");
 
@@ -369,9 +373,9 @@ void test_intra_urma_modes() {
         snap.verify(out);
     }
 
-    // Explicit mesh rejected when nnodes < 2 or aivs < 32.
-    t::Options bad_nodes; bad_nodes.nnodes = 1; bad_nodes.aivs = 32; bad_nodes.intra_urma = "mesh";
-    rejected([&] { bad_nodes.validate(); });
+    t::Options single; single.nnodes = 1; single.aivs = 32; single.intra_urma = "mesh";
+    single.validate();
+    t::require(single.uses_fullmesh(), "EP8 explicit FullMesh");
     t::Options bad_aivs; bad_aivs.nnodes = 2; bad_aivs.aivs = 16; bad_aivs.intra_urma = "2";
     rejected([&] { bad_aivs.validate(); });
 }

@@ -63,6 +63,10 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(json.loads(disabled.stdout)["clock_align"], 0)
         # Default "auto" resolves to 1 (CLOS URMA) on 1-node 16-AIV and 2 (FullMesh URMA) on multi-node >=32-AIV.
         self.assertEqual(json.loads(disabled.stdout)["intra_urma"], 1)
+        single = self.invoke("--dry-run", "--nnodes", 1, "--aivs", 32, "--intra-urma", "mesh", "--qp-ports", "mixed")
+        self.assertEqual(single.returncode, 0, single.stderr)
+        self.assertEqual(json.loads(single.stdout)["intra_urma"], 2)
+        self.assertEqual(json.loads(single.stdout)["qp_ports"], "mixed")
         mesh_auto = self.invoke("--dry-run", "--nnodes", 2, "--master-addr", "192.0.2.1", "--aivs", 32)
         self.assertEqual(mesh_auto.returncode, 0, mesh_auto.stderr)
         plan_mesh = json.loads(mesh_auto.stdout)

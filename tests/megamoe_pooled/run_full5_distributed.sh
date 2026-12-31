@@ -17,6 +17,14 @@ fi
 mode=${1:-build}
 case "$mode" in
     cpu)
+        fifo_test_dir=$(mktemp -d)
+        trap 'rm -rf -- "$fifo_test_dir"' EXIT
+        for m in 128 256; do
+            "${CXX:-g++}" -std=c++20 -O2 -Wall -Wextra -Werror -Ideep_gemm/include \
+                -DDEEP_GEMM_POOLED_BLOCK_M="$m" -DDEEP_GEMM_POOLED_BLOCK_N="$((65536 / m))" \
+                tests/megamoe_pooled/test_gmm_fifo_cpu.cpp -o "$fifo_test_dir/fifo$m"
+            "$fifo_test_dir/fifo$m"
+        done
         python3 -m unittest discover -s tests/megamoe_pooled -p test_full5_launcher.py -v
         python3 tests/megamoe_pooled/run_full5_distributed.py --dry-run --nnodes 4 --node-rank 0 \
             --master-addr 192.0.2.10 --tokens 1024 --local-experts 12 --shared 1 >/dev/null

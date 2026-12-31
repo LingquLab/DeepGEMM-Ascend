@@ -25,6 +25,7 @@
 #include <utility>
 
 #include <deep_gemm/megamoe_pooled/weights/config.hpp>
+#include <deep_gemm/megamoe_pooled/wsg_unified_scheduler.hpp>
 
 #ifdef __CCE__
 #include <simt_api/asc_simt.h>
@@ -58,6 +59,41 @@ __aicore__ inline bool call_expand_n_range(
         return expander.expand_worker_slice(
             plan, layer_idx, expert, slot, range, should_stop
         );
+    }
+}
+
+template <typename E, typename StopFn, typename = void>
+struct has_expand_flat_strips : std::false_type {};
+
+template <typename E, typename StopFn>
+struct has_expand_flat_strips<
+    E, StopFn,
+    std::void_t<decltype(std::declval<E&>().expand_worker_flat_strips(
+        std::declval<const WeightsPlan&>(), 0u, 0u, 0u, 0u, 0u, std::declval<StopFn&&>()
+    ))>> : std::true_type {};
+
+template <typename E, typename StopFn>
+__aicore__ inline bool call_expand_flat_strips(
+    E& expander, const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,
+    uint32_t strip_begin, uint32_t strip_end, StopFn& should_stop
+) {
+    if constexpr (has_expand_flat_strips<E, StopFn&>::value) {
+        return expander.expand_worker_flat_strips(
+            plan, layer_idx, expert, slot, strip_begin, strip_end, should_stop
+        );
+    } else {
+        const uint32_t num_k32 = plan.layer_k(layer_idx) / kMxGroupSize;
+        for (uint32_t s = strip_begin; s < strip_end; ) {
+            const uint32_t n = s / num_k32;
+            const uint32_t k0 = s % num_k32;
+            const uint32_t k1 = (s + (num_k32 - k0) <= strip_end) ? num_k32 : (k0 + (strip_end - s));
+            K32Range r{k0, k1, n, n + 1u};
+            if (!call_expand_n_range(expander, plan, layer_idx, expert, slot, n, n + 1u, r, should_stop)) {
+                return false;
+            }
+            s += (k1 - k0);
+        }
+        return true;
     }
 }
 
@@ -473,19 +509,7 @@ __aicore__ inline void run_weights_worker_rotate(
         return MemOps::load32(&coord->stop_epoch) == plan.epoch;
     };
 
-    auto decode_task = [&](uint32_t idx, uint32_t& layer, uint32_t& expert) __aicore__ {
-        if (alt_single) {
-            layer = idx & 1u;
-            expert = idx >> 1u;
-        } else {
-            const uint32_t group = idx >> 2u;
-            const uint32_t g_base = group << 1u;
-            const uint32_t g_size = (g_base + 2u <= L) ? 2u : (L - g_base);
-            const uint32_t rem = idx - (group << 2u);
-            layer = (rem < g_size) ? 0u : 1u;
-            expert = g_base + (rem < g_size ? rem : (rem - g_size));
-        }
-    };
+    const uint32_t fifo_ring = (plan.w_pace_flags & kWsgPaceFlagGmm2Fifo) ? wpool_ring_slots(plan.reserved) : 0u;
 
     auto probe_skip_empty = [&](uint32_t task, uint32_t layer_idx, uint32_t expert, bool& skip_empty) __aicore__ -> bool {
         skip_empty = false;
@@ -639,7 +663,7 @@ __aicore__ inline void run_weights_worker_rotate(
 
     if (!failed && fast_e0 && total_tasks > 0u) {
         uint32_t layer_idx = 0u, expert = 0u;
-        decode_task(0u, layer_idx, expert);
+        decode_weight_task(0u, L, alt_single, fifo_ring, layer_idx, expert);
         const uint32_t slot = (w_ring != 0u) ? (expert % w_ring) : expert;
         bool skip_empty = false;
         if (probe_skip_empty(0u, layer_idx, expert, skip_empty)) {
@@ -690,7 +714,7 @@ __aicore__ inline void run_weights_worker_rotate(
         uint32_t total_turns = 0u;
         for (uint32_t task = start_task; task < total_tasks; ++task) {
             uint32_t tl = 0u, te = 0u;
-            decode_task(task, tl, te);
+            decode_weight_task(task, L, alt_single, fifo_ring, tl, te);
             const uint32_t n_blocks = plan.layer_n_blocks(tl);
             total_turns += (n_blocks + gran - 1u) / gran;
         }
@@ -698,7 +722,7 @@ __aicore__ inline void run_weights_worker_rotate(
         uint32_t turn = 0u;
         for (uint32_t task = start_task; task < total_tasks && !failed; ++task) {
             uint32_t layer_idx = 0u, expert = 0u;
-            decode_task(task, layer_idx, expert);
+            decode_weight_task(task, L, alt_single, fifo_ring, layer_idx, expert);
             const uint32_t n_blocks = plan.layer_n_blocks(layer_idx);
             const uint32_t steps = (n_blocks + gran - 1u) / gran;
             const uint32_t expected_chunks = active_chains * steps;
@@ -763,7 +787,8 @@ __aicore__ inline void run_weights_worker_rotate(
                 if (!probe_skip_empty(task, layer_idx, expert, skip_empty)) break;
 
                 const uint32_t slot = (w_ring != 0u) ? (expert % w_ring) : expert;
-                if (!skip_empty && !wait_ring_slot_free(layer_idx, expert, slot)) break;
+                // Skipping expansion still publishes WReady to the next owner.
+                if (!wait_ring_slot_free(layer_idx, expert, slot)) break;
 
                 const uint32_t n_begin = (n_blocks * s) / steps;
                 const uint32_t n_end = (n_blocks * (s + 1u)) / steps;
@@ -821,11 +846,346 @@ __aicore__ inline void run_weights_worker_rotate(
     }
 }
 
+// Unified 1-AIV SIMT Scheduler consumer fast path for Pool W (kWsgPaceFlagUnifiedSched):
+// Pops 1-word 64-bit micro-tasks (layer, expert, slot, n_begin..n_end, k32_begin..k32_end)
+// from g_private w_ring[local_id], expands via MTE2/V/MTE3, and reports monotonic w_done_seq.
+// Zero atomics, zero WFree/ExpertBlockCount polling, zero wake_flag contention.
+template <typename MemOps, typename Expander>
+__attribute__((noinline)) __aicore__ void run_weights_worker_unified_spsc(
+    const WeightsPlan& plan, uint32_t local_id, uint32_t pool_size, Expander& expander,
+    __gm__ WeightsTraceBuffer* trace_buf = nullptr
+) {
+    const uint64_t t_begin = MemOps::now_cycle();
+    __gm__ WeightsWorkerTrace* my_wt =
+        (trace_buf != nullptr && local_id < kMaxAIVCores) ? &trace_buf->workers[local_id] : nullptr;
+    uint32_t wt_count = 0u;
+    uint32_t wt_overflow = 0u;
+    auto record_w_trace = [&](uint64_t ts0, uint64_t ts1, WeightsTraceKind kind,
+                              uint32_t expert, uint32_t slot, uint32_t layer) __aicore__ {
+        if (my_wt == nullptr || ts1 < ts0) return;
+        if (wt_count < kWeightsTraceCapPerWorker) {
+            auto& ev = my_wt->events[wt_count];
+            MemOps::store64(&ev.begin_cycle, ts0);
+            MemOps::store64(&ev.end_cycle, ts1);
+            MemOps::store32(&ev.kind, static_cast<uint32_t>(kind));
+            MemOps::store32(&ev.expert, expert);
+            MemOps::store32(&ev.slot, slot);
+            MemOps::store32(&ev.layer, layer);
+            ++wt_count;
+        } else {
+            ++wt_overflow;
+        }
+    };
+
+    auto* my_timing = worker_timing_slot_ptr(plan.workspace_base, plan.w_private, pool_size, local_id);
+    auto* local_stop_sig = signal_ptr(plan.workspace_base, plan.local_stop, 0u);
+    auto* my_ring = unified_line_u64(plan.workspace_base, plan.g_private, kUnifiedWRingLine + local_id);
+    auto* my_done = unified_line_u32(plan.workspace_base, plan.g_private, kUnifiedWDoneLine + local_id);
+    auto* shutdown_sig = unified_line_u32(plan.workspace_base, plan.g_private, kUnifiedShutdownLine);
+
+    if (my_timing != nullptr) {
+        MemOps::store64(&my_timing->begin_cycle, t_begin);
+    }
+
+    auto fast_should_stop = [&]() __aicore__ -> bool {
+        return MemOps::load32(local_stop_sig) == plan.epoch ||
+               MemOps::load32(shutdown_sig) == 2u;
+    };
+
+    uint64_t total_expanded_bytes = 0u;
+    uint64_t total_k32_strips = 0u;
+    uint64_t total_expand_cycles = 0u;
+    uint32_t next_seq = 1u;
+    uint32_t empty_spins = 0u;
+
+    while (true) {
+        const uint32_t ridx = (next_seq - 1u) & kUnifiedRingMask;
+        const uint32_t exp_ep = unified_epoch8(next_seq);
+        const uint64_t word = MemOps::load64(&my_ring[ridx]);
+        if (static_cast<uint32_t>(word >> 56u) != exp_ep) {
+            ++empty_spins;
+            if ((empty_spins & 15u) == 15u) {
+                const uint32_t shut = MemOps::load32(shutdown_sig);
+                if (shut == 2u || MemOps::load32(local_stop_sig) == plan.epoch) break;
+                if (shut == 1u) {
+                    const uint64_t recheck = MemOps::load64(&my_ring[ridx]);
+                    if (static_cast<uint32_t>(recheck >> 56u) != exp_ep) break;
+                }
+            }
+            MemOps::backoff(empty_spins < 64u ? 4u : 8u);
+            continue;
+        }
+        empty_spins = 0u;
+
+        UnifiedWTask wt{};
+        unified_unpack_w_u64(word, wt);
+        if (wt.shutdown) break;
+
+        if (MemOps::load32(local_stop_sig) == plan.epoch || MemOps::load32(shutdown_sig) == 2u) {
+            break;
+        }
+
+        if (wt.flat_strips) {
+            if (wt.strip_begin < wt.strip_end) {
+                const uint64_t t_exp0 = (my_timing != nullptr || my_wt != nullptr) ? MemOps::now_cycle() : 0u;
+                const bool ok = detail::call_expand_flat_strips(
+                    expander, plan, wt.layer, wt.expert, wt.slot,
+                    wt.strip_begin, wt.strip_end, fast_should_stop
+                );
+                if (my_timing != nullptr || my_wt != nullptr) {
+                    const uint64_t t_exp1 = MemOps::now_cycle();
+                    total_expand_cycles += (t_exp1 >= t_exp0) ? (t_exp1 - t_exp0) : 0u;
+                    record_w_trace(t_exp0, t_exp1,
+                                   wt.layer == 0u ? WeightsTraceKind::kW1Expand : WeightsTraceKind::kW2Expand,
+                                   wt.expert, wt.slot, wt.layer);
+                }
+                if (!ok) break;
+                const uint64_t strips = static_cast<uint64_t>(wt.strip_end - wt.strip_begin);
+                total_k32_strips += strips;
+                total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
+            }
+        } else {
+            const K32Range range{wt.k32_begin, wt.k32_end, wt.n_begin, wt.n_end};
+            if (range.count() > 0u && wt.n_begin < wt.n_end) {
+                const uint64_t t_exp0 = (my_timing != nullptr || my_wt != nullptr) ? MemOps::now_cycle() : 0u;
+                const bool ok = detail::call_expand_n_range(
+                    expander, plan, wt.layer, wt.expert, wt.slot,
+                    wt.n_begin, wt.n_end, range, fast_should_stop
+                );
+                if (my_timing != nullptr || my_wt != nullptr) {
+                    const uint64_t t_exp1 = MemOps::now_cycle();
+                    total_expand_cycles += (t_exp1 >= t_exp0) ? (t_exp1 - t_exp0) : 0u;
+                    record_w_trace(t_exp0, t_exp1,
+                                   wt.layer == 0u ? WeightsTraceKind::kW1Expand : WeightsTraceKind::kW2Expand,
+                                   wt.expert, wt.slot, wt.layer);
+                }
+                if (!ok) break;
+                const uint64_t strips =
+                    static_cast<uint64_t>(range.count()) * static_cast<uint64_t>(wt.n_end - wt.n_begin);
+                total_k32_strips += strips;
+                total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
+            }
+        }
+
+        detail::call_wait_mte3_local(expander);
+        MemOps::barrier_ddr();
+        MemOps::store32(my_done, next_seq);
+        ++next_seq;
+    }
+
+    expander.finish();
+    if (my_wt != nullptr) {
+        MemOps::barrier_ddr();
+        MemOps::store32(&my_wt->count, wt_count);
+        MemOps::store32(&my_wt->overflow, wt_overflow);
+        MemOps::barrier_ddr();
+    }
+    if (my_timing != nullptr) {
+        MemOps::store64(&my_timing->end_cycle, MemOps::now_cycle());
+        MemOps::store64(&my_timing->expanded_bytes, total_expanded_bytes);
+        MemOps::store64(&my_timing->k32_strips, total_k32_strips);
+        MemOps::store64(&my_timing->reserved[0], total_expand_cycles);
+    }
+}
+
+// Domain-local flat-strip Pool W engine (w_pace_flags bit 4 = 16):
+//   - Per-expert W1[e] -> W2[e] order (eliminates W2[0] startup lag under WPool Ring3)
+//   - Flattened 1D (N * K32) contiguous strip partitioning across each Die's W AIVs (100% full K160 chunks)
+//   - Zero-atomic domain-local arrival barrier + 1-word cross-Die handoff to standard WReady/WEnd
+template <typename MemOps, typename Expander>
+__attribute__((noinline)) __aicore__ void run_weights_worker_flat_dom(
+    const WeightsPlan& plan, uint32_t local_id, uint32_t pool_size, Expander& expander,
+    __gm__ WeightsTraceBuffer* trace_buf = nullptr
+) {
+    (void)trace_buf;
+    const uint64_t t_begin = MemOps::now_cycle();
+
+    ErrorCode init_err = ErrorCode::kOk;
+    uint32_t init_exp = 0u, init_obs = 0u;
+    if (!validate_plan_on_device<MemOps>(plan, local_id, pool_size, init_err, init_exp, init_obs)) {
+        if (plan.epoch != 0u && plan.workspace_base != 0u && local_id == 0u) {
+            publish_weights_error<MemOps>(plan, init_err, ObjectKind::kNone, 0u, init_exp, init_obs);
+        }
+        return;
+    }
+
+    auto* my_timing = worker_timing_slot_ptr(plan.workspace_base, plan.w_private, pool_size, local_id);
+    auto* local_stop_sig = signal_ptr(plan.workspace_base, plan.local_stop, 0u);
+    auto* my_done = worker_done_slot_ptr(plan.workspace_base, plan.w_private, local_id);
+
+    uint32_t dom0_ids[kMaxAIVCores];
+    uint32_t dom1_ids[kMaxAIVCores];
+    uint32_t dom0_cnt = 0u, dom1_cnt = 0u;
+    uint32_t my_dom = 0u, my_sub = 0u;
+    const bool use_half_dom = ((plan.reserved & 131072u) != 0u) && (plan.w_dom1_mask != 0ull);
+    for (uint32_t lid = 0u; lid < pool_size; ++lid) {
+        const bool is_d1 = use_half_dom && (((plan.w_dom1_mask >> lid) & 1ull) != 0ull);
+        if (is_d1) {
+            if (lid == local_id) { my_dom = 1u; my_sub = dom1_cnt; }
+            dom1_ids[dom1_cnt++] = lid;
+        } else {
+            if (lid == local_id) { my_dom = 0u; my_sub = dom0_cnt; }
+            dom0_ids[dom0_cnt++] = lid;
+        }
+    }
+    const bool has_two_doms = (dom0_cnt > 0u && dom1_cnt > 0u);
+    const uint32_t my_dom_cnt = (my_dom == 1u) ? dom1_cnt : dom0_cnt;
+    const uint32_t L = plan.local_experts;
+    const uint32_t w_ring = wpool_ring_slots(plan.reserved);
+    const bool parity_alt = (plan.reserved & 524288u) != 0u;
+
+    uint64_t total_expanded_bytes = 0u;
+    uint64_t total_k32_strips = 0u;
+    uint64_t total_expand_cycles = 0u;
+    uint64_t first_ready_cycle = 0u;
+    uint64_t last_ready_cycle = 0u;
+    uint32_t arr_phase = 0u;
+    uint32_t abort_scan = 0u;
+    bool failed = false;
+
+    auto timed_out = [&]() __aicore__ -> bool {
+        return (plan.timeout_cycles != 0ull) &&
+               ((MemOps::now_cycle() - t_begin) > plan.timeout_cycles);
+    };
+    auto should_stop = [&]() __aicore__ -> bool {
+        if (MemOps::load32(local_stop_sig) == plan.epoch) return true;
+        return plan_any_stop_incremental<MemOps>(plan, abort_scan, 2u);
+    };
+
+    const uint32_t fifo_ring = (plan.w_pace_flags & kWsgPaceFlagGmm2Fifo) ? w_ring : 0u;
+    for (uint32_t pair = 0u; pair < L && !failed; ++pair) {
+        bool skip_empty = false;
+        for (uint32_t i = 0u; i < kWeightLayers && !failed; ++i) {
+            uint32_t layer_idx, e;
+            decode_weight_task(pair * kWeightLayers + i, L, true, fifo_ring, layer_idx, e);
+            if (i == 0u || fifo_ring) {
+                uint32_t block_count = 0u, obs_epoch = 0u;
+                const auto probe = probe_expert_count_plan<MemOps>(plan, e, block_count, obs_epoch);
+                skip_empty = (probe == ExpertCountProbe::kReady && block_count == 0u);
+            }
+            const uint32_t slot = (w_ring != 0u) ? (e % w_ring) : e;
+            if (w_ring != 0u && e >= w_ring) {
+                const uint32_t prev_e = e - w_ring;
+                auto* pf = signal_ptr(plan.workspace_base, plan.layer_free_region(layer_idx), prev_e);
+                uint32_t spin = 0u;
+                while (MemOps::load32(pf) != plan.epoch) {
+                    if ((spin & 15u) == 15u) {
+                        if (should_stop() || timed_out()) {
+                            failed = true;
+                            break;
+                        }
+                    }
+                    ++spin;
+                    MemOps::backoff(8u);
+                }
+                if (failed) break;
+                MemOps::barrier_ddr();
+            }
+
+            if (!skip_empty) {
+                const uint32_t K = plan.layer_k(layer_idx);
+                const uint32_t num_k32 = K / kMxGroupSize;
+                const uint32_t n_blocks = plan.layer_n_blocks(layer_idx);
+                uint32_t n_begin = 0u, n_end = n_blocks;
+                if (has_two_doms) {
+                    const uint32_t split = half_domain_split_n(n_blocks, e, parity_alt);
+                    n_begin = (my_dom == 1u) ? split : 0u;
+                    n_end = (my_dom == 1u) ? n_blocks : split;
+                }
+                const uint32_t total_strips = (n_end - n_begin) * num_k32;
+                const uint32_t base_strip = n_begin * num_k32;
+                const uint32_t s_begin = base_strip + (total_strips * my_sub) / my_dom_cnt;
+                const uint32_t s_end = base_strip + (total_strips * (my_sub + 1u)) / my_dom_cnt;
+                if (s_begin < s_end) {
+                    const uint64_t t_exp0 = (my_timing != nullptr) ? MemOps::now_cycle() : 0u;
+                    if (!detail::call_expand_flat_strips(
+                            expander, plan, layer_idx, e, slot, s_begin, s_end, should_stop)) {
+                        failed = true;
+                        break;
+                    }
+                    if (my_timing != nullptr) {
+                        const uint64_t t_exp1 = MemOps::now_cycle();
+                        total_expand_cycles += (t_exp1 >= t_exp0) ? (t_exp1 - t_exp0) : 0u;
+                    }
+                    total_k32_strips += (s_end - s_begin);
+                    total_expanded_bytes += static_cast<uint64_t>(s_end - s_begin) * kBlockN * kMxGroupSize;
+                }
+                expander.drain_writes();
+            }
+
+            ++arr_phase;
+            if (my_sub != 0u) {
+                MemOps::store32(&my_done->done_step, arr_phase);
+            } else if (my_dom == 1u) {
+                for (uint32_t i = 1u; i < dom1_cnt; ++i) {
+                    auto* ps = worker_done_slot_ptr(plan.workspace_base, plan.w_private, dom1_ids[i]);
+                    while (MemOps::load32(&ps->done_step) < arr_phase) {
+                        if (should_stop() || timed_out()) { failed = true; break; }
+                        MemOps::backoff(4u);
+                    }
+                    if (failed) break;
+                }
+                if (failed) break;
+                MemOps::barrier_ddr();
+                MemOps::store32(&my_done->done_step, arr_phase);
+            } else {
+                for (uint32_t i = 1u; i < dom0_cnt; ++i) {
+                    auto* ps = worker_done_slot_ptr(plan.workspace_base, plan.w_private, dom0_ids[i]);
+                    while (MemOps::load32(&ps->done_step) < arr_phase) {
+                        if (should_stop() || timed_out()) { failed = true; break; }
+                        MemOps::backoff(4u);
+                    }
+                    if (failed) break;
+                }
+                if (!failed && has_two_doms) {
+                    auto* d1_lead = worker_done_slot_ptr(plan.workspace_base, plan.w_private, dom1_ids[0]);
+                    while (MemOps::load32(&d1_lead->done_step) < arr_phase) {
+                        if (should_stop() || timed_out()) { failed = true; break; }
+                        MemOps::backoff(4u);
+                    }
+                }
+                if (failed) break;
+                MemOps::barrier_ddr();
+                MemOps::store32(signal_ptr(plan.workspace_base, plan.layer_ready_region(layer_idx), e), 1u);
+                const uint64_t now_rdy = MemOps::now_cycle();
+                if (first_ready_cycle == 0u) first_ready_cycle = now_rdy;
+                last_ready_cycle = now_rdy;
+            }
+        }
+    }
+
+    if (!failed && my_dom == 0u && my_sub == 0u) {
+        MemOps::barrier_ddr();
+        MemOps::store32(signal_ptr(plan.workspace_base, plan.w_end, 0u), plan.epoch);
+    }
+
+    expander.finish();
+    if (my_timing != nullptr) {
+        MemOps::store64(&my_timing->begin_cycle, t_begin);
+        MemOps::store64(&my_timing->end_cycle, MemOps::now_cycle());
+        MemOps::store64(&my_timing->expanded_bytes, total_expanded_bytes);
+        MemOps::store64(&my_timing->k32_strips, total_k32_strips);
+        MemOps::store64(&my_timing->reserved[0], total_expand_cycles);
+        MemOps::store64(&my_timing->reserved[1], first_ready_cycle);
+        MemOps::store64(&my_timing->reserved[2], last_ready_cycle);
+    }
+}
+
 template <typename MemOps, typename Expander>
 __aicore__ inline void run_weights_worker(
     const WeightsPlan& plan, uint32_t local_id, uint32_t pool_size, Expander& expander,
     __gm__ WeightsTraceBuffer* trace_buf = nullptr
 ) {
+    if ((plan.w_pace_flags & kWsgPaceFlagUnifiedSched) != 0u &&
+        plan.g_private.bytes >= 201ull * kSignalStrideBytes &&
+        local_id < kUnifiedMaxW) {
+        run_weights_worker_unified_spsc<MemOps>(plan, local_id, pool_size, expander, trace_buf);
+        return;
+    }
+    if ((plan.w_pace_flags & 16u) != 0u) {
+        run_weights_worker_flat_dom<MemOps>(plan, local_id, pool_size, expander, trace_buf);
+        return;
+    }
     if ((plan.flags & kFlagWeightsRotateEnable) != 0u) {
         run_weights_worker_rotate<MemOps>(plan, local_id, pool_size, expander, trace_buf);
         return;

@@ -44,7 +44,7 @@ def intervals_full(group, senders, world=16, intra_urma=False, qp_ports="auto"):
         raise ValueError("Incomplete full trace rank group")
     has_clock = (all(r.get("clock") is not None for r in group.values()) and
                  len({r["clock"]["reference"] for r in group.values()}) == 1)
-    mixed_ports = qp_ports == "auto" and world >= 32 and senders >= 4
+    mixed_ports = (qp_ports == "mixed" or (qp_ports == "auto" and world > 8)) and senders >= 4
     two_workers = senders // 4 if mixed_ports else 0
     six_workers = senders - two_workers
     last_db = {}

@@ -75,6 +75,16 @@ enum class SendOrderMode : uint32_t {
 // Optional RunConfig::flags bit 11: disable Phase-0->Phase-1 rank_cq barrier (default 0 = enabled).
 inline constexpr uint32_t kFlagDisableRankCqSync = 1u << 11;
 
+static_assert(
+    ((kFlagCompactReturnId | kFlagEnableTrace | kFlagTileXRFastWqe | kFlagUrmaPeerMemMeta |
+      kFlagBatchMetadata | kFlagSmallBatch4 | kFlagSplit32Core16Tx16Rx | kFlagSendOrderMask |
+      kFlagDisableRankCqSync) &
+     (kFlagSwigluEmitEarlyShared | kFlagFusedDispatchCombine32 | kFlagCombineFullmesh7x1 |
+      kFlagGmmDirectSharedAtomicY | kFlagEarlyPoolWReduce | kFlagCombineSendEarlyReduce |
+      kFlagGmmTailFlushOnShared | kFlagCombinePrebuildWqe | kFlagCombineRoUnsignaledWqe |
+      kFlagCombineReduceSafeStream | kFlagCombineFastSendLoop | kFlagCombineFastFinish)) == 0u,
+    "RunConfig::flags bit collision between dispatch/config.hpp and constants.hpp");
+
 __aicore__ constexpr uint32_t encode_send_order_flags(SendOrderMode mode) {
     return (static_cast<uint32_t>(mode) << kFlagSendOrderShift) & kFlagSendOrderMask;
 }

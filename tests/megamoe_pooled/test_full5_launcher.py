@@ -12,6 +12,15 @@ import run_full5_distributed as launcher
 
 
 class Full5LauncherTest(unittest.TestCase):
+    def test_gmm2_fifo(self):
+        for flags in (0, 1393):
+            args = launcher.parse_args(["--tokens", "1024", "--split32", "1", "--gmm2-fifo", "1",
+                                        "--w-pace-flags", str(flags)])
+            for proc in launcher.launch_plan(args)["processes"]:
+                argv = proc["argv"]
+                self.assertEqual(int(argv[argv.index("--w-pace-flags") + 1]), flags | 8192)
+        self.assertEqual(launcher.parse_args([]).w_pace_flags, 0)
+
     def test_wsg_and_ready_ring_ep8(self):
         args = launcher.parse_args(["--wsg-unified", "1", "--combine-ready-ring", "1",
                                     "--w-pace-flags", "1393", "--s-pace-cyc", "120"])
@@ -37,6 +46,9 @@ class Full5LauncherTest(unittest.TestCase):
             ["--wsg-unified", "1", "--ns", "1"],
             ["--w-pace-flags", "32768", "--gmm-opt", "8"],
             ["--w-pace-flags", "32", "--gmm-opt", "0"],
+            ["--gmm2-fifo", "1", "--gmm-opt", "0"],
+            ["--w-pace-flags", "8192", "--block-slots", "3"],
+            ["--gmm2-fifo", "1", "--act-ring-slots", "3", "--shared", "0", "--gmm-opt", "134217728"],
             ["--w-pace-cyc", "-1"],
             ["--act-ring-slots", "1", "--gmm-opt", "134217728", "--w-pace-flags", "1024"],
             ["--split32", "1", "--nnodes", "8", "--local-ranks", "4", "--master-addr", "192.0.2.10"],

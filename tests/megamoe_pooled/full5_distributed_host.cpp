@@ -332,6 +332,17 @@ struct Full5Options {
                 "--w-rotate-backoff must be in [0, 3]");
         require(wsg_unified <= 1u,
                 "--wsg-unified must be 0 or 1");
+        if (w_pace_flags & p::kWsgPaceFlagGmm2Fifo) {
+            // A retained block can pin the next slot needed by Dispatch
+            // before DEnd. For the launcher's balanced routes, each source
+            // sends at most ceil(T * topk / E) rows to any one expert.
+            const uint64_t experts = world() * local_experts;
+            const uint64_t rows = world() * ((uint64_t{tokens} * topk + experts - 1u) / experts);
+            const uint64_t needed = local_experts * ((rows + p::kBlockM - 1u) / p::kBlockM) +
+                (shared ? d::ceil_div_u32(tokens, p::kBlockM) : 0u);
+            require(effective_block_slots() >= needed && !act_ring_slots,
+                    "GMM2 FIFO requires full activation storage and enough block slots to avoid reuse before DEnd");
+        }
         require(!(act_ring_slots > 0u && p::wpool_ring_slots(gmm_opt & ~3u) != 0u),
                 "--act-ring-slots cannot be combined with WPool Ring2/3 under interleaved distributed Dispatch");
         require(clock_align_lead_us >= 1000u && clock_align_lead_us <= 9000000u,
@@ -2127,7 +2138,7 @@ void execute(Runtime& rt, const Full5Options& o) {
 
     require(p::build_region_table(run.shape, priv, run.regions), "build_region_table failed");
     if (o.shared_emit == "swiglu" && o.shared) run.flags |= p::kFlagSwigluEmitEarlyShared;
-    require(p::valid_schedule(run), "unsupported WSG/ActReady/activation-ring configuration");
+    require(p::valid_schedule(run), "unsupported WSG/ActReady/FIFO/activation-ring configuration");
     if (o.combine_ready_ring && p::uses_one_word_dispatcher(run) &&
         run.regions.g_private.bytes >= p::kCombineReadyRingMinGPrivateBytes) {
         run.flags_ext |= p::kFlagExtCombineReadyRing;

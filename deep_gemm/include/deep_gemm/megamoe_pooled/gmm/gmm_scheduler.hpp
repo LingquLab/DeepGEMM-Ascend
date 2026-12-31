@@ -2385,6 +2385,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
     const uint32_t Amax = cfg.shape.a_max();
     const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
     const bool fast_act_done = kEnablePacedExt && ((cfg.w_pace_flags & 32u) != 0u);
+    const bool fixed_fifo = (cfg.w_pace_flags & kWsgPaceFlagGmm2Fifo) != 0u;
     const bool fast_sched = kEnablePacedExt && ((cfg.w_pace_flags & 64u) != 0u);
     [[maybe_unused]] const bool use_simt_poll = !kEnablePacedExt || ((cfg.w_pace_flags & 256u) != 0u);
     const bool tail_shared_g2 = kEnablePacedExt && ((cfg.w_pace_flags & 1024u) != 0u);
@@ -2518,6 +2519,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
     uint32_t discovered = 0u;
     uint32_t completed_blocks = 0u;
     uint32_t gmm1_staged_blocks = 0u;
+    Gmm2ReadyFifo fifo;
     bool sh_pre_pushed_done = false;
     uint32_t unknown_experts = L;
     uint32_t w1_unknown = L;
@@ -2613,6 +2615,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
                         if (pick_q < job_tail) {
                             auto& jb = jobs[pick_q];
                             const uint32_t n_tile = (pick_dom == 0u) ? jb.next_d0++ : jb.next_d1++;
+                            if (fixed_fifo) fifo.on_push(jb);
                             if (pick_dom == 0u && unissued_d0 > 0u) --unissued_d0;
                             if (pick_dom == 1u && unissued_d1 > 0u) --unissued_d1;
                             GmmTask t{};
@@ -2793,6 +2796,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
             n_tile = jb.next_d1++;
             if (unissued_d1 > 0u) --unissued_d1;
         }
+        if (fixed_fifo) fifo.on_push(jb);
         GmmTask t{};
         t.slot = jb.slot; t.gen = jb.gen; t.b = jb.b; t.layer = jb.layer;
         t.kind = jb.kind; t.expert = jb.expert; t.first = jb.first;
@@ -3064,6 +3068,22 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
     };
 
     auto admit_jobs = [&]() __aicore__ {
+        auto act_done = [&](uint32_t s) __aicore__ -> bool {
+            const uint32_t base = act_ready_flat_idx(s, 0u, Amax);
+            if constexpr (kEnablePacedExt) {
+                if (fast_act_done) {
+                    return MemOps::load32(sig_ptr(base_act_ready, base)) >= pst.s.slot_act_target[s];
+                }
+            }
+            const uint32_t count = !fixed_fifo ? 1u :
+                (blk_kind[s] == static_cast<uint8_t>(BlockKind::kRouted) ? A_routed : A_shared);
+            for (uint32_t a = 0u; a < count; ++a) {
+                if (MemOps::load32(sig_ptr(base_act_ready, base + a)) != blk_gen[s]) return false;
+            }
+            return true;
+        };
+        if (fixed_fifo) fifo.collect(rt_g2_exp_mask, rt_g2_exp, w2_ready_mask, act_done);
+
         constexpr uint32_t kMinHalfTiles = 32u;
         const bool need_d0 = (dom_cnt[0] > 0u) && (unissued_d0 < kMinHalfTiles);
         const bool need_d1 = (dom_cnt[1] > 0u) && (unissued_d1 < kMinHalfTiles);
@@ -3100,12 +3120,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
                     const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(bits));
                     bits &= (bits - 1ull);
                     const uint32_t s = (w << 6u) + b;
-                    const uint32_t obs = MemOps::load32(sig_ptr(base_act_ready, act_ready_flat_idx(s, 0u, Amax)));
-                    bool ready = (obs == blk_gen[s]);
-                    if constexpr (kEnablePacedExt) {
-                        if (fast_act_done) ready = (obs >= static_cast<uint32_t>(pst.s.slot_act_target[s]));
-                    }
-                    if (ready) {
+                    if (act_done(s)) {
                         return stage_job(s, 2u);
                     }
                 }
@@ -3115,7 +3130,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
 
         while (((dom_cnt[0] > 0u) && (unissued_d0 < kMinHalfTiles)) ||
                ((dom_cnt[1] > 0u) && (unissued_d1 < kMinHalfTiles))) {
-            const uint32_t g2_elig = rt_g2_exp_mask & w2_ready_mask;
+            const uint32_t g2_elig = fixed_fifo ? 0u : (rt_g2_exp_mask & w2_ready_mask);
             const uint32_t g1_elig = rt_g1_exp_mask & w1_ready_mask;
 
             if (!fast_sched) {
@@ -3133,7 +3148,11 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
             }
 
             bool staged = false;
-            if ((fast_sched || gmm2_burst) && g2_elig != 0u) {
+            if (fixed_fifo && fifo.can_admit(d_end_seen != 0u, nblocks)) {
+                if (!stage_job(fifo.next_slot(), 2u)) break;
+                ++fifo.admitted;
+                staged = true;
+            } else if ((fast_sched || gmm2_burst) && g2_elig != 0u) {
                 uint32_t em = g2_elig;
                 while (em != 0u && !staged) {
                     const uint32_t e = static_cast<uint32_t>(__builtin_ctz(em));
@@ -3244,6 +3263,10 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
                 if (rem == 0u) continue;
                 if (shared_only && jb.kind != static_cast<uint32_t>(BlockKind::kShared)) continue;
                 if (g2_only && jb.layer != 2u) continue;
+                if (fixed_fifo && jb.layer == 2u && jb.kind == static_cast<uint8_t>(BlockKind::kRouted)) {
+                    if (!fifo.is_front(jb.slot)) continue;
+                    return q;
+                }
                 if (fallback == 0xffffffffu) fallback = q;
                 if (jb.layer == 2u && aic_last_layer[w] == 1u &&
                     aic_last_slot[w] == static_cast<uint16_t>(jb.slot)) {
@@ -3412,6 +3435,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
                     ++jb.next_d1;
                     if (unissued_d1 > 0u) --unissued_d1;
                 }
+                if (fixed_fifo) fifo.on_push(jb);
                 aic_slot_job[w][0] = static_cast<uint16_t>(s);
                 if constexpr (kEnablePacedExt) {
                     pst.s.aic_slot_ntile[w][0] = static_cast<uint8_t>(plan.n_tile[w]);
@@ -3543,7 +3567,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
 
 template <typename MemOps>
 __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(const RunConfig& cfg) {
-    if (__builtin_expect(cfg.w_pace_flags == 0u && cfg.act_ring_slots == 0u, 1)) {
+    if (__builtin_expect((cfg.w_pace_flags & ~kWsgPaceFlagGmm2Fifo) == 0u && cfg.act_ring_slots == 0u, 1)) {
         run_gmm_spsc_1w_dispatcher_worker_impl<MemOps, false>(cfg);
     } else {
         run_gmm_spsc_1w_dispatcher_worker_impl<MemOps, true>(cfg);
@@ -3642,9 +3666,9 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_worker(
         const uint64_t word = MemOps::load64(&my_ring[ring_idx]);
         if (static_cast<uint32_t>(word >> 56u) != exp_ep) return false;
         unpack_spsc_1w_u64(word, B, out_task);
-        // Unified G2 jobs are issued only after every S slice retires.
+        // Both unified and FIFO G2 jobs wait for every S slice to retire.
         // Keep the full ten-bit first-block field available in both modes.
-        if (unified && out_task.layer == 2u) {
+        if ((unified || (cfg.w_pace_flags & kWsgPaceFlagGmm2Fifo)) && out_task.layer == 2u) {
             out_task.flags |= static_cast<uint32_t>(GmmTaskFlags::kAllActReady);
         }
         out_seq = next_seq;

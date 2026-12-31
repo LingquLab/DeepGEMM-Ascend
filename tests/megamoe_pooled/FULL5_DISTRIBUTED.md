@@ -71,6 +71,36 @@ NNODES=2 NODE_RANK="$NODE_RANK" MASTER_ADDR="$MASTER_ADDR" \
 多机比较需要所有节点通过，并记录 rank 0 的端口回读和每轮最慢 rank 的耗时。
 第三个目录可传入 dev M128 构建，追加独立 D/C 的同配置对照。
 
+#### GMM2 固定水线 FIFO 对照
+
+在 `run_full5_distributed.py` 加 `--gmm2-fifo 1` 即可启用。该选项设置
+`w_pace_flags` 的 bit 13（8192）。默认关闭，可在同一份二进制上比较。SPSC-1W 和
+统一 WSG 调度器都支持，M128 和 M256 均保留 3 个路由 block。
+
+- 调度器观察到整个 block 的 SwiGLU 和对应的 W2 都已完成时才入队。SPSC-1W
+  检查所有切片的代次，开启 bit 5 时检查整块计数。WSG 统计剩余切片。
+  同一轮发现的多个 block 按本地专家号、槽号升序入队。
+- 3 个 Ready 时保留全部，4 个时放行队首 1 个，6 个时放行最早 3 个。
+  GMM1 暂时缺任务时仍保留水线。两个域按 FIFO 顺序下发路由 GMM2 的 tile，
+  各 AIC 可以并行执行，完成顺序可能不同。
+- 收到 DEnd 且最后一个 GMM1 tile 已下发后，水线降为 0，此后新就绪的 block
+  也直接放行。共享专家 GMM2 仍走原有尾部逻辑，不计入这 3 个。
+- 使用默认的完整激活存储和自动 block 槽数。固定顺序的 WPool Ring 在首次复用
+  W2 槽位之前先发完其余 W1，防止保留的 GMM2 阻塞后续 GMM1。动态独立调度
+  W1、W2 的路径维持原顺序。
+
+以下命令在每台机器各运行一次。两机使用相同的 `MASTER_ADDR` 和不同的 `NODE_RANK`。
+将构建目录换成 `.build/m256` 可测 M256。
+
+```bash
+for fifo in 0 1; do
+    python3 tests/megamoe_pooled/run_full5_distributed.py --build-dir .build/m128 \
+        --nnodes 2 --node-rank "$NODE_RANK" --master-addr "$MASTER_ADDR" --master-port "$((39400 + fifo))" \
+        --tokens 1024 --split32 1 --qp-ports mixed --combine-intra mesh --combine-ready-ring 1 \
+        --verify 1 --iterations 34 --warmup 1 --cold-l2 1 --gmm2-fifo "$fifo"
+done
+```
+
 ### 2.2 4 机 32P（EP32，384 专家 `L=12` 或 192 专家 `L=6`）
 
 将 `<MASTER_IP>` 替换为 0 号机的集群可达 IPv4；在 4 台机器上分别设置 `--node-rank 0 / 1 / 2 / 3` 同时启动（每轮换新测试可用不同 `--domain` 避免端口占用，实际监听端口为 `master-port + domain`）：

@@ -32,6 +32,56 @@ struct ActivationCredits {
     }
 };
 
+// Dispatcher-local FIFO shared by SPSC-1W and unified WSG. A physical slot
+// cannot be reused until its G2 retires, so at most B entries can be live.
+// [issued, admitted) is in the job pool, [admitted, ready) is waiting.
+struct Gmm2ReadyFifo {
+    uint8_t slots[kUnifiedMaxBlocks];
+    uint32_t issued = 0u;
+    uint32_t admitted = 0u;
+    uint32_t ready = 0u;
+    uint32_t g1_issued = 0u;
+
+    // Observe readiness even when the job pool is full. Break ties in a
+    // single poll by expert, then slot. Remove each observed slot exactly once.
+    template <typename ActDone>
+    __aicore__ void collect(uint32_t& pending, uint64_t blocks[][2], uint32_t w2_ready, ActDone act_done) {
+        uint32_t experts = pending & w2_ready;
+        while (experts) {
+            const uint32_t e = static_cast<uint32_t>(__builtin_ctz(experts));
+            experts &= experts - 1u;
+            for (uint32_t i = 0u; i < 2u; ++i) {
+                uint64_t bits = blocks[e][i];
+                while (bits) {
+                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(bits));
+                    bits &= bits - 1ull;
+                    const uint32_t s = i * 64u + bit;
+                    if (!act_done(s)) continue;
+                    blocks[e][i] &= ~(1ull << bit);
+                    slots[ready++ % kUnifiedMaxBlocks] = static_cast<uint8_t>(s);
+                }
+            }
+            if (!(blocks[e][0] | blocks[e][1])) pending &= ~(1u << e);
+        }
+    }
+
+    __aicore__ bool can_admit(bool d_end, uint32_t nblocks) const {
+        const bool drain = d_end && g1_issued == nblocks;
+        return ready - admitted > (drain ? 0u : kGmm2FifoReserve);
+    }
+    __aicore__ uint32_t next_slot() const { return slots[admitted % kUnifiedMaxBlocks]; }
+    __aicore__ bool is_front(uint32_t s) const { return slots[issued % kUnifiedMaxBlocks] == s; }
+
+    // Called after advancing a job's tile cursor, including Wave-0. Count
+    // actual queue assignments in both domains, not staging or retirement.
+    template <typename Job>
+    __aicore__ void on_push(const Job& job) {
+        if (job.next_d0 != job.split_n || job.next_d1 != job.num_tiles) return;
+        if (job.layer == 1u) ++g1_issued;
+        else if (job.kind == static_cast<uint8_t>(BlockKind::kRouted)) ++issued;
+    }
+};
+
 // G is the single producer. Each C sender has an independent sequence.
 // Both schedulers retire tiles after FIX -> S and DSB_DDR on the AIC.
 template <typename MemOps>
@@ -441,6 +491,7 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
     //   - Fallback (rot8 / legacy): 8 balanced chains across K32 with w_gran = 32 (1 hop/expert).
     const bool w_flat_dom = ((cfg.w_pace_flags & 16u) != 0u) || (cfg.w_pace_period_cyc != 0u);
     const bool fast_sched = ((cfg.w_pace_flags & 64u) != 0u);
+    const bool fixed_fifo = (cfg.w_pace_flags & kWsgPaceFlagGmm2Fifo) != 0u;
     const bool tail_shared_g2 = ((cfg.w_pace_flags & 1024u) != 0u);
     const uint32_t g_depth = fast_sched ? 4u : kUnifiedGDepth;
     const uint32_t act_ring_slots = cfg.act_ring_slots;
@@ -510,6 +561,7 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
     uint32_t g_shutdown_sent_mask = 0u;
     uint32_t discovered = 0u;
     uint32_t gmm1_staged_blocks = 0u;
+    Gmm2ReadyFifo fifo;
     uint32_t inflight_g_jobs = 0u;
     uint32_t unissued_d0 = 0u;
     uint32_t unissued_d1 = 0u;
@@ -625,6 +677,7 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
                     if (pick_q < job_tail) {
                         auto& jb = jobs[pick_q];
                         const uint32_t n_tile = (dom == 0u) ? jb.next_d0++ : jb.next_d1++;
+                        if (fixed_fifo) fifo.on_push(jb);
                         if (dom == 0u && unissued_d0 > 0u) --unissued_d0;
                         if (dom == 1u && unissued_d1 > 0u) --unissued_d1;
                         const uint32_t tflags = (dom != g_dom[w]) ? 2u : 0u;
@@ -887,17 +940,7 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
     uint16_t w_task_rem[32];
     for (uint32_t t = 0u; t < total_w_tasks; ++t) {
         uint32_t ly = 0u, ex = 0u;
-        if (w_alt_single) {
-            ly = t & 1u;
-            ex = t >> 1u;
-        } else {
-            const uint32_t grp = t >> 2u;
-            const uint32_t gbase = grp << 1u;
-            const uint32_t gsz = (gbase + 2u <= L) ? 2u : (L - gbase);
-            const uint32_t rem = t - (grp << 2u);
-            ly = (rem < gsz) ? 0u : 1u;
-            ex = gbase + (rem < gsz ? rem : (rem - gsz));
-        }
+        decode_weight_task(t, L, w_alt_single, fixed_fifo && !w_dyn_ring ? w_ring : 0u, ly, ex);
         const uint32_t nb = (ly == 0u) ? A_routed : O;
         const uint32_t steps = w_flat_dom ? 1u : ((nb + w_gran - 1u) / w_gran);
         w_task_layer[t] = static_cast<uint8_t>(ly);
@@ -1260,9 +1303,14 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
             return false;
         };
 
+        if (fixed_fifo) {
+            // WSG sets rt_g2_exp only when blk_s_rem reaches zero.
+            fifo.collect(rt_g2_exp_mask, rt_g2_exp, w2_ready_mask,
+                         [](uint32_t) __aicore__ { return true; });
+        }
         while (((dom_cnt_g[0] > 0u) && (unissued_d0 < kMinHalfTiles)) ||
                ((dom_cnt_g[1] > 0u) && (unissued_d1 < kMinHalfTiles))) {
-            const uint32_t g2_elig = rt_g2_exp_mask & w2_ready_mask;
+            const uint32_t g2_elig = fixed_fifo ? 0u : (rt_g2_exp_mask & w2_ready_mask);
             const uint32_t g1_elig = rt_g1_exp_mask & w1_ready_mask;
 
             if (!fast_sched) {
@@ -1280,7 +1328,11 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
             }
 
             bool staged = false;
-            if ((fast_sched || gmm2_burst) && g2_elig != 0u) {
+            if (fixed_fifo && fifo.can_admit(d_end_seen != 0u, nblocks)) {
+                if (!stage_g_job(fifo.next_slot(), 2u)) break;
+                ++fifo.admitted;
+                staged = true;
+            } else if ((fast_sched || gmm2_burst) && g2_elig != 0u) {
                 const uint32_t e = static_cast<uint32_t>(__builtin_ctz(g2_elig));
                 staged = stage_g_job(detail::u3_mfirst(rt_g2_exp[e]), 2u);
             }
@@ -1369,6 +1421,10 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
                 const bool has = (dom == 0u) ? (jb.next_d0 < jb.split_n) : (jb.next_d1 < jb.num_tiles);
                 if (!has) continue;
                 if (shared_only && jb.kind != static_cast<uint8_t>(BlockKind::kShared)) continue;
+                if (fixed_fifo && jb.layer == 2u && jb.kind == static_cast<uint8_t>(BlockKind::kRouted)) {
+                    if (!fifo.is_front(jb.slot)) continue;
+                    return q;
+                }
                 if (fb == 0xffffffffu) fb = q;
                 if (!(jb.layer == 2u && g_last_layer[w] == 1u &&
                       g_last_slot[w] == static_cast<uint16_t>(jb.slot))) {
@@ -1405,6 +1461,7 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
                     n_tile = jb.next_d1++;
                     if (unissued_d1 > 0u) --unissued_d1;
                 }
+                if (fixed_fifo) fifo.on_push(jb);
                 uint32_t tflags = static_cast<uint32_t>(jb.flags) | ((chosen_dom != my_dom) ? 2u : 0u);
                 if (fast_sched && jb.kind == static_cast<uint8_t>(BlockKind::kRouted) &&
                     jb.expert < kUnifiedNtExpCap && n_tile < kUnifiedMaxNTile &&

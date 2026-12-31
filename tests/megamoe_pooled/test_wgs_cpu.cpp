@@ -832,6 +832,13 @@ void test_schedule_contract() {
     CHECK(valid_schedule(cfg));
     cfg.reserved |= kGmmOptWPoolRing2;
     CHECK(!valid_schedule(cfg));
+    cfg.w_pace_flags = kWsgPaceFlagGmm2Fifo;
+    cfg.reserved = 1u << 27;
+    CHECK(!valid_schedule(cfg));
+    cfg.act_ring_slots = 0u;
+    CHECK(valid_schedule(cfg));
+    cfg.shape.num_block_slots = 3u;
+    CHECK(!valid_schedule(cfg));
 
     ActivationCredits credits{};
     credits.init(3u);
@@ -873,6 +880,12 @@ void test_unified_wsg_simt_scheduler() {
         {kGmmOptWPoolRing3, 0u, 1u | 16u | 64u | 256u, false},
         // Non-unified SPSC-1W Scheme B (kFlagSwigluEmitEarlyShared) + flat_dom + depth=4 + TailSharedG2 + SharedSteal + SIMT push
         {kGmmOptWPoolRing3, kFlagSwigluEmitEarlyShared, 1u | 16u | 64u | 256u | 1024u | 2048u | 4096u, false},
+        // Only three G2s can become ready before W2[3] reuses W2[0].
+        // Even with FIFO holding all three, W1[4..5] must still make progress.
+        {kGmmOptWPoolRing3, weights::kFlagWeightsRotateEnable, kWsgPaceFlagGmm2Fifo, false},
+        {kGmmOptWPoolRing3, 0u, kWsgPaceFlagGmm2Fifo | 16u | 64u, false},
+        {kGmmOptWPoolRing3, 0u, kWsgPaceFlagGmm2Fifo, true},
+        {kGmmOptWPoolRing2, 0u, kWsgPaceFlagGmm2Fifo | 16u | 64u, true},
     };
     for (const auto& c : cases) {
         WgsEnv env;

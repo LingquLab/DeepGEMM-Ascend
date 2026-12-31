@@ -33,6 +33,7 @@ inline constexpr uint32_t kBlockN = DEEP_GEMM_POOLED_BLOCK_N;
 inline constexpr uint32_t kBlockK = DEEP_GEMM_POOLED_BLOCK_K;
 
 inline constexpr uint32_t kGmm2BurstWatermark = kBlockM >= 256u ? 2u : 3u;
+inline constexpr uint32_t kGmm2FifoReserve = 3u;
 inline constexpr uint32_t kMxGroupSize = 32u;
 inline constexpr uint32_t kMxSfDivisor = MX_SF_DIVISOR;  // 64
 
@@ -156,7 +157,9 @@ inline constexpr uint32_t kFlagExtCombineReadyRing = 1u << 0;
 //   bit 10 (1024) : tail_shared_g2 (StrictTailShG2 + SharedW last-reader L2 demote)
 //   bit 11 (2048) : shared_steal (O(need) rotated idle-only peer steal)
 //   bit 12 (4096) : simt_push (32-lane SIMT scatter push64)
+//   bit 13 (8192) : FIFO for fully ready routed GMM2 blocks, retaining three until GMM1 issue ends
 //   bit 15 (32768): unified_wsg_simt_sched (single borrowed AIV manages W+S+G via 1-word SPSC rings)
+inline constexpr uint32_t kWsgPaceFlagGmm2Fifo = 1u << 13;
 inline constexpr uint32_t kWsgPaceFlagUnifiedSched = 1u << 15;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS

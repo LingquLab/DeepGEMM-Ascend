@@ -509,19 +509,7 @@ __aicore__ inline void run_weights_worker_rotate(
         return MemOps::load32(&coord->stop_epoch) == plan.epoch;
     };
 
-    auto decode_task = [&](uint32_t idx, uint32_t& layer, uint32_t& expert) __aicore__ {
-        if (alt_single) {
-            layer = idx & 1u;
-            expert = idx >> 1u;
-        } else {
-            const uint32_t group = idx >> 2u;
-            const uint32_t g_base = group << 1u;
-            const uint32_t g_size = (g_base + 2u <= L) ? 2u : (L - g_base);
-            const uint32_t rem = idx - (group << 2u);
-            layer = (rem < g_size) ? 0u : 1u;
-            expert = g_base + (rem < g_size ? rem : (rem - g_size));
-        }
-    };
+    const uint32_t fifo_ring = (plan.w_pace_flags & kWsgPaceFlagGmm2Fifo) ? wpool_ring_slots(plan.reserved) : 0u;
 
     auto probe_skip_empty = [&](uint32_t task, uint32_t layer_idx, uint32_t expert, bool& skip_empty) __aicore__ -> bool {
         skip_empty = false;
@@ -675,7 +663,7 @@ __aicore__ inline void run_weights_worker_rotate(
 
     if (!failed && fast_e0 && total_tasks > 0u) {
         uint32_t layer_idx = 0u, expert = 0u;
-        decode_task(0u, layer_idx, expert);
+        decode_weight_task(0u, L, alt_single, fifo_ring, layer_idx, expert);
         const uint32_t slot = (w_ring != 0u) ? (expert % w_ring) : expert;
         bool skip_empty = false;
         if (probe_skip_empty(0u, layer_idx, expert, skip_empty)) {
@@ -726,7 +714,7 @@ __aicore__ inline void run_weights_worker_rotate(
         uint32_t total_turns = 0u;
         for (uint32_t task = start_task; task < total_tasks; ++task) {
             uint32_t tl = 0u, te = 0u;
-            decode_task(task, tl, te);
+            decode_weight_task(task, L, alt_single, fifo_ring, tl, te);
             const uint32_t n_blocks = plan.layer_n_blocks(tl);
             total_turns += (n_blocks + gran - 1u) / gran;
         }
@@ -734,7 +722,7 @@ __aicore__ inline void run_weights_worker_rotate(
         uint32_t turn = 0u;
         for (uint32_t task = start_task; task < total_tasks && !failed; ++task) {
             uint32_t layer_idx = 0u, expert = 0u;
-            decode_task(task, layer_idx, expert);
+            decode_weight_task(task, L, alt_single, fifo_ring, layer_idx, expert);
             const uint32_t n_blocks = plan.layer_n_blocks(layer_idx);
             const uint32_t steps = (n_blocks + gran - 1u) / gran;
             const uint32_t expected_chunks = active_chains * steps;
@@ -1064,13 +1052,18 @@ __attribute__((noinline)) __aicore__ void run_weights_worker_flat_dom(
         return plan_any_stop_incremental<MemOps>(plan, abort_scan, 2u);
     };
 
-    for (uint32_t e = 0u; e < L && !failed; ++e) {
-        uint32_t block_count = 0u, obs_epoch = 0u;
-        const auto probe = probe_expert_count_plan<MemOps>(plan, e, block_count, obs_epoch);
-        const bool skip_empty = (probe == ExpertCountProbe::kReady && block_count == 0u);
-        const uint32_t slot = (w_ring != 0u) ? (e % w_ring) : e;
-
-        for (uint32_t layer_idx = 0u; layer_idx < kWeightLayers && !failed; ++layer_idx) {
+    const uint32_t fifo_ring = (plan.w_pace_flags & kWsgPaceFlagGmm2Fifo) ? w_ring : 0u;
+    for (uint32_t pair = 0u; pair < L && !failed; ++pair) {
+        bool skip_empty = false;
+        for (uint32_t i = 0u; i < kWeightLayers && !failed; ++i) {
+            uint32_t layer_idx, e;
+            decode_weight_task(pair * kWeightLayers + i, L, true, fifo_ring, layer_idx, e);
+            if (i == 0u || fifo_ring) {
+                uint32_t block_count = 0u, obs_epoch = 0u;
+                const auto probe = probe_expert_count_plan<MemOps>(plan, e, block_count, obs_epoch);
+                skip_empty = (probe == ExpertCountProbe::kReady && block_count == 0u);
+            }
+            const uint32_t slot = (w_ring != 0u) ? (e % w_ring) : e;
             if (w_ring != 0u && e >= w_ring) {
                 const uint32_t prev_e = e - w_ring;
                 auto* pf = signal_ptr(plan.workspace_base, plan.layer_free_region(layer_idx), prev_e);

@@ -2101,7 +2101,7 @@ static void test_full5_step_c1_gmm_direct_shared_atomic_y() {
 
 // Case 12: End-to-end 5-pool bit-27 SPSC-1W + Scheme B zero-delay autonomous Wave-0 SharedGMM1
 // + WPool Ring3 + SwiGLU HalfA + Fused DC32 sentinel Reduce across 2 epochs (exact Y).
-static void test_full5_spsc1w_scheme_b_ring3_multi_epoch() {
+static void test_full5_spsc1w_scheme_b_ring3_multi_epoch(bool fifo) {
     const uint32_t R = 2u, L = 4u, E = R * L, F = 1u, T = 140u, Tmax = 140u, P = 2u, H = 1024u, I = 512u, B = 12u;
     const uint32_t ng = 4u, nw = 8u, ns = 8u, nd = 32u, nc = 0u;
     const uint32_t fused_flags = kFlagFusedDispatchCombine32 | kFlagSwigluEmitEarlyShared;
@@ -2117,6 +2117,7 @@ static void test_full5_spsc1w_scheme_b_ring3_multi_epoch() {
                   /*fp32=*/false, /*rms=*/false, 7.0f, fused_flags);
         auto& st = *ranks[r];
         st.cfg.reserved = gmm_opt;
+        if (fifo) st.cfg.w_pace_flags |= kWsgPaceFlagGmm2Fifo;
         // Place 2 AICs on Half 0 (phys 0,1) and 2 AICs on Half 1 (phys 16,17) to exercise dual-half Wave-0
         for (uint32_t p = 0u; p < kMaxAICores; ++p) {
             st.cfg.pool_map.aic_pool[p] = kNone;
@@ -2163,7 +2164,7 @@ static void test_full5_spsc1w_scheme_b_ring3_multi_epoch() {
         }
         verify_cluster_output_y(ranks);
     }
-    std::printf("[PASS] test_full5_spsc1w_scheme_b_ring3_multi_epoch (R=2, L=4 Ring3, T=140 dual-half Scheme B, ep 1->2 exact Y)\n");
+    std::printf("[PASS] test_full5_spsc1w_scheme_b_ring3_multi_epoch (R=2, L=4 Ring3, T=140 dual-half Scheme B, G2 FIFO=%d, ep 1->2 exact Y)\n", fifo);
 }
 
 // Case 13: Batch 3 full 5-pool end-to-end test combining Scheme B + Opt1 tail-flush +
@@ -2281,7 +2282,8 @@ int main() {
     test_full5_fused_dc32_sentinel_multi_epoch();
     test_full5_sentinel_fp32_rms_topk8();
     test_full5_step_c1_gmm_direct_shared_atomic_y();
-    test_full5_spsc1w_scheme_b_ring3_multi_epoch();
+    test_full5_spsc1w_scheme_b_ring3_multi_epoch(false);
+    test_full5_spsc1w_scheme_b_ring3_multi_epoch(true);
     test_full5_batch3_spsc1w_scheme_b_ready_ring();
     std::printf("ALL Stage 4 FULL 5-POOL (D+W+G+S+C) CPU integration tests PASSED.\n");
     return 0;

@@ -17,7 +17,7 @@ inline constexpr uint32_t kCmdFinish = 2u;
 inline constexpr uint32_t kCmdAbort = 3u;
 inline constexpr uint32_t kCmdExpandAndFinish = 4u;
 
-inline constexpr uint32_t kDefaultMaxChunkK32 = 5u;  // K160 -> 240 KiB double-buffered UB (verified on A5)
+inline constexpr uint32_t kDefaultMaxChunkK32 = kBlockN == 256u ? 10u : 5u;  // 240 KiB double-buffered
 
 // Optional RunConfig::flags[16..31] toggles for half-domain baton-relay rotation (0 = disabled).
 inline constexpr uint32_t kFlagWeightsRotateEnable = 1u << 16;

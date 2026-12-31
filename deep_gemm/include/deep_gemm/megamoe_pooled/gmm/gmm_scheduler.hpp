@@ -2300,6 +2300,39 @@ __aicore__ inline void spsc_1w_build_wave0_plan(
     }
 }
 
+// Match distribute<..., false>'s first depth level, ordered by logical
+// worker ID within each physical domain (including permuted pool maps).
+__aicore__ inline bool unified_wave0_task_for_worker(
+    const RunConfig& cfg, uint32_t worker_id, GmmTask& task
+) {
+    if (!wsg::wave0_enabled(cfg) || worker_id >= kMaxAICores) return false;
+    uint32_t left = 0u;
+    for (uint32_t i = 0; i < kNumAICoresPerDomain; ++i)
+        left |= 1u << cfg.pool_map.aic_local_id[i];
+    const uint32_t bit = 1u << worker_id;
+    const bool right = !(left & bit);
+    uint32_t rank = __builtin_popcount((right ? ~left : left) & (bit - 1u));
+    const uint32_t n = cfg.shape.a_shared();
+    for (uint32_t s = 0; s < wsg::kFirstWindow; ++s) {
+        const uint32_t split = half_domain_split_n(n, s, (cfg.reserved & 524288u) != 0u);
+        const uint32_t count = right ? n - split : split;
+        if (rank < count) {
+            task = GmmTask{};
+            task.slot = task.b = s;
+            task.gen = task.layer = 1u;
+            task.kind = static_cast<uint32_t>(BlockKind::kShared);
+            task.expert = kNone;
+            task.first = s * kBlockM;
+            const uint32_t rem = cfg.shape.num_tokens - task.first;
+            task.valid = rem < kBlockM ? rem : kBlockM;
+            task.n_tile = (right ? split : 0u) + rank;
+            return true;
+        }
+        rank -= count;
+    }
+    return false;
+}
+
 __aicore__ inline bool spsc_1w_wave0_task_for_worker(
     const RunConfig& cfg, uint32_t worker_id, GmmTask& out_task
 ) {
@@ -3686,7 +3719,8 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_worker(
     GmmTask cur_task{};
     uint32_t cur_seq = 0u;
     const bool unified = unified_wsg_eligible(cfg);
-    if (!unified && spsc_1w_wave0_task_for_worker(cfg, worker_id, cur_task)) {
+    if (unified ? unified_wave0_task_for_worker(cfg, worker_id, cur_task)
+                : spsc_1w_wave0_task_for_worker(cfg, worker_id, cur_task)) {
         cur_seq = 1u;
         next_seq = 2u;
         have_prefetched = true;

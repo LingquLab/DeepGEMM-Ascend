@@ -15,17 +15,17 @@ namespace deep_gemm::megamoe_pooled::weights {
 
 template <uint32_t kMaxChunkK32 = kDefaultMaxChunkK32>
 struct AivK32DoubleBufferExpander {
-    static_assert(kMaxChunkK32 >= 1u && kMaxChunkK32 <= 5u,
-                  "kMaxChunkK32 must be in [1, 5] (48..240 KiB double-buffered UB)");
+    static_assert(kMaxChunkK32 >= 1u && kMaxChunkK32 <= kDefaultMaxChunkK32,
+                  "K32 chunk must fit both ping-pong buffers");
 
-    static constexpr uint32_t kStripInBytes = kBlockN * (kMxGroupSize / 2u);   // 8 KiB
-    static constexpr uint32_t kStripOutBytes = kBlockN * kMxGroupSize;         // 16 KiB
+    static constexpr uint32_t kStripInBytes = kBlockN * (kMxGroupSize / 2u);   // N512: 8 KiB, N256: 4 KiB
+    static constexpr uint32_t kStripOutBytes = kBlockN * kMxGroupSize;         // N512: 16 KiB, N256: 8 KiB
     static constexpr uint32_t kMaxInBytes = kMaxChunkK32 * kStripInBytes;
     static constexpr uint32_t kMaxOutBytes = kMaxChunkK32 * kStripOutBytes;
     static_assert(2u * (kMaxInBytes + kMaxOutBytes) <= UBSizeBytes,
                   "Double-buffered K32 chunks exceed Ascend A5 256 KiB UB capacity");
 
-    // Persistent cross-slice/cross-expert deadline state for optional K160 HBM-read pacing.
+    // Persistent cross-slice/cross-expert deadline state for optional HBM-read pacing.
     uint64_t pace_next_due = 0ull;
 
     __aicore__ static __forceinline__ void cast_k32_chunk(
@@ -36,10 +36,29 @@ struct AivK32DoubleBufferExpander {
             case 2u: mega_moe::vf_cast_fp4_to_fp8_scaled<2u * kBlockN * kMxGroupSize>(src, dst); break;
             case 3u: mega_moe::vf_cast_fp4_to_fp8_scaled<3u * kBlockN * kMxGroupSize>(src, dst); break;
             case 4u: mega_moe::vf_cast_fp4_to_fp8_scaled<4u * kBlockN * kMxGroupSize>(src, dst); break;
-            default:
-                if constexpr (kMaxChunkK32 >= 5u) {
+            case 5u:
+                if constexpr (kMaxChunkK32 >= 5u)
                     mega_moe::vf_cast_fp4_to_fp8_scaled<5u * kBlockN * kMxGroupSize>(src, dst);
-                }
+                break;
+            case 6u:
+                if constexpr (kMaxChunkK32 >= 6u)
+                    mega_moe::vf_cast_fp4_to_fp8_scaled<6u * kBlockN * kMxGroupSize>(src, dst);
+                break;
+            case 7u:
+                if constexpr (kMaxChunkK32 >= 7u)
+                    mega_moe::vf_cast_fp4_to_fp8_scaled<7u * kBlockN * kMxGroupSize>(src, dst);
+                break;
+            case 8u:
+                if constexpr (kMaxChunkK32 >= 8u)
+                    mega_moe::vf_cast_fp4_to_fp8_scaled<8u * kBlockN * kMxGroupSize>(src, dst);
+                break;
+            case 9u:
+                if constexpr (kMaxChunkK32 >= 9u)
+                    mega_moe::vf_cast_fp4_to_fp8_scaled<9u * kBlockN * kMxGroupSize>(src, dst);
+                break;
+            case 10u:
+                if constexpr (kMaxChunkK32 >= 10u)
+                    mega_moe::vf_cast_fp4_to_fp8_scaled<10u * kBlockN * kMxGroupSize>(src, dst);
                 break;
         }
     }
@@ -181,7 +200,7 @@ struct AivK32DoubleBufferExpander {
     // Flattened 1D contiguous K32-strip expander across [strip_begin, strip_end), where
     // strip_idx = n * num_k32 + k32. Because w4_l1/w4_l2 and w1_pool/w2_pool are laid out
     // contiguously in (n, k32) order, strips cross N-block boundaries seamlessly at full
-    // K160 chunk size (zero tail fragmentation) with optional K160 HBM-read pacing.
+    // K160 chunk size (zero tail fragmentation) with optional HBM-read pacing.
     template <typename StopFn>
     __aicore__ inline bool expand_worker_flat_strips(
         const WeightsPlan& plan, uint32_t layer_idx, uint32_t expert, uint32_t slot,

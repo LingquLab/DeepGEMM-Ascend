@@ -178,6 +178,37 @@ H=5120、I=2304，6 个路由专家、top-k=6、1 个共享专家。`unified` �
 `WGS_US` 仅统计三池联合内核的 ACL Event 时间，单位为微秒，恢复信号、清缓存和回读在计时区间外完成。
 该时间包含计算与调度的重叠，不能直接用作调度 AIV 的单轮耗时。
 
+#### 阶段一分项对照
+
+`stage1` 和 `stage1-skewed` 使用相同的均衡和偏斜负载，改由 S 实际发布共享块，
+主机只预置路由块。按 [TileXR gsw-ideal](https://github.com/LingquLab/TileXR/tree/9dd06259a8d4b7dd998d559e6bcb855ec8ee508b/examples/gsw_ideal)
+单调度核的分配方式，物理 AIV 1 负责调度，3、7、…、63 负责 W，5、9、…、61 负责 S。
+AIV0 子核留空。G 仍用 32 个 AIC。此分配与五池 Split32 的平衡布局一致。
+
+```bash
+for mode in stage1 stage1-skewed stage1-tail; do
+    /tmp/wgs_stage2_npu_host /tmp/wgs_stage2_npu.o "$DEVICE" "$mode" \
+        "$PREVIOUS_OBJ" "$WAVE0_OBJ" "$PAIRED_OBJ"
+done
+```
+
+可从右向左省略最多三个对照文件。它们必须与当前分块匹配，并使用 32 B 完成槽和 8 B
+输入就绪字。旧版 `unified` 模式的可选对照文件使用更早的 64 B 完成槽布局，两者不能混用。
+输出第一项作为逐位对照。省略全部对照文件时只能检查当前实现内部一致性。
+
+| 输出名 | 相对前一阶段的变化 |
+|---|---|
+| previous | 改动前的内核与原单卡核位置 |
+| map | 只改变核位置，沿用 previous 内核 |
+| wave0 | AIC 自启第一项共享 GMM1，调度核统一登记完成 |
+| paired | N256 双行 SwiGLU，TileM=64。N512 跳过这一项 |
+| w16 | 域内连续 N×K32 切分，16 个 W 同时工作。N256 使用 K320，N512 沿用 K160 |
+| pace* | 基于 w16 扫描单核目标读带宽。W1 专家 0 不限速，后续按核错相 |
+
+`stage1-tail` 保持 BS1024 和路由行总数，拆分三对专家的尾块，覆盖 1、63、65 行、
+逐行变化的 alpha 和不能精确转换为 BF16 的裁剪值 6.91。比较 Z 时仅忽略各块的无效填充行。
+这组用例增加了三个 block，耗时应在同一模式内比较。
+
 ---
 
 ## 5. 阶段 3 四池联调（① D + ② W + ③ G + ④ S，Mock Free）

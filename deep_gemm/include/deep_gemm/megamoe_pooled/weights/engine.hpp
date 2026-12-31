@@ -847,7 +847,7 @@ __aicore__ inline void run_weights_worker_rotate(
 }
 
 // Unified 1-AIV SIMT Scheduler consumer fast path for Pool W (kWsgPaceFlagUnifiedSched):
-// Pops 1-word 64-bit micro-tasks (layer, expert, slot, n_begin..n_end, k32_begin..k32_end)
+// Pops 1-word 64-bit micro-tasks (layer, expert, slot, strip_begin..strip_end)
 // from g_private w_ring[local_id], expands via MTE2/V/MTE3, and reports monotonic w_done_seq.
 // Zero atomics, zero WFree/ExpertBlockCount polling, zero wake_flag contention.
 template <typename MemOps, typename Expander>
@@ -926,12 +926,11 @@ __attribute__((noinline)) __aicore__ void run_weights_worker_unified_spsc(
             break;
         }
 
-        const K32Range range{wt.k32_begin, wt.k32_end, wt.n_begin, wt.n_end};
-        if (range.count() > 0u && wt.n_begin < wt.n_end) {
+        if (wt.strip_begin < wt.strip_end) {
             const uint64_t t_exp0 = (my_timing != nullptr || my_wt != nullptr) ? MemOps::now_cycle() : 0u;
-            const bool ok = detail::call_expand_n_range(
+            const bool ok = detail::call_expand_flat_strips(
                 expander, plan, wt.layer, wt.expert, wt.slot,
-                wt.n_begin, wt.n_end, range, fast_should_stop
+                wt.strip_begin, wt.strip_end, fast_should_stop
             );
             if (my_timing != nullptr || my_wt != nullptr) {
                 const uint64_t t_exp1 = MemOps::now_cycle();
@@ -941,8 +940,7 @@ __attribute__((noinline)) __aicore__ void run_weights_worker_unified_spsc(
                                wt.expert, wt.slot, wt.layer);
             }
             if (!ok) break;
-            const uint64_t strips =
-                static_cast<uint64_t>(range.count()) * static_cast<uint64_t>(wt.n_end - wt.n_begin);
+            const uint64_t strips = wt.strip_end - wt.strip_begin;
             total_k32_strips += strips;
             total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
         }

@@ -225,6 +225,7 @@ std::vector<uint64_t> replay_wsg(uint32_t burst, bool interleaved) {
     constexpr uint32_t blocks = per_expert * 7u;
     cfg.shape = {16u, 0u, 96u, 1u, 1024u, 1024u, 6u, 5120u, 2304u, blocks, 0u};
     cfg.pool_map = make_pool_map(32, 16, 16, 16, 16);
+    if (burst == 4u) cfg.flags |= kFlagSwigluEmitEarlyShared;
     if (interleaved) {
         for (uint32_t w = 0; w < 32; ++w) cfg.pool_map.aic_local_id[w] = (w % 16u) * 2u + w / 16u;
     }
@@ -250,7 +251,9 @@ std::vector<uint64_t> replay_wsg(uint32_t burst, bool interleaved) {
         block_slot_ptr(cfg.workspace_base, r, s)->desc = {1u, s, uint32_t(shared), e, first, kBlockM};
         script.publish(r.plan_ready, s);
         script.publish(r.x_ready, s);
-        *wsg_input_ptr(cfg.workspace_base, r.g_private, s) = wsg_pack_input(1u, e, first, kBlockM);
+        // Wave-0 must work even when S has yet to publish the first slots.
+        if (burst != 4u || s >= wsg::kFirstWindow)
+            *wsg_input_ptr(cfg.workspace_base, r.g_private, s) = wsg_pack_input(1u, e, first, kBlockM);
     }
     script.publish(r.nblocks, 0, blocks);
     script.publish(r.d_end, 0);
@@ -260,6 +263,23 @@ std::vector<uint64_t> replay_wsg(uint32_t burst, bool interleaved) {
     ReplayMemOps::routed_s = ReplayMemOps::routed_g2 = 0u;
     ReplayMemOps::burst = burst;
     run_gmm_dispatcher_worker<ReplayMemOps>(cfg);
+    if (burst == 4u) {
+        uint32_t started = 0u;
+        const auto& words = ReplayMemOps::words;
+        for (size_t i = 0; i < words.size(); i += 2u) {
+            const uint32_t w = words[i];
+            if (w >= 32u || (started & (1u << w))) continue;
+            started |= 1u << w;
+            GmmTask first{};
+            assert(unified_wave0_task_for_worker(cfg, w, first));
+            assert(words[i+1] == unified_pack_g_u64(first.slot, first.gen, first.expert, first.first,
+                                                   first.valid, first.n_tile, first.layer, first.kind, first.flags, 1u));
+        }
+        assert(started == 0xffffffffu);
+        auto disabled = cfg;
+        disabled.reserved |= kGmmOptSpsc1WNoAicSelfStart;
+        assert(!wsg::wave0_enabled(disabled));
+    }
     if (burst == 3u) assert(ReplayMemOps::probes == ReplayMemOps::release_rest);
     if (burst == 5u) assert(ReplayMemOps::probes == 5u);
     for (auto region : {r.g_end, r.w_end, r.s_end}) assert(*signal_ptr(cfg.workspace_base, region, 0u) == 1u);
@@ -273,15 +293,29 @@ std::vector<uint64_t> replay_wsg(uint32_t burst, bool interleaved) {
 
 void test_wsg_simt_replay() {
     for (bool interleaved : {false, true}) {
-        for (uint32_t burst : {1u, 2u, 3u, 5u}) {
+        for (uint32_t burst : {1u, 2u, 3u, 4u, 5u}) {
             const auto stream = replay_wsg(burst, interleaved);
             uint32_t seen[3][56]{};
             uint32_t w_count = 0;
+            constexpr uint32_t strips[] = {4608u / kBlockN * 160u, 5120u / kBlockN * 72u};
+            bool covered[2][6][strips[0]]{};
             bool first_g = true;
             for (size_t i = 0; i < stream.size(); i += 2) {
                 const uint32_t w = stream[i];
                 const uint64_t word = stream[i+1];
-                if (w >= kWsgWBase && w < kWsgSBase) { ++w_count; continue; }
+                if (w >= kWsgWBase && w < kWsgSBase) {
+                    ++w_count;
+                    UnifiedWTask task{};
+                    unified_unpack_w_u64(word, task);
+                    assert(!task.shutdown && task.expert < 6u && task.slot == task.expert % 3u);
+                    assert(task.strip_begin < task.strip_end && task.strip_end <= strips[task.layer]);
+                    for (uint32_t j = task.strip_begin; j < task.strip_end; ++j) {
+                        auto& bit = covered[task.layer][task.expert][j];
+                        assert(!bit);
+                        bit = true;
+                    }
+                    continue;
+                }
                 const uint32_t slot = word & 511u;
                 const uint32_t phase = w >= kWsgSBase ? 1u : ((word >> 51u) & 1u) * 2u;
                 const uint32_t tile = w >= kWsgSBase ? ((word >> 25u) & 63u) : ((word >> 43u) & 127u);
@@ -293,7 +327,10 @@ void test_wsg_simt_replay() {
                 assert(!(seen[phase][slot] & (1u << tile)));
                 seen[phase][slot] |= 1u << tile;
             }
-            assert(w_count == 96);
+            assert(w_count == 192);
+            for (uint32_t l = 0; l < 2; ++l)
+                for (uint32_t e = 0; e < 6; ++e)
+                    for (uint32_t j = 0; j < strips[l]; ++j) assert(covered[l][e][j]);
             for (uint32_t s = 0; s < 7u * 1024u / kBlockM; ++s) {
                 assert(seen[0][s] == wsg::expected_mask(4608 / kBlockN));
                 assert(seen[1][s] == seen[0][s]);

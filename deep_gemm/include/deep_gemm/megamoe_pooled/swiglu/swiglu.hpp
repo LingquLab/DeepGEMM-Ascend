@@ -71,7 +71,7 @@ struct SwigluDeviceMemOps : DeviceMemOps {
 __aicore__ inline void run_swiglu_pool_with_counter(
     const RunConfig& run, uint32_t local_id, uint32_t pool_size, __gm__ uint32_t* done_counter
 ) {
-    SwigluTileEngine<32u> engine{};
+    SwigluTileEngine<> engine{};
     (void)run_swiglu_pool_impl<SwigluDeviceMemOps>(run, local_id, pool_size, engine, done_counter);
     asc_sync_pipe(PIPE_ALL);
 }

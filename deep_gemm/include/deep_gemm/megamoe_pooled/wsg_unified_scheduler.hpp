@@ -180,6 +180,18 @@ static_assert(kWsgSBase + kUnifiedMaxS == 64u && kWsgWBase + kUnifiedMaxW == kWs
 static_assert(kUnifiedGDepth < kUnifiedRingCap && kUnifiedSDepth < kUnifiedRingCap);
 
 namespace wsg {
+// The first poll admits the shared prefix in slot order. Both domains
+// must have a full level of local work before any stealing is possible.
+inline constexpr uint32_t kFirstWindow = 4u;
+__aicore__ inline bool wave0_enabled(const RunConfig& cfg) {
+    return (cfg.flags & kFlagSwigluEmitEarlyShared) &&
+           !(cfg.reserved & (kGmmOptSpsc1WNoAicSelfStart | kGmmOptSpsc1WNoZeroDelayShared)) &&
+           cfg.pool_map.pool_size[uint32_t(PoolId::kG)] == kMaxAICores &&
+           cfg.shape.a_shared() / 2u * kFirstWindow >= kNumAICoresPerDomain &&
+           compute_early_shared_blocks(cfg.shape.num_shared_experts, cfg.shape.num_tokens,
+                                       cfg.shape.num_block_slots) >= kFirstWindow;
+}
+
 // One entry covers an interval of tiles in a domain. The scalar producer
 // advances block cursors. Only the lane owning a worker can mutate its tail.
 struct Range {
@@ -190,7 +202,7 @@ struct Range {
 
 struct alignas(64) State {
     uint32_t tail[64], seen[64];
-    uint32_t map[64][kUnifiedRingCap];  // G/S: slice payload, W: chain
+    uint32_t map[64][kUnifiedRingCap];  // G/S: slice payload, W: worker ID
     uint32_t await_gen[kUnifiedMaxBlocks];
     uint64_t input[kUnifiedMaxBlocks];
     uint32_t discovered[4];
@@ -206,10 +218,11 @@ struct alignas(64) State {
     uint32_t s_queue[2][kUnifiedSQCap];
     uint32_t s_head[2], s_tail[2], s_count[2];
 
-    // One outstanding partition per weight chain. Alternate between its
-    // workers so that the remaining chains advance without a global barrier.
-    uint32_t chains, weights;
-    uint32_t owner[8][2], step[8], busy[8];
+    // Each W worker owns one contiguous interval of its physical domain.
+    // All partitions retire before a layer/expert becomes visible to G.
+    uint32_t workers, weights;
+    uint32_t w_dom[kUnifiedMaxW], w_rank[kUnifiedMaxW], w_size[2];
+    uint32_t step[kUnifiedMaxW], busy[kUnifiedMaxW], w_split[32];
     uint32_t w_retired[32], w_changed, w_allow;
     uint32_t w_id[32], w_n[2], w_k[2];
     uint32_t error;
@@ -358,10 +371,9 @@ struct UnifiedWTask {
     uint32_t layer;
     uint32_t expert;
     uint32_t slot;
-    uint32_t n_begin;
-    uint32_t n_end;
-    uint32_t k32_begin;
-    uint32_t k32_end;
+    // Linear N x K32 indices. valid_schedule limits the end to 31 * 511.
+    uint32_t strip_begin;
+    uint32_t strip_end;
     bool shutdown;
 };
 
@@ -369,10 +381,8 @@ __aicore__ inline void unified_unpack_w_u64(uint64_t w, UnifiedWTask& out) {
     out.layer = static_cast<uint32_t>(w & 1u);
     out.expert = static_cast<uint32_t>((w >> 1u) & 0x3fu);
     out.slot = static_cast<uint32_t>((w >> 7u) & 0x3fu);
-    out.n_begin = static_cast<uint32_t>((w >> 13u) & 0x1fu);
-    out.n_end = static_cast<uint32_t>((w >> 18u) & 0x1fu);
-    out.k32_begin = static_cast<uint32_t>((w >> 23u) & 0x1ffu);
-    out.k32_end = static_cast<uint32_t>((w >> 32u) & 0x1ffu);
+    out.strip_begin = static_cast<uint32_t>((w >> 13u) & 0x3fffu);
+    out.strip_end = static_cast<uint32_t>((w >> 27u) & 0x3fffu);
     out.shutdown = ((w >> 41u) & 1ull) != 0ull;
 }
 
@@ -438,10 +448,9 @@ DG_WSG_LANE uint32_t add_local(Ptr dst, uint32_t increment) {
 // values gives the union. Only the last contributor reports the block.
 DG_WSG_LANE void retire_task(StatePtr st, uint32_t w, uint32_t task) {
     if (w >= kWsgWBase && w < kWsgSBase) {
-        const uint32_t chain = task;
-        const uint32_t t = st->step[chain]++;
-        st->busy[chain] = 0u;
-        if (add_local(st->w_retired + t, 1u) + 1u == st->chains)
+        const uint32_t t = st->step[task]++;
+        st->busy[task] = 0u;
+        if (add_local(st->w_retired + t, 1u) + 1u == st->workers)
             add_local(&st->w_changed, 1u << t);
         return;
     }
@@ -477,7 +486,7 @@ DG_WSG_LANE uint32_t harvest(StatePtr st, __gm__ uint32_t* page, uint32_t w) {
     uint32_t observed = seen;
     if (tail != seen) observed = Bulk ? st->snapshot[w * (kWsgDoneStride / sizeof(uint32_t))] : asc_ldcg(p);
 #else
-    uint32_t observed = MemOps::load32(p);
+    uint32_t observed = tail == seen ? seen : MemOps::load32(p);
 #endif
     if (observed > tail) {
         add_local(&st->error, 1u);
@@ -547,7 +556,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_init(StatePtr st) {
     // The map, input, S queues and range tables are initialized on demand.
     st->tail[w] = st->seen[w] = st->tail[w + 32u] = st->seen[w + 32u] = 0u;
     st->w_retired[w] = 0u;
-    if (w < 8u) st->busy[w] = st->step[w] = 0u;
+    if (w < kUnifiedMaxW) st->busy[w] = st->step[w] = 0u;
     for (uint32_t s = w; s < kUnifiedMaxBlocks; s += 32u) st->await_gen[s] = 1u;
     if (w < 4u) {
         st->discovered[w] = 0u;
@@ -677,17 +686,19 @@ DG_WSG_LANE void issue_lane(StatePtr st, __gm__ uint64_t* rings, uint32_t w, boo
 
     distribute<MemOps, false>(st, rings, w);
     if (w < 16u) distribute<MemOps, true>(st, rings, w);
-    if (w < st->chains && !st->busy[w]) {
+    if (w < st->workers && !st->busy[w]) {
         const uint32_t t = st->step[w];
         if (t >= st->weights || !(st->w_allow & (1u << t))) return;
         const uint32_t id = st->w_id[t], layer = id & 1u;
         const uint32_t k = st->w_k[layer];
-        const uint32_t begin = k * w / st->chains;
-        const uint32_t end = k * (w + 1u) / st->chains;
-        const uint64_t word = id | (uint64_t{st->w_n[layer]} << 18u) |
-                              (uint64_t{begin} << 23u) | (uint64_t{end} << 32u);
+        const uint32_t d = st->w_dom[w], rank = st->w_rank[w], size = st->w_size[d];
+        const uint32_t base = d ? st->w_split[t] * k : 0u;
+        const uint32_t count = (d ? st->w_n[layer] : st->w_split[t]) * k - base;
+        const uint32_t begin = base + count * rank / size;
+        const uint32_t end = base + count * (rank + 1u) / size;
+        const uint64_t word = id | (uint64_t{begin} << 13u) | (uint64_t{end} << 27u);
         st->busy[w] = 1u;
-        send<MemOps>(st, rings, kWsgWBase + st->owner[w][t & 1u], w, word);
+        send<MemOps>(st, rings, kWsgWBase + w, w, word);
     }
 }
 #undef DG_WSG_LANE
@@ -772,27 +783,24 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
         if (cfg.pool_map.aic_pool[i] == uint32_t(PoolId::kG) && id < ng)
             gm[i / kNumAICoresPerDomain] |= 1u << id;
     }
-    uint32_t wi = 0u;
-    const uint32_t chains = nw < 8u ? nw : 8u;
+    uint32_t wc[2]{};
     for (uint32_t i = 0; i < kMaxAIVCores; ++i) {
         const uint32_t id = cfg.pool_map.aiv_local_id[i];
         const uint32_t pool = cfg.pool_map.aiv_pool[i];
         if (pool == uint32_t(PoolId::kS) && id < ns_work)
             sm[i / (2u * kNumAICoresPerDomain)] |= 1u << id;
         if (pool == uint32_t(PoolId::kW) && id < nw) {
-            // Physical W workers are ordered by domain. For 16 workers,
-            // give each half of the device four chains with two owners.
-            const uint32_t c = nw == 16u ? (wi / 8u) * 4u + wi % 4u : wi % chains;
-            if (nw == 16u ? wi % 8u < 4u : wi < chains) st->owner[c][0] = id;
-            st->owner[c][1] = id;
-            ++wi;
+            const uint32_t d = i / (2u * kNumAICoresPerDomain);
+            st->w_dom[id] = d;
+            st->w_rank[id] = wc[d]++;
         }
     }
     for (uint32_t d = 0; d < 2; ++d) {
+        st->w_size[d] = wc[d];
         st->g_domain[d] = gm[d];
         st->s_domain[d] = sm[d];
     }
-    st->chains = chains;
+    st->workers = nw;
     st->weights = L * 2u;
     st->w_n[0] = A;
     st->w_n[1] = O;
@@ -806,6 +814,8 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
         uint32_t ly, ex;
         decode_weight_task(t, L, cfg.reserved & 16u, ring, ly, ex);
         const uint32_t slot = ring ? ex % ring : ex;
+        const uint32_t n = ly ? O : A;
+        st->w_split[t] = !wc[0] ? 0u : !wc[1] ? n : half_domain_split_n(n, ex, parity);
         st->w_id[t] = ly | (ex << 1u) | (slot << 7u);
         if (ring && ex >= ring) dependents[ly][ex - ring] = 1u << t;
         else allowed |= 1u << t;
@@ -837,7 +847,7 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
     // reserved before exposing G1, even if the corresponding S queue is empty.
     uint8_t pending[kUnifiedMaxBlocks];
     uint32_t partial = 0u;
-    uint32_t window = 4u;
+    uint32_t window = wsg::kFirstWindow;
     bool drain_published = false;
     for (;;) {
         if ((round++ & 7u) == 0u && (MemOps::load32(error) || any_abort_active<MemOps>(cfg))) break;
@@ -883,6 +893,18 @@ __attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
             publish_pool_error_and_abort<MemOps>(cfg, PoolId::kG, ErrorCode::kInvalidParamOrRoute,
                                                  ObjectKind::kNone, kNone, 0u, st->error);
             break;
+        }
+        // AICs may already have finished seq=1. Generate the same assignments
+        // through the normal issuer to install their retirement records before
+        // the next poll. Early shared blocks always start at generation one.
+        if (round == 1u && wsg::wave0_enabled(cfg)) {
+            for (uint32_t s = 0; s < wsg::kFirstWindow; ++s) {
+                const uint32_t first = s * kBlockM;
+                const uint32_t rem = cfg.shape.num_tokens - first;
+                st->input[s] = wsg_pack_input(1u, kNone, first, rem < kBlockM ? rem : kBlockM);
+                st->await_gen[s] = 0u;
+            }
+            st->discovered[0] |= (1u << wsg::kFirstWindow) - 1u;
         }
         if (slots) {
             for (uint32_t i = 0; i < slots; i += 32u) {

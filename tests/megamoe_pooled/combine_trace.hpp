@@ -385,6 +385,26 @@ struct Observer : c::DeviceIO {
             ++pre_wait_cnt;
         }
     }
+    __aicore__ void sentinel_handoff_backoff() {
+        reduce_step_t0 = 0u;
+        if (sent_wait_active) {
+            emit_event(sent_wait_t0, sent_wait_t1, CombineTraceKind::kSentinelWait, sent_wait_cnt, 0u);
+            sent_wait_active = false;
+            sent_wait_cnt = 0u;
+        }
+        const auto t0 = wt != nullptr ? now() : 0u;
+        Base::sentinel_handoff_backoff();
+        if (wt != nullptr) {
+            const auto t1 = now();
+            if (!pre_wait_active) {
+                pre_wait_active = true;
+                pre_wait_t0 = t0;
+                pre_wait_cnt = 0u;
+            }
+            pre_wait_t1 = t1;
+            ++pre_wait_cnt;
+        }
+    }
     __aicore__ void sentinel_backoff() {
         reduce_step_t0 = 0u;
         if (pre_wait_active) {

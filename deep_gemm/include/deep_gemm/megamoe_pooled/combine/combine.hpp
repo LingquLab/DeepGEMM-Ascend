@@ -1322,6 +1322,22 @@ struct DeviceIO {
         return reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(full_map_offset))[
             tok * run.shape.num_topk + k];
     }
+    __aicore__ bool populate_sentinel_strided_fast(uint32_t begin, uint32_t stride, uint32_t count) const {
+        if (!full_sentinel_meta_cached || !async_mte || !count || count > 32u) return false;
+        const uint64_t max_u64 = uint64_t{run.shape.num_topk} * run.shape.num_max_tokens_per_rank;
+        if (max_u64 > 0xffffffffull) return false;
+        auto* expect_ptr = reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(full_expect_offset));
+        auto* map_ptr = reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(full_map_offset));
+        auto* out_err = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kSimtReadyResultOffset});
+        fence<PIPE_S, PIPE_V>(7u);
+        asc_vf_call<vf_populate_sentinel_strided>(cce::dim3(32u),
+            expect_ptr, map_ptr, sentinel_cache(),
+            begin, stride, count, run.shape.num_topk, static_cast<uint32_t>(max_u64), out_err);
+        fence<PIPE_V, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+        return out_err[0] == 0u;
+    }
     __aicore__ bool routed_tail_ready() const {
         return ((run.flags & kFlagEarlyPoolWReduce) != 0u) &&
                (DeviceMemOps::load32(routed_tail_ready_ptr(run.workspace_base, run.regions)) == run.epoch);
@@ -1390,6 +1406,7 @@ struct DeviceIO {
         }
     }
     __aicore__ void sentinel_backoff() const { DeviceMemOps::backoff(kSentinelQuietBackoffCycles); }
+    __aicore__ void sentinel_handoff_backoff() const { DeviceMemOps::backoff(500u); }
     __aicore__ void sentinel_pre_arrival_backoff() const {
         if (is_combine_ded_reduce(run)) {
             // Interruptible pre-arrival wait (~10 us budget, ~2 us wake granularity):

@@ -50,23 +50,23 @@ struct Engine {
     uint64_t ooo_mask[2]{};
     uint64_t submitted_bm[2]{};
     uint32_t release_cursor = 0, rows_since_stop = 0;
-    uint32_t hits[(kMaxRanks + 31u) / 32u]{};
+    uint32_t hits[(kMaxRanks + 31u) / 32u];
     bool data_done = false, all_data_done = false, ready_posted = false, notified = false, releases_done = false;
     bool reduce_ready = false, reduced = false, failed = false, collab_preplanned = false;
     bool all_ready_published = false, pool_stop_published = false;
     bool d_ended = false, first_data_flushed = false, notify_local_pass = false;
     bool shared_pre_skipped = false;
-    bool blocks_cached = false, prebuild_attempted = false, prebuild_ready = false;
-    uint16_t cached_block_valid[kOooWindow]{};
-    uint8_t cached_block_kind[kOooWindow]{};
-    PrebuiltBlockMeta prebuilt_meta[kOooWindow]{};
+    bool blocks_cached = false, cached_valid_init = false, prebuild_attempted = false, prebuild_ready = false;
+    uint16_t cached_block_valid[kOooWindow];
+    uint8_t cached_block_kind[kOooWindow];
+    PrebuiltBlockMeta prebuilt_meta[kOooWindow];
     uint32_t total_blocks = kNone;
-    uint32_t data_done_hits[(kMaxAIVCores + 31u) / 32u]{};
-    uint32_t notify_hits[(kMaxAIVCores + 31u) / 32u]{};
-    uint32_t reduce_hits[(kMaxAIVCores + 31u) / 32u]{};
+    uint32_t data_done_hits[(kMaxAIVCores + 31u) / 32u];
+    uint32_t notify_hits[(kMaxAIVCores + 31u) / 32u];
+    uint32_t reduce_hits[(kMaxAIVCores + 31u) / 32u];
     uint32_t final_blocks = 0, final_free = 0, s0_wait_steps = 0;
     bool finish_started = false, final_notifies = false, final_reduces = false, final_ready = false;
-    bool finish_masks_init = false, final_g_ended = false;
+    bool finish_masks_init = false, final_g_ended = false, borrowed_handoff_ready = true;
     uint64_t notify_pending_mask = 0ull, reduce_pending_mask = 0ull;
 
     __aicore__ Engine(IO& adapter, uint32_t local_id, uint32_t pool_size)
@@ -77,7 +77,22 @@ struct Engine {
           tokens(reduce_range(local_id, pool_size, io.run.shape.num_tokens, io.run.flags)),
           next_token(tokens.begin), next_peer(local_id),
           reduced(reduce_id == kNone),
-          notify_local_pass(local_id >= io.run.shape.num_ranks) {}
+          notify_local_pass(local_id >= io.run.shape.num_ranks) {
+        if (!io.uses_sentinel_reduce()) {
+            for (uint32_t i = 0u; i < (kMaxRanks + 31u) / 32u; ++i) hits[i] = 0u;
+        }
+        if (local_id < g.send) {
+            for (uint32_t i = 0u; i < (kMaxAIVCores + 31u) / 32u; ++i) {
+                data_done_hits[i] = 0u;
+            }
+        }
+        if (local_id == 0u) {
+            for (uint32_t i = 0u; i < (kMaxAIVCores + 31u) / 32u; ++i) {
+                notify_hits[i] = 0u;
+                reduce_hits[i] = 0u;
+            }
+        }
+    }
 
     __aicore__ void fail(ErrorCode code, ObjectKind kind, uint32_t obj,
                          uint32_t expected, uint32_t observed) {
@@ -875,7 +890,10 @@ struct Engine {
             };
             bool ok = true;
             for (uint32_t b = 0u; b < total_blocks; ++b) {
-                if (already_submitted(b) || cached_block_kind[b] != 0u) continue;
+                if (already_submitted(b) || cached_block_kind[b] != 0u) {
+                    prebuilt_meta[b].valid = 0u;
+                    continue;
+                }
                 const uint32_t b_valid = cached_block_valid[b];
                 const auto seg = partition_block(b_valid, b, 0u, id, g.send,
                                                  shape.num_ranks, io.run.flags);
@@ -909,6 +927,10 @@ struct Engine {
         if (blocks_cached || !can_cache_blocks_at_d_end(slots)) return;
         const auto& shape = io.run.shape;
         const bool skip_sh = direct_shared_atomic_y();
+        if (!cached_valid_init) {
+            for (uint32_t b = 0u; b < total_blocks; ++b) cached_block_valid[b] = 0u;
+            cached_valid_init = true;
+        }
         bool all_seen = true;
         bool acquired = false;
         for (uint32_t b = 0u; b < total_blocks; ++b) {
@@ -1538,9 +1560,13 @@ struct Engine {
     }
 
     __aicore__ uint32_t first_set_bit(uint64_t mask) const {
+#if defined(__clang__) || defined(__GNUC__)
+        return static_cast<uint32_t>(__builtin_ctzll(mask));
+#else
         uint32_t idx = 0u;
         while ((mask & 1ull) == 0ull) { mask >>= 1u; ++idx; }
         return idx;
+#endif
     }
 
     __aicore__ SentinelItem load_sentinel_item(uint32_t idx) const {
@@ -1664,6 +1690,17 @@ struct Engine {
 
     __aicore__ bool populate_sentinel_strided(uint32_t begin, uint32_t stride, uint32_t count,
                                               bool full_cached) {
+        if (full_cached && sentinel_pending_mask == 0ull && count > 0u && count <= 32u) {
+            if constexpr (requires { io.populate_sentinel_strided_fast(0u, 1u, 1u); }) {
+                if (io.populate_sentinel_strided_fast(begin, stride, count)) {
+                    sentinel_pending_mask = (count == 32u)
+                        ? 0xffffffffull
+                        : ((uint64_t{1} << count) - 1ull);
+                    sentinel_pending_count = count;
+                    return true;
+                }
+            }
+        }
         const auto& shape = io.run.shape;
         auto* cache = io.sentinel_cache();
         bool ok = true;
@@ -1885,9 +1922,12 @@ struct Engine {
             const uint32_t static_init_cap = 32u;
             if (!from_tail_wait && id >= g.send) {
                 if (borrowed_fused_w) {
-                    // Stage 16A: Borrowed Pool W / Pool S helpers join after routed_tail_ready
-                    // or G_end (zero GMM interference). Native R cores [g.send, 32) already
-                    // cleared 100% of the inactive bank at W_end, so skip reset_inactive_bank.
+                    // Stage 16A: Borrowed Pool W / Pool S helpers pre-initialize
+                    // DeviceIO + Engine + UB expect/map + sentinel_cache right after
+                    // Pool W / Pool S finishes (0 us critical-path startup lag), then
+                    // gate probing until routed_tail_ready / g_end (zero GMM interference).
+                    // Native R cores [g.send, 32) already cleared 100% of the inactive
+                    // bank at W_end, so skip reset_inactive_bank.
                     sentinel_ever_hit = true;
                     if constexpr (requires { io.preload_full_sentinel_meta(); }) {
                         io.preload_full_sentinel_meta();
@@ -1898,6 +1938,16 @@ struct Engine {
                     if (!sentinel_dyn_exhausted &&
                         !claim_sentinel_dynamic_chunk(false, w_init_cap))
                         return false;
+                    if (is_combine_ded_static(dmode)) {
+                        bool handoff_now = (io.load_relaxed(run.regions.g_end) == run.epoch) ||
+                                           (io.private_load_relaxed(p.data_done) == run.epoch);
+                        if constexpr (requires { io.routed_tail_ready(); }) {
+                            if (io.routed_tail_ready()) handoff_now = true;
+                        }
+                        borrowed_handoff_ready = handoff_now;
+                    } else {
+                        borrowed_handoff_ready = true;
+                    }
                 } else {
                     const uint32_t reset_workers = sentinel_reset_workers(run, workers);
                     io.reset_inactive_bank(id - g.send, reset_workers);
@@ -2075,6 +2125,28 @@ struct Engine {
                 if (workers > 1u && worker_stopped(StopSite::reduce)) return;
                 if (!init_sentinel_state(w_done, false)) return;
             }
+        }
+
+        if (!borrowed_handoff_ready) {
+            bool handoff_now = false;
+            for (uint32_t sp = 0u; sp < 16u; ++sp) {
+                if constexpr (requires { io.routed_tail_ready(); }) {
+                    if (io.routed_tail_ready()) { handoff_now = true; break; }
+                }
+                if (io.load_relaxed(run.regions.g_end) == run.epoch ||
+                    io.private_load_relaxed(p.data_done) == run.epoch) {
+                    handoff_now = true;
+                    break;
+                }
+                if constexpr (requires { io.sentinel_handoff_backoff(); }) {
+                    io.sentinel_handoff_backoff();
+                } else {
+                    io.sentinel_backoff();
+                }
+            }
+            if (!handoff_now) return;
+            io.acquire_barrier();
+            borrowed_handoff_ready = true;
         }
 
         if (io.uses_shared_atomic_y() &&
@@ -2474,7 +2546,7 @@ struct Engine {
                                       io.supports_simt_batch() && (id == 0u || reduced) &&
                                       !data_done && d_ended && submitted == total_blocks &&
                                       !push.active && io.mte_idle();
-        if (!s0_final_wait && !tight_tail_entry) {
+        if (id < g.send && !s0_final_wait && !tight_tail_entry) {
             io.service();
             if (io.transport_error())
                 fail(ErrorCode::kTransportFailure, ObjectKind::kCommQueue, id, 0, io.transport_error());

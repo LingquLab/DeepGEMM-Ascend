@@ -608,6 +608,45 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
         out_ready[1] = ready_hi;
     }
 }
+
+// 1-warp 32T SIMT UB->UB populate of up to 32 strided SentinelItems from
+// preloaded full_expect + full_map into sentinel_cache (0 GM reads, <0.5 us).
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_populate_sentinel_strided(
+    __ubuf__ const uint32_t* full_expect,
+    __ubuf__ const uint32_t* full_map,
+    __ubuf__ SentinelItem* cache,
+    uint32_t begin, uint32_t stride, uint32_t count,
+    uint32_t num_topk, uint32_t max_return_id,
+    __ubuf__ uint32_t* out_err) {
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    bool bad = false;
+    if (lane < count) {
+        const uint32_t tok = begin + lane * stride;
+        const uint32_t mask = full_expect[tok];
+        if (num_topk < 32u && (mask >> num_topk) != 0u) {
+            bad = true;
+        } else {
+            auto* dst = cache + lane;
+            dst->token = tok;
+            dst->probed = 0u;
+            dst->pad = 0u;
+            uint32_t cnt = 0u;
+            const uint32_t map_base = tok * num_topk;
+            for (uint32_t k = 0u; k < num_topk; ++k) {
+                if ((mask & (1u << k)) == 0u) continue;
+                const uint32_t u = full_map[map_base + k];
+                if (u >= max_return_id) {
+                    bad = true;
+                    break;
+                }
+                dst->ids[cnt++] = u;
+            }
+            dst->count = static_cast<uint16_t>(cnt);
+        }
+    }
+    const uint32_t bad_mask = asc_ballot(bad);
+    if (lane == 0u) out_err[0] = bad_mask;
+}
 #undef COMBINE_SENTINEL_PROBE_LOAD_U32
 
 // 1-warp SIMT parallel probe of up to kRowBatchBlocks (12) consecutive

@@ -3437,10 +3437,12 @@ static void test_dedicated_send_47r_reduce() {
     }
 
     // 2. End-to-end 63-worker fused 5-pool sentinel execution for 8-shard dynamic (mode=1)
-    //    and 1:1 strided 0-atomic static (mode=2 w=8, mode=3 w=32) across T=17 and T=256
-    //    (plus T=0 on rank 1 inside World).
+    //    and 1:1 strided 0-atomic static (mode=2 par, mode=3 ser-pre-g) across T=17 and T=256
+    //    (plus T=0 on rank 1 inside World), verifying both normal and kFlagEarlyPoolWReduce
+    //    pre-init + routed_tail_ready handoff gating.
     const uint32_t flags =
-        kFlagFusedDispatchCombine32 | kFlagCombineReduceSafeStream | kFlagCombineFastFinish;
+        kFlagFusedDispatchCombine32 | kFlagCombineReduceSafeStream | kFlagCombineFastFinish |
+        kFlagEarlyPoolWReduce;
     for (uint32_t mode : {c::kCombineDedReduceShard8, c::kCombineDedReduceStaticW8, c::kCombineDedReduceStaticW32}) {
         for (uint32_t tokens : {17u, 256u}) {
             World world(2, tokens, 6, 1, 24, 63, false, false, 1024, flags, mode);

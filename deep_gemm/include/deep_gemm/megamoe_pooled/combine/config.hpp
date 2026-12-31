@@ -128,33 +128,135 @@ __aicore__ inline uint32_t fullmesh_owner_for_peer(uint32_t self_rank, uint32_t 
     return delta ? (8u + (delta - 1u)) : kNone;
 }
 
-// 64P Token-Slot (Row-Slice) 24-QP CLOS + 7-QP FullMesh (31 SQs):
-//   - Group 1 (8 cores: S0 + FM_S [8..14]): 1x 6-port CLOS QP, 6 rows/128-row block (3/64)
-//   - Group 2 (8 cores: NonFM_S [1..7,15]): 1x 6-port CLOS QP (6 rows) + 1x 2-port CLOS QP (4 rows)
-//   - Total: 16x 6p [0..15] = 96 rows (75.000%, exact 6.000/QP) + 8x 2p [24..31] = 32 rows (25.000%, exact 4.000/QP)
-//   - Every QP averages uniformly over all 56 cross-node peers (zero integer rounding, zero peer-skew).
-__aicore__ inline bool is_clos24_dual_worker(uint32_t id) {
-    return (id >= 1u && id <= 7u) || (id == 15u);
+// 64P extended CLOS QP modes (selected via kFlagCombineClos24Qp + run.reserved[1:0],
+// where bits [1:0] of run.reserved are explicitly cleared by host & unused by all pools):
+//   - kTs20_75  (mode 1): 20-QP Token-Slot 75:25 (16x 6p @ 6 rows + 4x 2p [S1..S4] @ 8 rows)
+//   - kTs20_80  (mode 2): 20-QP Token-Slot 80:20 (16x 6p @ 6.4 rows + 4x 2p [S1..S4] @ 6.4 rows)
+//   - kFull24_2D(mode 3): Dispatch-style (peer, e_local) 2D Full-24 (16x 6p + 8x 2p [S1..S7,S15],
+//                         exact 9/6 inter-cab buckets, <=9 distinct peers/2p QP, topology-agnostic)
+enum class ClosMode : uint32_t {
+    kOff16 = 0u,
+    kTs20_75 = 1u,
+    kTs20_80 = 2u,
+    kFull24_2D = 3u,
+};
+inline constexpr uint32_t kCombineOptClosSubMask = 3u;
+inline constexpr uint32_t kCombineOptClosSubTs20_75 = 0u;
+inline constexpr uint32_t kCombineOptClosSubTs20_80 = 1u;
+inline constexpr uint32_t kCombineOptClosSubFull24_2D = 2u;
+
+#ifdef __CCE__
+#define DG_COMBINE_SIMT_CALLEE __simt_callee__ __aicore__
+#else
+#define DG_COMBINE_SIMT_CALLEE
+#endif
+
+__aicore__ inline ClosMode combine_clos_mode(uint32_t flags, uint32_t reserved) {
+    if (!is_combine_clos24(flags)) return ClosMode::kOff16;
+    const uint32_t sub = reserved & kCombineOptClosSubMask;
+    if (sub == kCombineOptClosSubTs20_75) return ClosMode::kTs20_75;
+    if (sub == kCombineOptClosSubTs20_80) return ClosMode::kTs20_80;
+    if (sub == kCombineOptClosSubFull24_2D) return ClosMode::kFull24_2D;
+    return ClosMode::kOff16;
 }
-__aicore__ inline uint32_t clos24_dual_lane(uint32_t id) {
-    return id == 15u ? 7u : (id - 1u);
+__aicore__ inline ClosMode combine_clos_mode(const RunConfig& run) {
+    return combine_clos_mode(run.flags, run.reserved);
 }
-__aicore__ inline uint32_t clos24_single_lane(uint32_t id) {
-    return id == 0u ? 0u : (id - 7u);
+__aicore__ inline bool is_clos_ts20(ClosMode mode) {
+    return mode == ClosMode::kTs20_75 || mode == ClosMode::kTs20_80;
+}
+__aicore__ inline bool is_clos_dual_worker(uint32_t id, ClosMode mode) {
+    if (mode == ClosMode::kFull24_2D) return (id >= 1u && id <= 7u) || (id == 15u);
+    if (is_clos_ts20(mode)) return id >= 1u && id <= 4u;
+    return false;
+}
+__aicore__ inline uint32_t clos_dual_lane(uint32_t id, ClosMode mode) {
+    if (mode == ClosMode::kFull24_2D) return id == 15u ? 7u : (id - 1u);
+    return id - 1u;
+}
+__aicore__ inline uint32_t clos_single_lane(uint32_t id, ClosMode mode) {
+    if (mode == ClosMode::kFull24_2D) return id == 0u ? 0u : (id - 7u);
+    return id == 0u ? 0u : (id - 4u);  // 0 -> 0, 5..15 -> 1..11 (12 single-6p lanes)
 }
 __aicore__ inline uint32_t clos24_primary_qp(uint32_t self_rank, uint32_t worker) {
     return (worker + self_rank) & 15u;
 }
-__aicore__ inline uint32_t clos24_secondary_qp(uint32_t self_rank, uint32_t worker) {
-    return 24u + ((clos24_dual_lane(worker) + self_rank) & 7u);
+__aicore__ inline uint32_t clos_secondary_qp(uint32_t self_rank, uint32_t worker, ClosMode mode) {
+    const uint32_t lane = clos_dual_lane(worker, mode);
+    const uint32_t mask = (mode == ClosMode::kFull24_2D) ? 7u : 3u;
+    return 24u + ((lane + self_rank) & mask);
 }
-// Unused same-node peer slot on NonFM_S dual workers [1..7, 15] carrying the
-// 2-port CLOS QP descriptor (same TileXR UDMAInfo domain, disjoint SQ/CQ [24..31]).
+// Unused same-node peer slot on dual workers carrying the 2-port CLOS QP
+// descriptor (same TileXR UDMAInfo domain, disjoint SQ/CQ [24..27] or [24..31]).
 __aicore__ inline uint32_t clos24_anchor_peer(uint32_t self_rank) {
     return (self_rank & ~7u) | ((self_rank + 1u) & 7u);
 }
-__aicore__ inline uint32_t clos24_dual_6p_rows(uint32_t len, uint32_t b) {
-    return (len * 3u + ((b & 1u) ? 4u : 0u)) / 5u;
+__aicore__ inline uint32_t clos20_dual_6p_rows(uint32_t len, uint32_t b, ClosMode mode) {
+    if (mode == ClosMode::kTs20_80) {
+        return (len + (b & 1u)) >> 1u;  // exact 50:50 split (6.4 rows 6p + 6.4 rows 2p)
+    }
+    // kTs20_75: exact 6:8 = 3:4 split (on len=14: 6 rows 6p + 8 rows 2p)
+    return (len * 3u + ((b & 1u) ? 6u : 0u)) / 7u;
+}
+
+struct Clos24Route2D {
+    uint8_t worker;  // [0..15]
+    uint8_t is_2p;   // 0 = primary 6p QP [0..15], 1 = secondary 2p QP [24..31]
+};
+
+// Dispatch-style (peer, e_local) 2D Full-24 router for cross-node peers on 64P:
+//   - Inter-cab (32 peers x 6 experts = 192 buckets):
+//       * 8 disjoint 4-peer groups: 1/group -> 2p QP (exact 6 buckets & ONLY 4 distinct
+//         inter-cab peers per 2p QP across e=0..5, 0 rounding!);
+//       * 3/group = 24 -> 16x 6p QPs with alternating +8 parity on e (exact 9 buckets
+//         per 6p QP across e=0..5, 0 rounding!).
+//   - Intra-cab remote (24 peers x 6 experts = 144 buckets):
+//       * 6 disjoint 4-peer groups: 1/group -> 2p QP (exact 4..5 buckets & <=5 distinct
+//         intra-cab peers per 2p QP); 3/group -> 16x 6p QPs (exact 6..7 buckets/QP).
+//   - Total across 336 cross-node buckets: 16x 6p = 15..16 buckets each (75%),
+//     8x 2p = 10..11 buckets each (25%, <=9 distinct peers/2p QP vs 56 in TS-24!).
+DG_COMBINE_SIMT_CALLEE inline Clos24Route2D clos24_2d_route(
+    uint32_t self_rank, uint32_t peer, uint32_t e_local
+) {
+    const uint32_t r = self_rank;
+    const uint32_t e = e_local;
+    uint32_t q_lane = 0u;
+    bool is_2p = false;
+    if ((peer >> 5u) != (r >> 5u)) {
+        const uint32_t s = (((peer >> 3u) & 3u) << 3u) | (peer & 7u);
+        const uint32_t g = s >> 2u;
+        const uint32_t u = s & 3u;
+        const uint32_t pick = (e + g + (((r >> 4u) & 1u) << 1u)) & 3u;
+        if (u == pick) {
+            is_2p = true;
+            q_lane = (g + r) & 7u;
+        } else {
+            const uint32_t idx3 = ((u + 4u - pick) & 3u) - 1u;
+            const uint32_t slot24 = g * 3u + idx3;
+            q_lane = (slot24 + ((e & 1u) << 3u) + r) & 15u;
+        }
+    } else {
+        const uint32_t other_node = (((peer >> 3u) + 4u - (r >> 3u)) & 3u) - 1u;
+        const uint32_t s = (other_node << 3u) | (peer & 7u);
+        const uint32_t g = s >> 2u;
+        const uint32_t u = s & 3u;
+        const uint32_t pick = (e + g + r) & 3u;
+        if (u == pick) {
+            is_2p = true;
+            q_lane = (e * 6u + g + r) & 7u;
+        } else {
+            const uint32_t idx3 = ((u + 4u - pick) & 3u) - 1u;
+            const uint32_t t6 = e * 18u + g * 3u + idx3;
+            q_lane = (t6 + r) & 15u;
+        }
+    }
+    if (is_2p) {
+        const uint32_t dual_lane = (q_lane + 8u - (r & 7u)) & 7u;
+        const uint32_t w = (dual_lane == 7u) ? 15u : (dual_lane + 1u);
+        return {static_cast<uint8_t>(w), 1u};
+    }
+    const uint32_t w = (q_lane + 16u - (r & 15u)) & 15u;
+    return {static_cast<uint8_t>(w), 0u};
 }
 __aicore__ inline uint32_t effective_pool_size(const RunConfig& run) {
     if (is_fused_dc32(run)) {
@@ -335,26 +437,36 @@ __aicore__ inline Segment partition_fullmesh(uint32_t valid, uint32_t b,
     const uint32_t off = flip ? (valid - split) : 0u;
     return {off + seg.begin, off + seg.end};
 }
-__aicore__ inline Segment partition_clos24_slice(uint32_t valid, uint32_t b, uint32_t id) {
+__aicore__ inline Segment partition_clos20_slice(uint32_t valid, uint32_t b, uint32_t id, ClosMode mode) {
     if (!valid || id >= 16u) return {0u, 0u};
-    // Exact 3:5 group weight (8 single-6p cores * 3 = 24, 8 dual 6p+2p cores * 5 = 40, sum = 64).
-    // On valid = 128: split = 48 (6 rows/core) + 80 (10 rows/core -> 6 rows 6p + 4 rows 2p).
-    const uint32_t split = (valid * 24u + ((b * 23u) & 63u)) >> 6u;
+    // 12 single-6p cores [0, 5..15] + 4 dual 6p+2p cores [1..4]:
+    //   - kTs20_75 (9:7): valid=128 -> split=72 (6 rows/single) + 56 (14 rows/dual = 6 6p + 8 2p)
+    //   - kTs20_80 (3:2): valid=128 -> split=76.8 (6.4 rows/single) + 51.2 (12.8 rows/dual = 6.4 6p + 6.4 2p)
+    const uint32_t split = (mode == ClosMode::kTs20_80)
+        ? ((valid * 3u + (b % 5u)) / 5u)
+        : ((valid * 9u + ((b & 1u) ? 15u : 0u)) >> 4u);
     const bool flip = (b & 1u) != 0u;
-    if (!is_clos24_dual_worker(id)) {
-        const auto seg = partition(split, b, clos24_single_lane(id), 8u);
+    if (!is_clos_dual_worker(id, mode)) {
+        const auto seg = partition(split, b, clos_single_lane(id, mode), 12u);
         const uint32_t off = flip ? (valid - split) : 0u;
         return {off + seg.begin, off + seg.end};
     }
-    const auto seg = partition(valid - split, b, clos24_dual_lane(id), 8u);
+    const auto seg = partition(valid - split, b, clos_dual_lane(id, mode), 4u);
     const uint32_t off = flip ? 0u : split;
     return {off + seg.begin, off + seg.end};
 }
 __aicore__ inline Segment partition_block(uint32_t valid, uint32_t b, uint32_t kind,
                                           uint32_t id, uint32_t n,
-                                          uint32_t num_ranks, uint32_t flags) {
-    if (kind == 0u && n == 16u && is_combine_clos24(flags)) {
-        return partition_clos24_slice(valid, b, id);
+                                          uint32_t num_ranks, uint32_t flags,
+                                          uint32_t reserved = 0u) {
+    if (kind == 0u && n == 16u) {
+        const ClosMode cm = combine_clos_mode(flags, reserved);
+        if (is_clos_ts20(cm)) {
+            return partition_clos20_slice(valid, b, id, cm);
+        }
+        if (cm == ClosMode::kFull24_2D) {
+            return partition(valid, b, id, n);
+        }
     }
     // Under kFlagCombineFastSendLoop (UB WQE prebuild + zero-copy scalar patch),
     // FM_S and NonFM_S have identical software send latency (~0.75 us/batch), so
@@ -431,7 +543,7 @@ static_assert(kSimtStopResultOffset + 32u <= kSimtReadyResultOffset);
 static_assert(kSimtReadyResultOffset + 32u <= kRowCacheOffset);
 
 struct PreparedBlock {
-    uint32_t block, slot, begin, end, kind, ub_offset, full_valid;
+    uint32_t block, slot, begin, end, kind, ub_offset, full_valid, expert;
 };
 
 struct SimtMteJob {
@@ -787,11 +899,12 @@ inline void validate(const RunConfig& run) {
         throw std::invalid_argument("Combine output/RMS parameters");
     const auto* channels = reinterpret_cast<const CommChannelDesc*>(run.comm_channels_ptr);
     const bool fullmesh = is_combine_fullmesh(run);
-    const bool clos24 = is_combine_clos24(run);
+    const ClosMode clos_mode = combine_clos_mode(run);
+    const bool clos24 = (clos_mode != ClosMode::kOff16);
     if (fullmesh && (s.num_ranks <= 8u || g.send < 15u || !send_ub_plan(s.hidden, s.num_ranks).mesh_wqe_out))
         throw std::invalid_argument("Combine FullMesh 7x1 requires >=15 senders, >8 ranks, and UB capacity");
     if (clos24 && (s.num_ranks != 64u || g.send != 16u || !send_ub_plan(s.hidden, s.num_ranks).peers_2p))
-        throw std::invalid_argument("Combine 24-QP CLOS requires world=64, 16 Send workers, and peers_2p UB");
+        throw std::invalid_argument("Combine 20/24-QP CLOS requires world=64, 16 Send workers, and peers_2p UB");
     RemoteRegion peer_return[kMaxRanks]{}, peer_ready[kMaxRanks]{};
     const uint64_t control_bytes = uint64_t{s.num_ranks} * kSignalStrideBytes;
     for (uint32_t worker = 0; worker < g.send; ++worker) {
@@ -836,7 +949,7 @@ inline void validate(const RunConfig& run) {
                 const bool is_fm_peer = fullmesh &&
                     ((peer >> 3u) == (s.rank >> 3u)) &&
                     (worker == fullmesh_owner_for_peer(s.rank, peer));
-                const bool is_2p_peer = clos24 && is_clos24_dual_worker(worker) &&
+                const bool is_2p_peer = is_clos_dual_worker(worker, clos_mode) &&
                     (peer == clos24_anchor_peer(s.rank));
                 if (is_fm_peer) {
                     if (mesh_queue || (queue && c.domain_id == queue->domain_id))
@@ -854,7 +967,7 @@ inline void validate(const RunConfig& run) {
                     if (queue && !same_queue(*queue, c))
                         throw std::invalid_argument("Combine Send data QP or SQ depth mismatch");
                     if (mesh_queue) {
-                        if (clos24 && worker != 0u && !(worker >= 8u && worker <= 14u)) {
+                        if (is_clos_dual_worker(worker, clos_mode)) {
                             if (c.domain_id != mesh_queue->domain_id ||
                                 c.physical_sq_id == mesh_queue->physical_sq_id ||
                                 c.physical_cq_id == mesh_queue->physical_cq_id)

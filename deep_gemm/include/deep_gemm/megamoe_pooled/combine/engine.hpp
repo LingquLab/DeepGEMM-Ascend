@@ -23,6 +23,7 @@ struct CombinePushState {
     uint32_t block, next, end, kind;
     uint32_t seg_begin, seg_end;
     uint32_t completion, mesh_completion;
+    uint32_t expert;
     bool active;
 };
 
@@ -59,6 +60,7 @@ struct Engine {
     bool blocks_cached = false, prebuild_attempted = false, prebuild_ready = false;
     uint16_t cached_block_valid[kOooWindow]{};
     uint8_t cached_block_kind[kOooWindow]{};
+    uint8_t cached_block_expert[kOooWindow]{};
     PrebuiltBlockMeta prebuilt_meta[kOooWindow]{};
     uint32_t total_blocks = kNone;
     uint32_t data_done_hits[(kMaxAIVCores + 31u) / 32u]{};
@@ -390,11 +392,12 @@ struct Engine {
         const auto segment = skip_shared
             ? Segment{0u, 0u}
             : partition_block(block.valid, block.b, block.kind,
-                              id, g.send, shape.num_ranks, io.run.flags);
+                              id, g.send, shape.num_ranks, io.run.flags, io.run.reserved);
         const bool fm_routed = io.has_fullmesh() && block.kind == 0u;
         const uint32_t eff_begin = fm_routed ? 0u : segment.begin;
         const uint32_t eff_end = fm_routed ? block.valid : segment.end;
-        push = {block.b, eff_begin, eff_end, block.kind, segment.begin, segment.end, 0u, 0u, true};
+        const uint32_t blk_exp = (block.kind == 0u) ? block.expert : 0u;
+        push = {block.b, eff_begin, eff_end, block.kind, segment.begin, segment.end, 0u, 0u, blk_exp, true};
     }
 
     __aicore__ bool needs_window_drain() const {
@@ -468,14 +471,14 @@ struct Engine {
             const auto segment = skip_shared
                 ? Segment{0u, 0u}
                 : partition_block(block.valid, block.b, block.kind,
-                                  id, g.send, shape.num_ranks, io.run.flags);
+                                  id, g.send, shape.num_ranks, io.run.flags, io.run.reserved);
             const bool fm = io.has_fullmesh();
             const uint32_t stride = skip_shared ? 0u
                 : (fm ? static_cast<uint32_t>(kRowSlotBytes)
                       : (((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u));
             if (!fm && count && ub_used + stride > kRowCacheBytes) break;
             out[count++] = {block.b, s, segment.begin, segment.end, block.kind, ub_used,
-                            skip_shared ? 0u : block.valid};
+                            skip_shared ? 0u : block.valid, (block.kind == 0u) ? block.expert : 0u};
             ub_used += stride;
         }
         return count;
@@ -585,13 +588,13 @@ struct Engine {
                 const auto segment = skip_shared
                     ? Segment{0u, 0u}
                     : partition_block(b_valid, b, b_kind,
-                                      id, g.send, shape.num_ranks, io.run.flags);
+                                      id, g.send, shape.num_ranks, io.run.flags, io.run.reserved);
                 const uint32_t stride = skip_shared ? 0u
                     : (fm ? static_cast<uint32_t>(kRowSlotBytes)
                           : (((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u));
                 if (!fm && count && ub_used + stride > kRowCacheBytes) break;
                 out[count++] = {b, s, segment.begin, segment.end, b_kind, ub_used,
-                                skip_shared ? 0u : b_valid};
+                                skip_shared ? 0u : b_valid, cached_block_expert[b]};
                 ub_used += stride;
             }
             return count;
@@ -614,14 +617,14 @@ struct Engine {
             const auto segment = skip_shared
                 ? Segment{0u, 0u}
                 : partition_block(block.valid, block.b, block.kind,
-                                  id, g.send, shape.num_ranks, io.run.flags);
+                                  id, g.send, shape.num_ranks, io.run.flags, io.run.reserved);
             const bool fm = io.has_fullmesh();
             const uint32_t stride = skip_shared ? 0u
                 : (fm ? static_cast<uint32_t>(kRowSlotBytes)
                       : (((segment.end - segment.begin) * sizeof(RowDesc) + 31u) & ~31u));
             if (!fm && count && ub_used + stride > kRowCacheBytes) break;
             out[count++] = {block.b, s, segment.begin, segment.end, block.kind, ub_used,
-                            skip_shared ? 0u : block.valid};
+                            skip_shared ? 0u : block.valid, (block.kind == 0u) ? block.expert : 0u};
             ub_used += stride;
         }
         return count;
@@ -663,8 +666,18 @@ struct Engine {
                 break;
             }
             uint64_t completion = 0u, mesh_completion = 0u;
-            if (io.send(s, task.next, row, shared, completion, &mesh_completion,
-                        task.seg_begin, task.seg_end)) {
+            bool sent_row = false;
+            if constexpr (requires {
+                io.send(s, task.next, row, shared, completion, &mesh_completion,
+                        task.seg_begin, task.seg_end, task.expert);
+            }) {
+                sent_row = io.send(s, task.next, row, shared, completion, &mesh_completion,
+                                   task.seg_begin, task.seg_end, task.expert);
+            } else {
+                sent_row = io.send(s, task.next, row, shared, completion, &mesh_completion,
+                                   task.seg_begin, task.seg_end);
+            }
+            if (sent_row) {
                 ++task.next;
                 ++rows_since_stop;
                 const uint32_t c32 = static_cast<uint32_t>(completion);
@@ -834,7 +847,7 @@ struct Engine {
                 if (already_submitted(b) || cached_block_kind[b] != 0u) continue;
                 const uint32_t b_valid = cached_block_valid[b];
                 const auto seg = partition_block(b_valid, b, 0u, id, g.send,
-                                                 shape.num_ranks, io.run.flags);
+                                                 shape.num_ranks, io.run.flags, io.run.reserved);
                 const uint32_t n = seg.end - seg.begin;
                 if (!n && !fm) {
                     prebuilt_meta[b] = {0u, 0u, 0u, 0u, 0u, 0u, 1u};
@@ -847,7 +860,7 @@ struct Engine {
                     (!fm && cnt && ub_used + stride > kRowCacheBytes)) {
                     if (!flush_chunk()) { ok = false; break; }
                 }
-                chunk[cnt++] = {b, b, seg.begin, seg.end, 0u, ub_used, b_valid};
+                chunk[cnt++] = {b, b, seg.begin, seg.end, 0u, ub_used, b_valid, cached_block_expert[b]};
                 ub_used += stride;
                 rows_in_chunk += n;
             }
@@ -893,6 +906,7 @@ struct Engine {
             }
             cached_block_valid[b] = static_cast<uint16_t>(block.valid);
             cached_block_kind[b] = static_cast<uint8_t>(block.kind);
+            cached_block_expert[b] = (block.kind == 0u) ? static_cast<uint8_t>(block.expert) : 0u;
             if (skip_sh && block.kind != 0u && !already_submitted(b)) {
                 if (!can_skip_send_done_ack()) write_ack_relaxed(b);
                 io.submitted_block(b != next_block, pending_count);
@@ -1108,7 +1122,7 @@ struct Engine {
                         const uint32_t eff_begin = fm_routed ? 0u : item.begin;
                         const uint32_t eff_end = fm_routed ? item.full_valid : item.end;
                         push = {item.block, eff_begin, eff_end, item.kind,
-                                item.begin, item.end, 0u, 0u, true};
+                                item.begin, item.end, 0u, 0u, item.expert, true};
                         if (eff_begin < eff_end) {
                             io.select_rows(item.slot, eff_begin, eff_end, item.ub_offset);
                         }

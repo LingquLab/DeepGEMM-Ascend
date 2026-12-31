@@ -173,7 +173,7 @@ struct Full5Options {
     uint32_t combine_reduce_safe = 1u;         // 1: Combine Reduce safe fallback to 4B probe + finer tail chunking (bit 29)
     uint32_t combine_fast_send = 1u;           // 1: Combine Send g_done_bitmap tight wait + single-block scalar WQE patch (bit 30)
     uint32_t combine_fast_finish = 1u;         // 1: Combine S0 SIMT block_free + lean finish + final-block Routed GMM2 flush (bit 31)
-    uint32_t combine_clos24 = 0u;              // 0=16-QP, 1=Token-Slot 24-QP CLOS (16x6p + 8x2p, exact 3:1 row-slice split, bit 5)
+    uint32_t combine_clos24 = 0u;              // 0=16-QP, 1=20-QP TS 75:25, 2=20-QP TS 80:20, 3=Full-24 (peer,e) 2D (bit 5 + reserved[1:0])
 
     uint32_t nnodes = 1u;
     uint32_t node_rank = 0u;
@@ -1510,11 +1510,16 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         const bool use_clos24 = (o.combine_clos24 != 0u) && (c_intra == "mesh") &&
                                 (world == 64u) && (senders == 16u) && c_mixed;
         if (o.combine_clos24 != 0u) {
-            require(use_clos24 && (o.combine_clos24 == 1u),
-                    "--combine-clos24 1 requires --split32 1 --combine-intra mesh --qp-ports auto world=64 senders=16");
+            require(use_clos24 && (o.combine_clos24 <= 3u),
+                    "--combine-clos24 {1,2,3} requires --split32 1 --combine-intra mesh --qp-ports auto world=64 senders=16");
             run.flags |= p::kFlagCombineClos24Qp;
+            const uint32_t sub = (o.combine_clos24 == 1u) ? c::kCombineOptClosSubTs20_75
+                               : (o.combine_clos24 == 2u) ? c::kCombineOptClosSubTs20_80
+                                                          : c::kCombineOptClosSubFull24_2D;
+            run.reserved = (run.reserved & ~c::kCombineOptClosSubMask) | sub;
         }
-        const uint32_t anchor_2p = use_clos24 ? c::clos24_anchor_peer(rank) : p::kNone;
+        const c::ClosMode clos_mode = c::combine_clos_mode(run);
+        const uint32_t anchor_2p = (clos_mode != c::ClosMode::kOff16) ? c::clos24_anchor_peer(rank) : p::kNone;
         auto combine_fused_qp = [&](uint32_t entry) -> uint32_t {
             const uint32_t slot = (entry + rank) % senders;
             return (slot < c_six) ? slot : (24u + (slot - c_six));
@@ -1535,12 +1540,11 @@ std::vector<p::CommChannelDesc> build_unified_channels(
             for (uint32_t entry = 0u; entry <= senders; ++entry) {
                 const bool is_abort = (entry == senders);
                 const bool use_mesh_qp = !is_abort && use_fm_peer && (entry == fm_owner);
-                const bool use_2p_qp = !is_abort && use_clos24 &&
-                                       c::is_clos24_dual_worker(entry) && (peer == anchor_2p);
+                const bool use_2p_qp = !is_abort && c::is_clos_dual_worker(entry, clos_mode) && (peer == anchor_2p);
                 const uint32_t qp = is_abort ? c_abort_qp
                     : (use_mesh_qp ? fm_qp
-                       : (use_2p_qp ? c::clos24_secondary_qp(rank, entry)
-                          : (use_clos24 ? c::clos24_primary_qp(rank, entry)
+                       : (use_2p_qp ? c::clos_secondary_qp(rank, entry, clos_mode)
+                          : (clos_mode != c::ClosMode::kOff16 ? c::clos24_primary_qp(rank, entry)
                              : combine_fused_qp(entry))));
                 p::CommChannelDesc cd{};
                 cd.owner_pool = static_cast<uint32_t>(p::PoolId::kC);

@@ -271,8 +271,8 @@ struct Queue {
         const uint64_t ctrl_bytes = uint64_t{run.shape.num_ranks} * kSignalStrideBytes;
         constexpr auto urma = static_cast<uint32_t>(CommBackend::kTileXrUrma);
         const bool use_fullmesh = is_combine_fullmesh(run);
-        const bool use_clos24_dual = is_combine_clos24(run) &&
-                                     is_clos24_dual_worker(worker_id) &&
+        const ClosMode clos_mode = combine_clos_mode(run);
+        const bool use_clos24_dual = is_clos_dual_worker(worker_id, clos_mode) &&
                                      mesh_out != nullptr && cache_2p != nullptr;
         const uint32_t self_rank = run.shape.rank;
         const uint32_t self_node = self_rank >> 3u;
@@ -1202,6 +1202,250 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_clos24_slice
                 if (is_mesh) {
                     const uint32_t idx = mesh_total + __popc(mesh_mask & lower);
                     const auto* peer = peers_2p + src_rank;
+                    auto* wqe_bytes = mesh_wqe_out + idx * Queue::kWqeBytes;
+                    auto* w = reinterpret_cast<__ubuf__ uint64_t*>(wqe_bytes);
+                    const uint32_t seq_head = mesh_start_head + idx;
+                    const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
+                    w[0] = (peer->header[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
+                    w[1] = peer->header[1];
+                    w[2] = peer->header[2];
+                    w[3] = peer->header[3];
+                    w[4] = peer->header[4];
+                    w[5] = dst;
+                    w[6] = (uint64_t{peer->local_token} << 32u) | row_bytes;
+                    w[7] = src;
+                    if (ro_all && !omit_flag) {
+                        reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
+                            Queue::kRelaxOrderFlag;
+                    }
+                }
+                mesh_total += n_m;
+                blk_mesh += n_m;
+            }
+            if (mte_mask) {
+                const uint32_t n_t = __popc(mte_mask);
+                if (mte_total + n_t > max_mte) { overflow = true; break; }
+                if (is_mte) {
+                    const uint32_t idx = mte_total + __popc(mte_mask & lower);
+                    mte_jobs[idx].src = src;
+                    mte_jobs[idx].dst = dst;
+                }
+                mte_total += n_t;
+                blk_mte += n_t;
+            }
+        }
+        if (any_bad || overflow) break;
+        if (lane == 0u) {
+            header->block_urma_end[k] = blk_clos ? clos_total : 0u;
+            header->block_mesh_end[k] = blk_mesh ? mesh_total : 0u;
+            header->block_mte_end[k] = blk_mte ? mte_total : 0u;
+        }
+    }
+
+    if (any_bad) {
+        if (lane == 0u) header->bad_flag = 1u;
+        return;
+    }
+    if (overflow) {
+        if (lane == 0u) header->mesh_overflow = 1u;
+        return;
+    }
+    if (lane == 0u) {
+        if (!omit_flag) {
+            if (clos_total && !omit_clos_cqe) {
+                reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(
+                    clos_wqe_out + (clos_total - 1u) * Queue::kWqeBytes)->flag =
+                    TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+            }
+            if (mesh_total && !omit_mesh_cqe) {
+                reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(
+                    mesh_wqe_out + (mesh_total - 1u) * Queue::kWqeBytes)->flag =
+                    TileXR::TILEXR_UDMA_SQE_FLAG_ORDERED_COMPLETION;
+            }
+        }
+        header->bad_flag = 0u;
+        header->mesh_overflow = 0u;
+        header->urma_count = clos_total;
+        header->mesh_count = mesh_total;
+        header->mte_count = mte_total;
+    }
+}
+
+// 32-thread (1-warp) SIMT VF for Dispatch-style (peer, e_local) 2D Full-24 CLOS
+// (all 16 Send workers: S0, FM_S [8..14], NonFM_S [1..7, 15]).
+// Scans full [0, full_valid) rows of each routed block from mesh_rows:
+//   - shared / self_rank in [seg_begin, seg_end) -> local MTE (mte_jobs)
+//   - same-node peer with kMeshBackendTag (FM_S) -> FullMesh (mesh_wqe_out via peers)
+//   - cross-node peer routed by clos24_2d_route(self, src_rank, e_local) to this worker:
+//       * is_2p == 0 -> primary 6p CLOS (clos_wqe_out via peers)
+//       * is_2p == 1 -> secondary 2p CLOS (mesh_wqe_out via peers_2p)
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void simt_build_clos24_2d_vf(
+    __ubuf__ SimtBatchHeader* header,
+    __ubuf__ const uint8_t* row_cache,
+    __ubuf__ const CachedPeer* peers,
+    __ubuf__ const CachedPeer* peers_2p,
+    __ubuf__ SimtMteJob* mte_jobs,
+    __ubuf__ uint8_t* clos_wqe_out,
+    __ubuf__ uint8_t* mesh_wqe_out,
+    uint32_t worker_id,
+    uint32_t max_clos,
+    uint32_t max_mesh,
+    uint32_t max_mte) {
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t lower = (1u << lane) - 1u;
+    const uint32_t block_count = header->block_count;
+    const uint32_t row_bytes = header->row_bytes;
+    const uint64_t return_row_stride = header->return_row_stride;
+    const uint32_t num_ranks = header->num_ranks;
+    const uint32_t self_rank = header->self_rank;
+    const uint32_t self_node = self_rank >> 3u;
+    const uint32_t max_tokens = header->max_tokens;
+    const uint32_t num_tokens = header->num_tokens;
+    const uint32_t num_topk = header->num_topk;
+    const uint32_t clos_start_head = header->start_head;
+    const uint32_t mesh_start_head = header->mesh_start_head;
+    const bool omit_flag = (header->uniform16 & 2u) != 0u;
+    const bool ro_all = (header->uniform16 & 4u) != 0u;
+    const bool omit_clos_cqe = (header->uniform16 & 8u) != 0u;
+    const bool omit_mesh_cqe = (header->uniform16 & 16u) != 0u;
+    const uint64_t z_base = header->z_base;
+    const uint64_t z_bytes = header->z_bytes;
+    const uint64_t self_return_base = header->self_return_base;
+    const uint64_t return_bytes = header->return_bytes;
+    const uint64_t return_bank_off = header->return_bank_offset;
+    const uint64_t shared_out_base = header->shared_out_base;
+    const uint64_t shared_out_bytes = header->shared_out_bytes;
+    const uint64_t max_return_id = header->max_return_id;
+    const uint32_t shared_atomic_y = header->shared_atomic_y;
+
+    constexpr uint32_t kSqDepth = TileXR::TILEXR_UDMA_SQ_BB_COUNT;
+    constexpr uint64_t kPosMask = 0x8000ffffull;
+
+    uint32_t clos_total = 0u;
+    uint32_t mesh_total = 0u;
+    uint32_t mte_total = 0u;
+    bool any_bad = false;
+    bool overflow = false;
+
+    for (uint32_t k = 0u; k < block_count; ++k) {
+        const bool shared = header->kind[k] != 0u;
+        const uint32_t seg_begin = header->begin[k];
+        const uint32_t seg_len = header->row_prefix[k + 1u] - header->row_prefix[k];
+        const uint32_t seg_end = seg_begin + seg_len;
+        const uint32_t fv_packed = header->full_valid[k];
+        const uint32_t e_local = fv_packed >> 16u;
+        const uint32_t n_rows = shared ? seg_len : (fv_packed & 0xffffu);
+        const uint64_t slot_base = uint64_t{header->slot[k]} * kBlockM;
+        auto* rows = reinterpret_cast<__ubuf__ const RowDesc*>(
+            row_cache + (shared ? header->ub_offset[k] : header->mesh_ub_offset[k]));
+        uint32_t blk_clos = 0u, blk_mesh = 0u, blk_mte = 0u;
+
+        for (uint32_t base = 0u; base < n_rows; base += 32u) {
+            const uint32_t local_i = base + lane;
+            const bool active = local_i < n_rows;
+            const uint32_t m = shared ? (seg_begin + local_i) : local_i;
+            bool is_clos = false;
+            bool is_mesh = false;
+            bool is_mte = false;
+            bool local_bad = false;
+            uint32_t src_rank = 0u;
+            uint64_t src = 0u;
+            uint64_t dst = 0u;
+
+            if (active) {
+                src_rank = rows[local_i].src_rank;
+                if (src_rank >= num_ranks) {
+                    local_bad = true;
+                } else if (shared) {
+                    is_mte = true;
+                } else if (src_rank == self_rank) {
+                    if (m >= seg_begin && m < seg_end) is_mte = true;
+                } else if ((src_rank >> 3u) == self_node) {
+                    if (peers[src_rank].backend == kMeshBackendTag) is_mesh = true;
+                } else {
+                    const auto rt = clos24_2d_route(self_rank, src_rank, e_local);
+                    if (rt.worker == worker_id) {
+                        const uint32_t bk = peers[src_rank].backend;
+                        if (bk == static_cast<uint32_t>(CommBackend::kMte) ||
+                            bk == static_cast<uint32_t>(CommBackend::kLocalCopy)) {
+                            is_mte = true;
+                        } else if (rt.is_2p != 0u) {
+                            is_mesh = true;
+                        } else {
+                            is_clos = true;
+                        }
+                    }
+                }
+                if (is_clos || is_mesh || is_mte) {
+                    const uint32_t token = rows[local_i].token;
+                    const uint32_t topk_pos = rows[local_i].topk_pos;
+                    const uint32_t return_id = rows[local_i].return_id;
+                    const bool bad_route = token >= max_tokens ||
+                        (src_rank == self_rank && token >= num_tokens) ||
+                        (shared ? (src_rank != self_rank || topk_pos != kNone || return_id != kNone)
+                                : (topk_pos >= num_topk || return_id >= max_return_id));
+                    if (bad_route) {
+                        local_bad = true;
+                    } else {
+                        const uint64_t z_offset = (slot_base + m) * row_bytes;
+                        const uint64_t offset = shared
+                            ? (uint64_t{token} * (shared_atomic_y ? row_bytes : return_row_stride))
+                            : (uint64_t{return_id} * return_row_stride);
+                        const uint64_t dst_cap = shared ? shared_out_bytes : return_bytes;
+                        if (z_offset > z_bytes || row_bytes > z_bytes - z_offset ||
+                            offset > dst_cap || row_bytes > dst_cap - offset) {
+                            local_bad = true;
+                        } else {
+                            src = z_base + z_offset;
+                            if (shared) {
+                                dst = (shared_out_base + offset) | uint64_t{shared_atomic_y};
+                            } else if (src_rank == self_rank) {
+                                dst = self_return_base + offset;
+                            } else {
+                                dst = peers[src_rank].return_base + return_bank_off + offset;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (asc_ballot(local_bad)) { any_bad = true; break; }
+            const uint32_t clos_mask = asc_ballot(is_clos);
+            const uint32_t mesh_mask = asc_ballot(is_mesh);
+            const uint32_t mte_mask = asc_ballot(is_mte);
+
+            if (clos_mask) {
+                const uint32_t n_c = __popc(clos_mask);
+                if (clos_total + n_c > max_clos) { overflow = true; break; }
+                if (is_clos) {
+                    const uint32_t idx = clos_total + __popc(clos_mask & lower);
+                    const auto* peer = peers + src_rank;
+                    auto* wqe_bytes = clos_wqe_out + idx * Queue::kWqeBytes;
+                    auto* w = reinterpret_cast<__ubuf__ uint64_t*>(wqe_bytes);
+                    const uint32_t seq_head = clos_start_head + idx;
+                    const uint64_t owner = static_cast<uint64_t>((seq_head & kSqDepth) == 0u) << 31u;
+                    w[0] = (peer->header[0] & ~kPosMask) | owner | (seq_head & (kSqDepth - 1u));
+                    w[1] = peer->header[1];
+                    w[2] = peer->header[2];
+                    w[3] = peer->header[3];
+                    w[4] = peer->header[4];
+                    w[5] = dst;
+                    w[6] = (uint64_t{peer->local_token} << 32u) | row_bytes;
+                    w[7] = src;
+                    if (ro_all && !omit_flag) {
+                        reinterpret_cast<__ubuf__ TileXR::UDMASqeCtx*>(wqe_bytes)->flag =
+                            Queue::kRelaxOrderFlag;
+                    }
+                }
+                clos_total += n_c;
+                blk_clos += n_c;
+            }
+            if (mesh_mask) {
+                const uint32_t n_m = __popc(mesh_mask);
+                if (mesh_total + n_m > max_mesh) { overflow = true; break; }
+                if (is_mesh) {
+                    const uint32_t idx = mesh_total + __popc(mesh_mask & lower);
+                    const auto* peer = (peers_2p != nullptr) ? (peers_2p + src_rank) : (peers + src_rank);
                     auto* wqe_bytes = mesh_wqe_out + idx * Queue::kWqeBytes;
                     auto* w = reinterpret_cast<__ubuf__ uint64_t*>(wqe_bytes);
                     const uint32_t seq_head = mesh_start_head + idx;

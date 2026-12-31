@@ -20,9 +20,12 @@ struct DeviceIO {
     // exclusively by FullMesh owners (id in 8..14), so they safely share
     // UB offset kQueueBytes with zero overlap.
     Queue data{0u}, control{kQueueBytes}, mesh{kQueueBytes};
+    uint32_t worker_id_ = 0u;
     uint32_t mesh_peer = kNone;
+    ClosMode clos_mode_ = ClosMode::kOff16;
     bool use_fullmesh_ = false;
-    bool use_clos24_dual_ = false;
+    bool use_clos20_dual_ = false;
+    bool use_clos24_2d_ = false;
     bool use_mesh_q_ = false;
     MteRowOps mte_ops;
     SegmentMte<MteRowOps> mte;
@@ -62,15 +65,23 @@ struct DeviceIO {
                 return;
             }
         }
-        auto* cache_2p = (is_combine_clos24(run) && is_clos24_dual_worker(id) && mte_ops.ub.peers_2p)
+        worker_id_ = id;
+        clos_mode_ = combine_clos_mode(run);
+        const bool is_dual = is_clos_dual_worker(id, clos_mode_);
+        auto* cache_2p = (is_dual && mte_ops.ub.peers_2p)
             ? reinterpret_cast<__ubuf__ CachedPeer*>(static_cast<uintptr_t>(mte_ops.ub.peers_2p))
             : nullptr;
         if (data.build_peers(run, peer_channels, cache, nullptr, &mesh, &mesh_peer, id, cache_2p)) {
             peers = cache;
             peers_2p = cache_2p;
-            use_clos24_dual_ = (cache_2p != nullptr && mesh.sq != nullptr && mte_ops.ub.mesh_wqe_out != 0u);
-            use_fullmesh_ = !use_clos24_dual_ && (mesh_peer != kNone && mesh.sq != nullptr && mte_ops.ub.mesh_wqe_out != 0u);
-            use_mesh_q_ = use_fullmesh_ || use_clos24_dual_;
+            use_clos24_2d_ = (clos_mode_ == ClosMode::kFull24_2D) && (mte_ops.ub.mesh_wqe_out != 0u) &&
+                             (!is_dual || (cache_2p != nullptr && mesh.sq != nullptr));
+            use_clos20_dual_ = is_clos_ts20(clos_mode_) &&
+                               (cache_2p != nullptr && mesh.sq != nullptr && mte_ops.ub.mesh_wqe_out != 0u);
+            use_fullmesh_ = !use_clos20_dual_ && !use_clos24_2d_ &&
+                            (mesh_peer != kNone && mesh.sq != nullptr && mte_ops.ub.mesh_wqe_out != 0u);
+            use_mesh_q_ = use_fullmesh_ || use_clos20_dual_ ||
+                          (use_clos24_2d_ && mesh.sq != nullptr && (cache_2p != nullptr || mesh_peer != kNone));
         }
         else configuration_error = TileXR::TILEXR_UDMA_STATUS_INVALID;
     }
@@ -358,7 +369,7 @@ struct DeviceIO {
         publish_pool_error(run, PoolId::kC, static_cast<ErrorCode>(e.code),
             static_cast<ObjectKind>(e.object_kind), e.object_id, e.expected, e.observed);
     }
-    __aicore__ bool has_fullmesh() const { return use_fullmesh_; }
+    __aicore__ bool has_fullmesh() const { return use_fullmesh_ || use_clos24_2d_; }
     __aicore__ bool has_mesh_queue() const { return use_mesh_q_; }
     __aicore__ uint32_t poll_data() {
         uint32_t polls = poll_completions(data);
@@ -538,12 +549,15 @@ struct DeviceIO {
                        data.write(*c, source, destination, bytes, goal);
     }
     __aicore__ bool send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t& goal,
-                         uint64_t* mesh_goal = nullptr, uint32_t seg_begin = 0u, uint32_t seg_end = kBlockM) {
+                         uint64_t* mesh_goal = nullptr, uint32_t seg_begin = 0u, uint32_t seg_end = kBlockM,
+                         uint32_t expert = 0u) {
         goal = 0u;
         if (mesh_goal) *mesh_goal = 0u;
         const bool in_seg = (m >= seg_begin && m < seg_end);
         if (!in_seg) {
-            if (!use_fullmesh_ || shared || row.src_rank != mesh_peer) {
+            if (use_clos24_2d_) {
+                if (shared || row.src_rank == run.shape.rank) return true;
+            } else if (!use_fullmesh_ || shared || row.src_rank != mesh_peer) {
                 return true;
             }
         }
@@ -588,8 +602,19 @@ struct DeviceIO {
         }
         if (!is_mte(peer->backend)) {
             ensure_mte3_non_atomic();
-            if (use_clos24_dual_ && peers_2p && !shared && in_seg) {
-                const uint32_t split_6p = ((seg_end - seg_begin) * 3u) / 5u;
+            if (use_clos24_2d_ && !shared) {
+                const auto rt = clos24_2d_route(run.shape.rank, row.src_rank, expert);
+                if (rt.worker != worker_id_) return true;
+                if (rt.is_2p != 0u && peers_2p) {
+                    uint64_t mg = 0u;
+                    const bool ok = mesh.write_cached(peers_2p + row.src_rank, source, destination, bytes, mg);
+                    if (mesh_goal) *mesh_goal = mg;
+                    return ok;
+                }
+                return data.write_cached(peer, source, destination, bytes, goal);
+            }
+            if (use_clos20_dual_ && peers_2p && !shared && in_seg) {
+                const uint32_t split_6p = clos20_dual_6p_rows(seg_end - seg_begin, 0u, clos_mode_);
                 if (m - seg_begin >= split_6p) {
                     uint64_t mg = 0u;
                     const bool ok = mesh.write_cached(peers_2p + row.src_rank, source, destination, bytes, mg);
@@ -672,15 +697,16 @@ struct DeviceIO {
             total_rows += n;
         }
         const bool run_mesh = mesh_q && any_routed;
-        const bool run_clos24_dual = use_clos24_dual_ && any_routed;
-        if ((!total_rows && !run_mesh) || total_rows > kSimtMaxRows) return false;
+        const bool run_clos20_dual = use_clos20_dual_ && any_routed;
+        const bool run_clos24_2d = use_clos24_2d_ && any_routed;
+        if ((!total_rows && !run_mesh && !run_clos24_2d) || total_rows > kSimtMaxRows) return false;
         if (data.staged || (run_mesh && mesh.staged)) ensure_mte3_non_atomic();
         if (data.staged) data.flush();
         if (run_mesh && mesh.staged) mesh.flush();
         // Single-batch single-doorbell: one CQE covers the entire SIMT batch.
-        const uint32_t clos_reserve = total_rows ? total_rows : 1u;
+        const uint32_t clos_reserve = run_clos24_2d ? kSimtMaxRows : (total_rows ? total_rows : 1u);
         if (!data.can_reserve_batch(clos_reserve, 1u)) return false;
-        if (run_mesh && !mesh.can_reserve_batch(run_clos24_dual ? clos_reserve : kSimtMaxRows, 1u)) return false;
+        if (run_mesh && !mesh.can_reserve_batch(run_clos20_dual ? clos_reserve : kSimtMaxRows, 1u)) return false;
 
         did_defer = defer_mte && mte_ops.ub.deferred_mte &&
                     (deferred_mte_count + total_rows <= kMaxDeferredMteJobs);
@@ -731,6 +757,10 @@ struct DeviceIO {
             hdr->mesh_peer = mesh_peer;
             hdr->mesh_start_head = mesh.head;
             hdr->mesh_count = 0u;
+        } else if (run_clos24_2d) {
+            hdr->mesh_peer = kNone;
+            hdr->mesh_start_head = 0u;
+            hdr->mesh_count = 0u;
         }
         uint32_t prefix = 0u;
         hdr->row_prefix[0] = 0u;
@@ -741,8 +771,11 @@ struct DeviceIO {
             hdr->ub_offset[k] = (fm && batch[k].kind == 0u)
                 ? (batch[k].ub_offset + batch[k].begin * static_cast<uint32_t>(sizeof(RowDesc)))
                 : batch[k].ub_offset;
-            if (run_clos24_dual) {
-                hdr->full_valid[k] = clos24_dual_6p_rows(batch[k].end - batch[k].begin, batch[k].block);
+            if (run_clos20_dual) {
+                hdr->full_valid[k] = clos20_dual_6p_rows(batch[k].end - batch[k].begin, batch[k].block, clos_mode_);
+            } else if (run_clos24_2d) {
+                hdr->full_valid[k] = (batch[k].full_valid & 0xffffu) | (batch[k].expert << 16u);
+                hdr->mesh_ub_offset[k] = batch[k].ub_offset;
             } else if (run_mesh) {
                 hdr->full_valid[k] = batch[k].full_valid;
                 hdr->mesh_ub_offset[k] = batch[k].ub_offset;
@@ -758,11 +791,16 @@ struct DeviceIO {
         fence<PIPE_S, PIPE_V>(7u);
         auto* row_cache_ptr = reinterpret_cast<__ubuf__ const uint8_t*>(
             static_cast<uintptr_t>(fm ? mte_ops.ub.mesh_rows : kRowCacheOffset));
-        if (run_clos24_dual) {
+        if (run_clos20_dual) {
             const uint32_t max_mte = did_defer ? (kMaxDeferredMteJobs - deferred_mte_count) : kSimtMaxRows;
             asc_vf_call<simt_build_clos24_slice_vf>(cce::dim3(32u),
                 hdr, row_cache_ptr, peers, peers_2p, mte_dst, simt_wqe_out(), simt_mesh_wqe_out(),
                 kSimtMaxRows, kSimtMaxRows, max_mte);
+        } else if (run_clos24_2d) {
+            const uint32_t max_mte = did_defer ? (kMaxDeferredMteJobs - deferred_mte_count) : kSimtMaxRows;
+            asc_vf_call<simt_build_clos24_2d_vf>(cce::dim3(32u),
+                hdr, row_cache_ptr, peers, peers_2p, mte_dst, simt_wqe_out(), simt_mesh_wqe_out(),
+                worker_id_, kSimtMaxRows, kSimtMaxRows, max_mte);
         } else {
             asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),
                 hdr, row_cache_ptr, peers, simt_scratch(), mte_dst, simt_wqe_out());
@@ -877,10 +915,10 @@ struct DeviceIO {
             if (n != 16u) uniform16 = false;
             total_rows += n;
         }
-        if (use_clos24_dual_) {
-            if (!total_rows || total_rows > kSimtMaxRows ||
+        if (use_clos20_dual_ || use_clos24_2d_) {
+            if ((!total_rows && !fm) || total_rows > kSimtMaxRows ||
                 clos_used >= kPrebuildMaxClosWqes ||
-                mesh_used >= kPrebuildMaxMeshWqes ||
+                (mesh_q && mesh_used >= kPrebuildMaxMeshWqes) ||
                 mte_used >= kPrebuildMaxMteJobs) {
                 wait_rows_batch();
                 return false;
@@ -925,8 +963,8 @@ struct DeviceIO {
         hdr->bad_flag = 0u;
         hdr->shared_atomic_y = atomic_y ? 1u : 0u;
         hdr->mesh_overflow = 0u;
-        if (mesh_q) {
-            hdr->mesh_peer = mesh_peer;
+        if (mesh_q || use_clos24_2d_) {
+            hdr->mesh_peer = mesh_q ? mesh_peer : kNone;
             hdr->mesh_start_head = 0u;
             hdr->mesh_count = 0u;
         }
@@ -939,8 +977,11 @@ struct DeviceIO {
             hdr->ub_offset[k] = fm
                 ? (batch[k].ub_offset + batch[k].begin * static_cast<uint32_t>(sizeof(RowDesc)))
                 : batch[k].ub_offset;
-            if (use_clos24_dual_) {
-                hdr->full_valid[k] = clos24_dual_6p_rows(batch[k].end - batch[k].begin, batch[k].block);
+            if (use_clos20_dual_) {
+                hdr->full_valid[k] = clos20_dual_6p_rows(batch[k].end - batch[k].begin, batch[k].block, clos_mode_);
+            } else if (use_clos24_2d_) {
+                hdr->full_valid[k] = (batch[k].full_valid & 0xffffu) | (batch[k].expert << 16u);
+                hdr->mesh_ub_offset[k] = batch[k].ub_offset;
             } else if (fm) {
                 hdr->full_valid[k] = batch[k].full_valid;
                 hdr->mesh_ub_offset[k] = batch[k].ub_offset;
@@ -956,7 +997,7 @@ struct DeviceIO {
         fence<PIPE_S, PIPE_V>(7u);
         auto* row_cache_ptr = reinterpret_cast<__ubuf__ const uint8_t*>(
             static_cast<uintptr_t>(fm ? mte_ops.ub.mesh_rows : kRowCacheOffset));
-        if (use_clos24_dual_) {
+        if (use_clos20_dual_) {
             asc_vf_call<simt_build_clos24_slice_vf>(cce::dim3(32u),
                 hdr, row_cache_ptr, peers, peers_2p,
                 prebuild_mte_buf() + mte_used,
@@ -964,6 +1005,16 @@ struct DeviceIO {
                 prebuild_mesh_buf() + mesh_used * Queue::kWqeBytes,
                 kPrebuildMaxClosWqes - clos_used,
                 kPrebuildMaxMeshWqes - mesh_used,
+                kPrebuildMaxMteJobs - mte_used);
+        } else if (use_clos24_2d_) {
+            asc_vf_call<simt_build_clos24_2d_vf>(cce::dim3(32u),
+                hdr, row_cache_ptr, peers, peers_2p,
+                prebuild_mte_buf() + mte_used,
+                prebuild_clos_buf() + clos_used * Queue::kWqeBytes,
+                prebuild_mesh_buf() + mesh_used * Queue::kWqeBytes,
+                worker_id_,
+                kPrebuildMaxClosWqes - clos_used,
+                mesh_q ? (kPrebuildMaxMeshWqes - mesh_used) : 0u,
                 kPrebuildMaxMteJobs - mte_used);
         } else {
             asc_vf_call<simt_build_send_batch_vf>(cce::dim3(kSimtThreads),

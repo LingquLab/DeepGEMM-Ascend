@@ -105,8 +105,8 @@ def parse_args(argv=None):
                         help="override Combine Send g_done_bitmap tight wait + single-block scalar patch (host default 1)")
     parser.add_argument("--combine-fast-finish", type=int, choices=(0, 1), default=None,
                         help="override Combine S0 SIMT block_free + lean finish + final-block GMM2 flush (host default 1)")
-    parser.add_argument("--combine-clos24", type=int, choices=(0, 1), default=None,
-                        help="override Combine Token-Slot 24-QP CLOS: 0=16-QP, 1=24-QP (16x6p+8x2p, exact 3:1 row-slice split, host default 0)")
+    parser.add_argument("--combine-clos24", type=int, choices=(0, 1, 2, 3), default=None,
+                        help="override Combine extended CLOS: 0=16-QP, 1=20-QP TS 75:25, 2=20-QP TS 80:20, 3=Full-24 (peer,e) 2D (host default 0)")
     parser.add_argument("--w-rotate", type=int, choices=(0, 4, 8), default=8,
                         help="Pool W half-domain baton-relay rotation: 0=off, 4=4-AIV active, 8=8-AIV active (default 8)")
     parser.add_argument("--w-rotate-gran", type=int, default=2,

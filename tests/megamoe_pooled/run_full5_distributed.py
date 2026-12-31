@@ -124,7 +124,9 @@ def parse_args(argv=None):
     parser.add_argument("--s-pace-cyc", type=int, default=0,
                         help="Pool S GU-tile pacing period in cycles (1 GHz; 0=off)")
     parser.add_argument("--w-pace-flags", type=int, default=0,
-                        help="bitmask: 1=fastE0, 16=flat_dom_w, 32=s_atomic_act, 64=spsc_d4_safedrop_earlyshut")
+                        help="bitmask: 1=fastE0, 2=W1 first victim, 16=flat W, 32=block ActReady, "
+                             "64=depth 4 and early shutdown, 256=SIMT poll, 1024=tail shared G2, "
+                             "2048=shared steal, 4096=SIMT push, 32768=unified WSG")
     parser.add_argument("--act-ring-slots", type=int, default=0,
                         help="0 = full B slots; >0 = compact activation ring mod act_ring_slots")
     parser.add_argument("--profile-dir", type=Path,
@@ -199,6 +201,10 @@ def parse_args(argv=None):
         c_send = combine_send_workers(args.nc)
         if args.nd + 1 + c_send + 1 > 32:
             parser.error(f"nd ({args.nd}) + c_send ({c_send}) + 2 exceeds 32 shared TileXR QPs")
+    if any(v < 0 or v > MAX_U32 for v in (args.w_pace_cyc, args.s_pace_cyc, args.w_pace_flags)):
+        parser.error("pacing periods and flags must be unsigned 32-bit integers")
+    if args.batch_metadata == "auto" and (args.route == "empty-last" or args.tokens == 0):
+        args.batch_metadata = "0"
     unified = args.wsg_unified or (args.w_pace_flags & (1 << 15))
     if unified or args.act_ring_slots or (args.w_pace_flags & 32):
         if args.gmm_opt & 8 or args.ns < 2 or args.local_experts > 16 or args.block_slots > 128:
@@ -211,6 +217,10 @@ def parse_args(argv=None):
         parser.error("--act-ring-slots must fit the block slots")
     if args.act_ring_slots > 0 and (args.gmm_opt & ((1 << 30) | (1 << 31))) != 0:
         parser.error("--act-ring-slots cannot be combined with WPool Ring2/3 under interleaved distributed Dispatch")
+    if args.act_ring_slots and args.shared:
+        if args.shared_emit != "swiglu" or not (args.w_pace_flags & 1024) or args.act_ring_slots < 2:
+            parser.error("--act-ring-slots with shared experts requires SwiGLU emission, "
+                         "tail shared G2 (1024), and space for routed blocks")
     if args.combine_intra == "mesh" and not fused_dc32:
         parser.error("--combine-intra mesh requires --split32 1")
     if not 1 <= args.iterations <= MAX_U32 or not 0 <= args.warmup < args.iterations:

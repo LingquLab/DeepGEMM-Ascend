@@ -12,6 +12,38 @@ import run_full5_distributed as launcher
 
 
 class Full5LauncherTest(unittest.TestCase):
+    def test_wsg_and_ready_ring_ep8(self):
+        args = launcher.parse_args(["--wsg-unified", "1", "--combine-ready-ring", "1",
+                                    "--w-pace-flags", "1393", "--s-pace-cyc", "120"])
+        for proc in launcher.launch_plan(args)["processes"]:
+            argv = proc["argv"]
+            for key, value in (("--wsg-unified", "1"), ("--combine-ready-ring", "1"),
+                               ("--w-pace-flags", "1393"), ("--s-pace-cyc", "120")):
+                self.assertEqual(argv[argv.index(key) + 1], value)
+
+    def test_empty_rank_metadata_protocol(self):
+        for opts in (["--route", "empty-last"], ["--tokens", "0"]):
+            plan = launcher.launch_plan(launcher.parse_args(opts))
+            for proc in plan["processes"]:
+                argv = proc["argv"]
+                self.assertEqual(argv[argv.index("--batch-metadata") + 1], "0")
+        explicit = launcher.parse_args(["--route", "empty-last", "--batch-metadata", "1"])
+        self.assertEqual(explicit.batch_metadata, "1")
+
+    def test_invalid_scheduler_combinations(self):
+        for opts in (
+            ["--wsg-unified", "1", "--block-slots", "129"],
+            ["--wsg-unified", "1", "--local-experts", "17"],
+            ["--wsg-unified", "1", "--ns", "1"],
+            ["--w-pace-flags", "32768", "--gmm-opt", "8"],
+            ["--w-pace-flags", "32", "--gmm-opt", "0"],
+            ["--w-pace-cyc", "-1"],
+            ["--act-ring-slots", "1", "--gmm-opt", "134217728", "--w-pace-flags", "1024"],
+            ["--split32", "1", "--nnodes", "8", "--local-ranks", "4", "--master-addr", "192.0.2.10"],
+        ):
+            with self.subTest(opts=opts), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                launcher.parse_args(opts)
+
     def test_ep32_plan_384_experts(self):
         args = launcher.parse_args([
             "--nnodes", "4", "--node-rank", "2",

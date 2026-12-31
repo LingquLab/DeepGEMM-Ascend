@@ -1298,7 +1298,10 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         } else if (o.batch_metadata == "auto") {
             // Dispatch batch_metadata requires MTE or (Fast-WQE + UrmaPeerMemMeta + MTE abort)
             // and L <= kFastWqeMaxLocalExperts.
-            enable_batch_meta = (world > 1u) && (world <= d::kArrivalRanks) &&
+            // Use the same protocol on all ranks. With an empty source
+            // batch arrival can wait for metadata that never arrives.
+            enable_batch_meta = o.tokens > 0u && o.route != "empty-last" &&
+                                (world > 1u) && (world <= d::kArrivalRanks) &&
                                 (o.local_experts <= d::kFastWqeMaxLocalExperts) &&
                                 (!any_urma_dispatch || all_peers_mapped);
         }
@@ -2031,14 +2034,21 @@ void execute(Runtime& rt, const Full5Options& o) {
     const uint32_t E = world * o.local_experts;
 
     // Cross-rank launch contract check before interpreting any remote regions.
-    const std::array<uint64_t, 39> contract{
+    const auto contract = std::to_array<uint64_t>({
         o.nnodes, o.local_ranks, o.tokens, Tmax, o.local_experts, o.topk, o.shared, o.hidden,
         o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc, o.verify, o.warmup, o.iterations,
         o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms},
         uint64_t{o.qp_ports == "six"}, o.split32, o.rank_cq, o.shared_fixpipe_atomic,
         o.gmm_tail_flush, o.combine_prebuild, o.combine_ro_noso,
         o.combine_reduce_safe, o.combine_fast_send, o.combine_fast_finish, o.combine_ready_ring,
-        o.wsg_unified, o.w_pace_cyc, o.s_pace_cyc, o.w_pace_flags, o.act_ring_slots};
+        o.wsg_unified, o.w_pace_cyc, o.s_pace_cyc, o.w_pace_flags, o.act_ring_slots,
+        o.gmm_opt, o.encode_w_rotate_flags(), o.early_w_reduce, o.send_early_reduce,
+        uint64_t{o.shared_emit == "swiglu"}, uint64_t{o.route == "empty-last"},
+        uint64_t{o.send_order == "flat"}, uint64_t{o.send_order == "in_first"},
+        uint64_t{o.intra_node == "auto"}, uint64_t{o.intra_node == "urma"}, uint64_t{o.force_urma},
+        uint64_t{o.effective_combine_intra() == "clos"}, uint64_t{o.effective_combine_intra() == "mesh"},
+        uint64_t{o.batch_metadata == "auto"}, uint64_t{o.batch_metadata == "1"},
+        uint64_t{o.clock_align_mode == "each"}, o.clock_align_lead_us, p::kBlockM, p::kBlockN});
     for (const auto& peer : rt.gather(contract)) {
         require(peer == contract, "rank configuration mismatch across cluster");
     }
@@ -2269,12 +2279,15 @@ void execute(Runtime& rt, const Full5Options& o) {
     if (rank == 0u) {
         std::printf(
             "FULL5_CONFIG world=%u (nnodes=%u x %u) T=%u Tmax=%u E=%u (L=%u) P=%u F=%u H=%u I=%u B=%u "
-            "cores=(%uG+%uW+%uD+%uS+%uC) ws_mib=%.1f sym_mib=%.1f flags=0x%x flags_ext=0x%x combine_intra=%s fp32=%u rms=%u route=%s\n",
+            "cores=(%uG+%uW+%uD+%uS+%uC) ws_mib=%.1f sym_mib=%.1f flags=0x%x flags_ext=0x%x combine_intra=%s fp32=%u rms=%u route=%s "
+            "tile=%ux%u unified=%u ready_ring=%u pace_flags=0x%x act_slots=%u\n",
             world, o.nnodes, o.local_ranks, o.tokens, Tmax, E, o.local_experts, o.topk, o.shared,
             o.hidden, o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc,
             static_cast<double>(run.workspace_bytes) / (1024.0 * 1024.0),
             static_cast<double>(sym_total_bytes) / (1024.0 * 1024.0),
-            run.flags, run.flags_ext, o.effective_combine_intra().c_str(), unsigned(o.fp32), unsigned(o.rms), o.route.c_str());
+            run.flags, run.flags_ext, o.effective_combine_intra().c_str(), unsigned(o.fp32), unsigned(o.rms), o.route.c_str(),
+            p::kBlockM, p::kBlockN, unsigned(p::unified_wsg_eligible(run)), unsigned(p::uses_ready_ring(run)),
+            run.w_pace_flags, run.act_ring_slots);
         std::fflush(stdout);
     }
 

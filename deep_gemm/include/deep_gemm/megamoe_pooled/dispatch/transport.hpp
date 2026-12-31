@@ -145,7 +145,10 @@ inline constexpr uint32_t kUbS2CntOff = ub_align(kUbS2MetaOff + kUbS2MetaCap);
 inline constexpr uint32_t kUbS2End = ub_align(kUbS2CntOff + kUbS2CntCap);
 
 // Stage 1 compact_rid fallback scratch (aliased over Stage 3 Pull/Send window).
-inline constexpr uint32_t kUbS1MaxTileTp = 1024u;
+// The M256 fallback window shares the launch budget with the SIMT stack
+// and three dispatcher mailboxes. Keep 64 tokens/tile through top-k 15.
+// Higher top-k uses the existing tiled loop (k_tok = capacity / P).
+inline constexpr uint32_t kUbS1MaxTileTp = kBlockM > 128u ? 960u : 1024u;
 inline constexpr uint32_t kUbS1MaxTileTok = 64u;
 inline constexpr uint32_t kUbS1IdxOff = kUbStage12BaseOff;
 inline constexpr uint32_t kUbS1WgtOff =

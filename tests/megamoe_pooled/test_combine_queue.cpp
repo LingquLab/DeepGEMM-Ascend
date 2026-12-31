@@ -73,6 +73,52 @@ int main() {
         desc[i].local_reg_bytes = desc[i].local_src_bytes = 10240;
         desc[i].remote_reg_bytes = desc[i].remote_active_bytes = 10240;
     }
+    // Exercise the device peer classifier without any off-node peer (EP8)
+    // and with one remote node (EP16). Rank 5 owns peer 0 on mesh worker 10.
+    for (uint32_t world : {8u, 16u}) {
+        auto mesh_run = run;
+        mesh_run.flags = kFlagFusedDispatchCombine32 | kFlagCombineFullmesh7x1;
+        mesh_run.shape.rank = 5u;
+        mesh_run.shape.num_ranks = world;
+        UDMAWQCtx mesh_sq[16]{};
+        UDMACQCtx mesh_cq[16]{};
+        UDMAMemInfo mesh_mem[16]{};
+        auto mesh_info = info;
+        mesh_info.sqPtr = addr(mesh_sq);
+        mesh_info.scqPtr = addr(mesh_cq);
+        mesh_info.memPtr = addr(mesh_mem);
+        deep_gemm::tilexr::TileXRChannel handles[16]{};
+        struct MeshChannels {
+            CommChannelDesc entries[16]{};
+            const CommChannelDesc* get(uint32_t k, bool abort) const {
+                assert(!abort && k < 16u);
+                return entries + k;
+            }
+        } peers;
+        for (uint32_t peer = 0; peer < world; ++peer) {
+            mesh_sq[peer] = sq[0];
+            mesh_cq[peer] = cq[0];
+            mesh_mem[peer] = mem[0];
+            handles[peer].info = addr(&mesh_info);
+            handles[peer].peer = peer;
+            auto& c = peers.entries[peer];
+            c = desc[0];
+            c.peer_rank = peer;
+            c.owner_worker_id = 10u;
+            c.domain_id = peer == 0u ? 1000u : 0u;
+            c.channel_handle = addr(&handles[peer]);
+        }
+        combine::Queue data{0}, mesh{0};
+        combine::CachedPeer cache[16]{};
+        uint32_t mesh_peer = kNone;
+        assert(data.build_peers(mesh_run, peers, cache, nullptr, &mesh, &mesh_peer));
+        assert(mesh_peer == 0u && mesh.domain == 1000u && data.domain == 0u);
+        for (uint32_t peer = 0; peer < world; ++peer) {
+            if (peer == mesh_run.shape.rank) continue;
+            assert(cache[peer].backend == (peer == 0u ? combine::kMeshBackendTag :
+                peer < 8u ? combine::kMeshSkipTag : static_cast<uint32_t>(CommBackend::kTileXrUrma)));
+        }
+    }
     const combine::PeerTable layout{2, 4};
     combine::CachedPeer table[8]{};
     auto* row = table + layout.offset(1);

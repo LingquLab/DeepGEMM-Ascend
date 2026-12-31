@@ -2961,10 +2961,10 @@ static void test_stage15b_sentinel_reduce() {
     }
 }
 
-static void test_stage16d_fullmesh7x1() {
+static void test_stage16d_fullmesh7x1(uint32_t world) {
     // 1. Verify 1:1 bijection between workers [8..14] and the 7 intra-node peers
-    //    matching Dispatch's Split32 formula across all 64 ranks.
-    for (uint32_t self = 0u; self < 64u; ++self) {
+    //    matching Dispatch's Split32 formula across all ranks.
+    for (uint32_t self = 0u; self < world; ++self) {
         REQUIRE(c::fullmesh_owner_for_peer(self, self) == kNone);
         bool seen_worker[16]{};
         bool seen_peer[8]{};
@@ -2980,17 +2980,17 @@ static void test_stage16d_fullmesh7x1() {
         }
     }
 
-    // 2. Verify SendUBPlan reserves mesh_rows + mesh_wqe_out within UB budget on H=5120, ranks=64.
-    const auto ub = c::send_ub_plan(5120u, 64u);
+    // 2. Verify SendUBPlan reserves mesh_rows + mesh_wqe_out within UB budget on H=5120.
+    const auto ub = c::send_ub_plan(5120u, world);
     REQUIRE(ub.ok && ub.peers && ub.simt && ub.deferred_mte && ub.mesh_rows && ub.mesh_wqe_out);
     REQUIRE(ub.mesh_rows % 64u == 0u && ub.mesh_wqe_out % 64u == 0u && ub.used <= deep_gemm::UBSizeBytes);
 
-    // 3. Verify validate() accepts valid 64P fused split32 + kFlagCombineFullmesh7x1
+    // 3. Verify validate() accepts valid fused split32 + kFlagCombineFullmesh7x1
     //    on self_rank = 5 (where fm_peer == 0 occurs on worker 10!), and rejects domain conflict.
-    const uint32_t world = 64u, self = 5u, senders = 16u;
+    const uint32_t self = 5u, senders = 16u;
     ShapeConfig shape{};
     shape.num_ranks = world; shape.rank = self;
-    shape.num_experts = 384u; shape.num_shared_experts = 1u; shape.num_topk = 6u;
+    shape.num_experts = 6u * world; shape.num_shared_experts = 1u; shape.num_topk = 6u;
     shape.num_tokens = 1024u; shape.num_max_tokens_per_rank = 1024u;
     shape.hidden = 5120u; shape.intermediate_hidden = 2304u; shape.num_block_slots = 76u;
     const uint32_t flags = kFlagFusedDispatchCombine32 | kFlagCombineFullmesh7x1;
@@ -3137,6 +3137,8 @@ static void test_stage16d_fullmesh7x1() {
         sum_sent += worker_sent[w];
     }
     REQUIRE(sum_sent == 48u * kBlockM);
+    // The 4:3 load bound is specific to EP64. Other scales still require exact coverage.
+    if (world != 64u) return;
     // All 16 workers stay tightly balanced around 48*kBlockM/16 rows (within +-12*(kBlockM/128) rows).
     const uint32_t avg_sent = (48u * kBlockM) / senders;
     const uint32_t tol_sent = 12u * (kBlockM / 128u);
@@ -3572,7 +3574,8 @@ static void test_batch2_ready_ring() {
 
 int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
-    test_stage16d_fullmesh7x1(); std::puts("PASS Stage 16D FullMesh 7x1 bijection, UB plan, validation and row ownership");
+    for (uint32_t world = 8; world <= 64; world += 8) test_stage16d_fullmesh7x1(world);
+    std::puts("PASS Stage 16D FullMesh 7x1 bijection, UB plan, validation and row ownership");
     test_stage18_dual_path_atomic_y(); std::puts("PASS Stage 18 dual-path BF16 atomic-add to output_y (commutative bit-exact)");
     test_sentinel_fp32_rms_topk_gt6(); std::puts("PASS extended sentinel Reduce (FP32, RMSNorm, TopK 8/10, TopK 11 fallback, standalone FullMesh)");
     test_simt_batch_send(); std::puts("PASS SIMT batch send, URMA-first overlap, backpressure and bad-route fallback");

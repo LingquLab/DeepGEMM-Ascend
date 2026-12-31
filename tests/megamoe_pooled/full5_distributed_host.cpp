@@ -13,6 +13,7 @@
 #include "combine_clock.hpp"
 #include "combine_distributed.hpp"
 #include "full5_profile_report.hpp"
+#include "full5_qp_plan.hpp"
 #include "swiglu_ref.hpp"
 
 #include <deep_gemm/comm/tilexr_channel.hpp>
@@ -58,7 +59,7 @@ using namespace deep_gemm::megamoe_pooled::test_ref;
 
 namespace {
 
-constexpr uint32_t kSharedQps = 32u;
+using pooled_full5::kSharedQps;
 constexpr uint64_t kPayloadOffset = TileXR::TILEXR_FLAG_BUFF_BYTES;  // 4 MiB
 constexpr uint64_t kColdL2FlushBytes = 256ull * 1024ull * 1024ull;
 
@@ -156,7 +157,7 @@ struct Full5Options {
     std::string route = "balanced";            // balanced | empty-last
     std::string intra_node = "auto";           // auto | mte | urma
     std::string combine_intra = "";            // "" (auto: clos if force_urma else mte) | mte | clos | mesh
-    std::string qp_ports = "auto";             // auto (6+2 on world>=32) | six (all 32 six-port)
+    std::string qp_ports = "auto";             // auto | mixed (6+2) | six (all 32 six-port)
     std::string batch_metadata = "auto";       // auto | 0 | 1
     std::string shared_emit = "swiglu";        // swiglu | dispatch
     std::string send_order = "flat";           // flat | out_fm_first | in_first (split32; flat avoids Ring3 2-phase stall)
@@ -277,7 +278,8 @@ struct Full5Options {
                 "--combine-intra must be mte, clos, or mesh");
         require(combine_intra != "mesh" || fused_dc32(),
                 "--combine-intra mesh requires --split32 1");
-        require(qp_ports == "auto" || qp_ports == "six", "--qp-ports must be auto or six");
+        require(qp_ports == "auto" || qp_ports == "mixed" || qp_ports == "six",
+                "--qp-ports must be auto, mixed or six");
         require(batch_metadata == "auto" || batch_metadata == "0" || batch_metadata == "1",
                 "--batch-metadata must be auto, 0, or 1");
         require(shared_emit == "swiglu" || shared_emit == "dispatch",
@@ -298,7 +300,7 @@ struct Full5Options {
         require(ng >= 1u && ng <= p::kMaxAICores, "--ng must be in [1, 32]");
         if (fused_dc32()) {
             require(local_ranks == 8u, "Split32 requires 8 ranks per node");
-            require(d::is_split32_supported_ranks(world()), "--split32 fused D+C requires world=32 or 64");
+            require(d::is_split32_supported_ranks(world()), "--split32 fused D+C requires 1..8 complete 8-rank nodes");
             require(nd == p::kFusedDispatchCombinePoolSize && nc == 0u,
                     "--split32 fused D+C requires nd=32 and nc=0 (Combine runs on last 32 AIVs after Dispatch)");
             require(nw >= 1u && ns >= 1u && nw + ns <= 32u && nw + nd + ns <= p::kMaxAIVCores,
@@ -1016,11 +1018,9 @@ struct Runtime {
         const std::string endpoint = o.master_addr + ":" + std::to_string(o.master_port);
         const bool fused = o.fused_dc32();
         const uint32_t c_send = fused ? p::kFusedCombineSendWorkers : c::groups(o.nc).send;
-        const bool mixed_ports = (o.qp_ports == "auto") && (o.world() >= 32u);
-        const uint32_t d_two = fused ? 8u : (mixed_ports ? (o.nd / 4u) : 0u);
-        const uint32_t c_two = fused ? 0u : (mixed_ports ? (c_send / 4u) : 0u);
-        const uint32_t two_port_qps = fused ? 8u : (d_two + c_two);
-        const uint32_t six_port_qps = kSharedQps - two_port_qps;
+        const auto plan = pooled_full5::qp_plan(o.qp_ports, fused, o.nnodes, o.nd, c_send);
+        const uint32_t six_port_qps = plan.six_port_qps;
+        const uint32_t two_port_qps = plan.two_port_qps;
         const std::string shared_qp_count_str = std::to_string(kSharedQps);
         const std::string six_port_qp_count_str = std::to_string(six_port_qps);
         for (const auto& kv : std::array<std::pair<const char*, const char*>, 8>{{
@@ -1053,7 +1053,7 @@ struct Runtime {
                 std::printf(
                     "[TILEXR-PORTS] mode=%s world=%u N_D=%u C_send=%u six_port_qps=%u two_port_qps=%u d_split=%u:%u c_split=%u:%u\n",
                     o.qp_ports.c_str(), o.world(), o.nd, c_send, actual_six, actual_two,
-                    o.nd - d_two, d_two, c_send - c_two, c_two);
+                    plan.d_six, plan.d_two, plan.c_six, plan.c_two);
                 std::fflush(stdout);
             }
         }
@@ -1216,6 +1216,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
     const uint32_t N_D = o.nd;
     const bool fused = o.fused_dc32();
     const uint32_t senders = fused ? p::kFusedCombineSendWorkers : c::groups(o.nc).send;
+    const auto plan = pooled_full5::qp_plan(o.qp_ports, fused, o.nnodes, N_D, senders);
 
     const TileXR::TileXRUDMARegistry* registry = nullptr;
     tilexr_check(TileXRGetUDMARegistryHost(rt.comm, &registry), "TileXRGetUDMARegistryHost");
@@ -1398,7 +1399,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
 
     const uint64_t local_ws_base = reinterpret_cast<uintptr_t>(local_reg.base) + kPayloadOffset;
     if (fused) {
-        // Fused 32-core Dispatch+Combine (64P):
+        // Fused 32-core Dispatch+Combine (mixed layout below, six keeps the same D indices):
         //   1) descs[0..30]: 31 indexed Split32 Dispatch SQs (16 six-port + 8 two-port + 7 FullMesh)
         //      w=0..7 : sq0=6p CLOS [0..3, 8..11], sq1=2p CLOS [28..31, 24..27]
         //      w=8..14: sq0=6p CLOS [4..7, 12..14], sq1=FullMesh [0..6]
@@ -1408,7 +1409,8 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         //      --qp-ports six) + Combine S0 Abort (QP 16, six-port, disjoint from all Send QPs).
         std::vector<d::DispatchTileXRPeerCacheEntry> h_sq_cache(
             static_cast<size_t>(d::kSplit32NumSqs) * d::kSplit32Ranks, d::DispatchTileXRPeerCacheEntry{});
-        const uint32_t rep_clos_peer = (rank + o.local_ranks) % world;
+        // On one node CLOS SQs are idle, but their descriptors still require a non-self peer.
+        const uint32_t rep_clos_peer = (rank + (world == o.local_ranks ? 1u : o.local_ranks)) % world;
         for (uint32_t idx = 0u; idx < d::kSplit32NumSqs; ++idx) {
             const uint32_t w = idx / d::kSplit32MaxSqsPerTx;
             const uint32_t s = idx % d::kSplit32MaxSqsPerTx;
@@ -1523,8 +1525,7 @@ std::vector<p::CommChannelDesc> build_unified_channels(
                     "--combine-intra mesh requires >=15 Combine senders and local_ranks=8");
             run.flags |= p::kFlagCombineFullmesh7x1;
         }
-        const bool c_mixed = (o.qp_ports == "auto");
-        const uint32_t c_six = c_mixed ? (senders - senders / 4u) : senders;
+        const uint32_t c_six = plan.c_six;
         const uint32_t c_abort_qp = 16u;  // six-port, disjoint from [0..15] and [24..27]
         auto combine_fused_qp = [&](uint32_t entry) -> uint32_t {
             const uint32_t slot = (entry + rank) % senders;
@@ -1604,15 +1605,9 @@ std::vector<p::CommChannelDesc> build_unified_channels(
         return descs;
     }
 
-    // Partition the 32 shared QPs into [0..six_port_qps-1] (6-port) and [six_port_qps..31] (2-port),
-    // giving both Pool D and Pool C an independent 3:1 (6-port : 2-port) split on world >= 32 with
-    // per-rank rotation to keep TX/RX balanced and prevent 2-port RX incast.
-    const bool mixed_ports = (o.qp_ports == "auto") && (world >= 32u);
-    const uint32_t d_two = mixed_ports ? (N_D / 4u) : 0u;
-    const uint32_t d_six = N_D - d_two;
-    const uint32_t c_two = mixed_ports ? (senders / 4u) : 0u;
-    const uint32_t c_six = senders - c_two;
-    const uint32_t six_port_qps = kSharedQps - (d_two + c_two);
+    // Independent pools cannot share queues, even across different phases.
+    const uint32_t d_six = plan.d_six, d_two = plan.d_two, c_six = plan.c_six;
+    const uint32_t six_port_qps = plan.six_port_qps;
     const uint32_t d_abort_qp = d_six + c_six;
     const uint32_t c_abort_qp = d_six + c_six + 1u;
     require(c_abort_qp < six_port_qps, "shared QP 6+2 partition overflow");
@@ -2038,7 +2033,7 @@ void execute(Runtime& rt, const Full5Options& o) {
         o.nnodes, o.local_ranks, o.tokens, Tmax, o.local_experts, o.topk, o.shared, o.hidden,
         o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc, o.verify, o.warmup, o.iterations,
         o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms},
-        uint64_t{o.qp_ports == "six"}, o.split32, o.rank_cq, o.shared_fixpipe_atomic,
+        uint64_t{o.qp_ports == "six"}, uint64_t{o.qp_ports == "mixed"}, o.split32, o.rank_cq, o.shared_fixpipe_atomic,
         o.gmm_tail_flush, o.combine_prebuild, o.combine_ro_noso,
         o.combine_reduce_safe, o.combine_fast_send, o.combine_fast_finish, o.combine_ready_ring,
         o.wsg_unified, o.w_pace_cyc, o.s_pace_cyc, o.w_pace_flags, o.act_ring_slots,

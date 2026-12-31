@@ -110,25 +110,32 @@ class Full5LauncherTest(unittest.TestCase):
             self.assertEqual(argv[argv.index("--profile-dir") + 1], "/tmp/prof_out")
             self.assertIn("--force-urma", argv)
 
-    def test_ep64_split32_fused_plan(self):
-        args = launcher.parse_args([
-            "--nnodes", "8", "--node-rank", "0", "--local-ranks", "8",
-            "--master-addr", "192.0.2.10", "--tokens", "1024",
-            "--local-experts", "6", "--shared", "1", "--split32", "1", "--dry-run",
-        ])
-        self.assertEqual(args.nd, 32)
-        self.assertEqual(args.nc, 0)
-        plan = launcher.launch_plan(args)
-        argv0 = plan["processes"][0]["argv"]
-        self.assertEqual(argv0[argv0.index("--nd") + 1], "32")
-        self.assertEqual(argv0[argv0.index("--nc") + 1], "0")
-        self.assertEqual(argv0[argv0.index("--split32") + 1], "1")
-        self.assertEqual(argv0[argv0.index("--send-order") + 1], "flat")
-        self.assertEqual(argv0[argv0.index("--rank-cq") + 1], "0")
-        args_ep32 = launcher.parse_args(["--nnodes", "4", "--master-addr", "192.0.2.10", "--split32", "1", "--dry-run"])
-        self.assertEqual((args_ep32.nd, args_ep32.nc, args_ep32.split32), (32, 0, 1))
-        with self.assertRaises(SystemExit):
-            launcher.parse_args(["--nnodes", "2", "--master-addr", "192.0.2.10", "--split32", "1"])
+    def test_split32_world_and_port_modes(self):
+        for nodes in range(1, 9):
+            base = ["--nnodes", str(nodes), "--node-rank", str(nodes - 1), "--master-addr", "192.0.2.10",
+                    "--local-ranks", "8", "--tokens", "1024", "--shared", "1", "--dry-run"]
+            for mode in ("auto", "six", "mixed"):
+                for select in (["--split32", "1"], ["--nd", "32", "--nc", "0"], []):
+                    with self.subTest(nodes=nodes, mode=mode, select=select):
+                        args = launcher.parse_args(base + ["--qp-ports", mode] + select)
+                        plan = launcher.launch_plan(args)
+                        self.assertEqual(plan["world_size"], 8 * nodes)
+                        self.assertEqual(len(plan["processes"]), 8)
+                        argv = plan["processes"][0]["argv"]
+                        self.assertEqual(argv[argv.index("--qp-ports") + 1], mode)
+                        if select:
+                            self.assertEqual((args.nd, args.nc, args.split32), (32, 0, 1))
+                            for key, value in (("--nd", "32"), ("--nc", "0"), ("--split32", "1"),
+                                               ("--send-order", "flat"), ("--rank-cq", "0")):
+                                self.assertEqual(argv[argv.index(key) + 1], value)
+                        else:
+                            self.assertEqual((args.nd, args.nc, args.split32), (16, 16, 0))
+
+    def test_split32_limits(self):
+        for extra in (["--nnodes", "9"], ["--local-ranks", "4"], ["--local-experts", "17"],
+                      ["--nc", "16"], ["--nd", "16"]):
+            with self.subTest(extra=extra), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                launcher.parse_args(["--master-addr", "192.0.2.10", "--split32", "1"] + extra)
 
     def test_w_rotate_and_spsc_1word_flags(self):
         # Default enables bit 27 1-word 64-bit SPSC + bit 28 SwiGLU-HalfA + bit 29 AutoL2(Z=NAC+StealNAK) + bit 31 Ring3 + w-rotate=8

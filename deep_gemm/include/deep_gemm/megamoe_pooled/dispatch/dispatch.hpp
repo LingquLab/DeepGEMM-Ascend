@@ -224,11 +224,11 @@ void vf_split32_tx_init_map(
         bool hit0 = false;
         bool hit1 = false;
         if (p0 < R && p0 != self) {
-            const auto tgt = split32_route_target(mode, self, p0, el, R);
+            const auto tgt = split32_route_target(mode, self, p0, el, R, L);
             hit0 = (tgt.worker == worker && tgt.sq_slot == sq && tgt.phase == ph);
         }
         if (p1 < R && p1 != self) {
-            const auto tgt = split32_route_target(mode, self, p1, el, R);
+            const auto tgt = split32_route_target(mode, self, p1, el, R, L);
             hit1 = (tgt.worker == worker && tgt.sq_slot == sq && tgt.phase == ph);
         }
         const uint32_t m0 = asc_ballot(hit0);
@@ -273,11 +273,11 @@ void vf_split32_tx_init_map(
         bool hit0 = false;
         bool hit1 = false;
         if (p0 < R && p0 != self) {
-            const auto tgt = split32_route_target(mode, self, p0, el, R);
+            const auto tgt = split32_route_target(mode, self, p0, el, R, L);
             hit0 = (tgt.worker == worker && tgt.sq_slot == sq && tgt.phase == ph);
         }
         if (p1 < R && p1 != self) {
-            const auto tgt = split32_route_target(mode, self, p1, el, R);
+            const auto tgt = split32_route_target(mode, self, p1, el, R, L);
             hit1 = (tgt.worker == worker && tgt.sq_slot == sq && tgt.phase == ph);
         }
         const uint32_t m0 = asc_ballot(hit0);

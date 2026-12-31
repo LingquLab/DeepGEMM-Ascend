@@ -69,7 +69,7 @@ struct Options {
     uint32_t warmup = 0, clock_align = 1, lead_us = 200000;
     // Intra-node transport mode:
     //   "auto" (default): FullMesh 7x1 URMA when nnodes >= 2 && aivs >= 32, else CLOS URMA
-    //   "mesh" / "2":     FullMesh 7x1 URMA (requires nnodes >= 2 && aivs >= 32)
+    //   "mesh" / "2":     FullMesh 7x1 URMA (requires aivs >= 32)
     //   "clos" / "1":     CLOS URMA over shared 32-QP domain
     //   "mte"  / "0":     intra-node IPC MTE
     std::string intra_urma = "auto";
@@ -91,7 +91,8 @@ struct Options {
     bool uses_fullmesh() const { return effective_intra_urma() == 2u; }
     uint32_t combine_flags() const { return uses_fullmesh() ? p::kFlagCombineFullmesh7x1 : 0u; }
     bool uses_mixed_ports() const {
-        return qp_ports == "auto" && world() >= 32u && c::groups(aivs, combine_flags()).send >= 4u;
+        return (qp_ports == "mixed" || (qp_ports == "auto" && nnodes > 1u)) &&
+               c::groups(aivs, combine_flags()).send >= 4u;
     }
     uint32_t two_port_workers() const {
         return uses_mixed_ports() ? c::groups(aivs, combine_flags()).send / 4u : 0u;
@@ -115,15 +116,14 @@ struct Options {
                 intra_urma == "2" || intra_urma == "mesh", "invalid intra-urma setting");
         const uint32_t flags = combine_flags();
         if (uses_fullmesh()) {
-            require(nnodes >= 2u && aivs >= p::kFusedDispatchCombinePoolSize,
-                    "intra-urma mesh requires nnodes >= 2 and aivs >= 32");
+            require(aivs >= p::kFusedDispatchCombinePoolSize, "intra-urma mesh requires aivs >= 32");
         }
         require(aivs >= 1 && aivs <= p::kMaxAIVCores - 3u && c::groups(aivs, flags).send &&
                 c::groups(aivs, flags).reduce && c::groups(aivs, flags).send < 32u, "invalid C AIV count");
         require(iterations && timeout && timeout <= UINT32_MAX / 1000u, "invalid iterations/timeout");
         require(warmup < iterations && clock_align <= 1 && lead_us >= 1000 && lead_us <= 9000000,
                 "invalid warmup or clock alignment settings");
-        require(qp_ports == "auto" || qp_ports == "six", "invalid qp-ports setting");
+        require(qp_ports == "auto" || qp_ports == "mixed" || qp_ports == "six", "invalid qp-ports setting");
     }
 };
 

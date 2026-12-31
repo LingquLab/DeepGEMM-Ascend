@@ -131,8 +131,8 @@ def run_phase(args, root):
     qp_ports = getattr(args, "qp_ports", None)
     if qp_ports is None:
         raw_ports = os.environ.get("COMBINE_QP_PORTS", "auto").strip() or "auto"
-        if raw_ports not in ("auto", "six"):
-            raise ValueError("COMBINE_QP_PORTS must be auto or six")
+        if raw_ports not in ("auto", "mixed", "six"):
+            raise ValueError("COMBINE_QP_PORTS must be auto, mixed or six")
         qp_ports = raw_ports
     timeout = getattr(args, "timeout", 600)
     opts = launcher.parse_args(["--nnodes", str(nnodes), "--node-rank", str(args.node_rank),
@@ -266,8 +266,8 @@ def main():
     run.add_argument("--clock-align", type=int, choices=(0, 1), default=1)
     run.add_argument("--intra-urma", choices=("auto", "0", "mte", "1", "clos", "2", "mesh"), default=None,
                      help="same-node transport: auto (default: FullMesh 7x1 URMA on nnodes>=2 & aivs>=32, else CLOS URMA), 2/mesh, 1/clos, or 0/mte")
-    run.add_argument("--qp-ports", choices=("auto", "six"), default=None,
-                     help="cross-node QP port split: auto (6+2 on world>=32) or six (all 6-port)")
+    run.add_argument("--qp-ports", choices=("auto", "mixed", "six"), default=None,
+                     help="cross-node QP port split: auto (mixed on multiple nodes), mixed (6+2) or six (all 6-port)")
     run.add_argument("--timeout", type=int, default=600)
     run.add_argument("--mode", choices=MODES, default="plain")
     run.add_argument("--port", type=int, default=29930, help="base of five mode ports")

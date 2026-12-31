@@ -295,9 +295,8 @@ struct Queue {
 
     // Shared by V8 initialization and the standalone I5 setup kernel. Only
     // setup exports the row to GM, including the unused self and MTE bytes.
-    // Under kFlagCombineFullmesh7x1, cross-node peers determine the primary
-    // CLOS domain so a FullMesh peer at k == 0 (when self_rank in [1..7])
-    // binds to mesh_out instead of data.
+    // Match host validation by worker ownership. A single node has no remote
+    // peer from which to infer the CLOS domain, and peer 0 can be a mesh peer.
     template <class Channels>
     __aicore__ bool build_peers(const RunConfig& run, const Channels& channels,
                                 __ubuf__ CachedPeer* cache, uint32_t* binding = nullptr,
@@ -316,19 +315,6 @@ struct Queue {
         const bool use_fullmesh = is_combine_fullmesh(run);
         const uint32_t self_rank = run.shape.rank;
         const uint32_t self_node = self_rank >> 3u;
-        uint32_t primary_domain = 0u;
-        bool has_primary_domain = false;
-        if (use_fullmesh) {
-            for (uint32_t k = 0; k < run.shape.num_ranks; ++k) {
-                if (k == self_rank || (k >> 3u) == self_node) continue;
-                const auto* c = channels.get(k, false);
-                if (c && c->peer_rank == k && !is_mte(c->backend)) {
-                    primary_domain = c->domain_id;
-                    has_primary_domain = true;
-                    break;
-                }
-            }
-        }
         for (uint32_t k = 0; k < run.shape.num_ranks; ++k) {
             if (k == self_rank) continue;
             const auto* c = channels.get(k, false);
@@ -341,7 +327,7 @@ struct Queue {
             bool ctrl_ok = remote_address(*c, true, 0, ctrl_bytes, ctrl_base);
             const bool same_node = (k >> 3u) == self_node;
             const bool is_mesh_chan = use_fullmesh && same_node && !is_mte(c->backend) &&
-                has_primary_domain && c->domain_id != primary_domain;
+                c->owner_worker_id == fullmesh_owner_for_peer(self_rank, k);
             if (!is_mte(c->backend)) {
                 if (!registered_source(*c, z, run.regions.z.bytes)) return false;
                 if (is_mesh_chan) {

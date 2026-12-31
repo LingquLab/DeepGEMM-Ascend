@@ -69,15 +69,15 @@ def parse_args(argv=None):
                         help="auto (urma for tokens>=256 when FullMesh is ready, else mte) | mte | urma")
     parser.add_argument("--combine-intra", choices=("mte", "clos", "mesh"), default=None,
                         help="Combine intra-node transport (split32 supports mte, clos, or 7x1 FullMesh mesh)")
-    parser.add_argument("--qp-ports", choices=("auto", "six"), default="auto",
-                        help="auto = 6+2 split on world>=32 (all 6-port on <32); six = all 32 QPs on 6-port")
+    parser.add_argument("--qp-ports", choices=("auto", "mixed", "six"), default="auto",
+                        help="auto = mixed for Split32 or multiple nodes; mixed = 6+2 ports; six = only 6-port QPs")
     parser.add_argument("--batch-metadata", choices=("auto", "0", "1"), default="auto")
     parser.add_argument("--shared-emit", choices=("swiglu", "dispatch"), default="swiglu",
                         help="which pool emits early zero-copy shared blocks (swiglu fast-start or dispatch)")
     parser.add_argument("--split32", type=int, choices=(0, 1), default=0,
                         help="fuse 32-core split Dispatch (16TX+16RX) + Combine (16Send+16Reduce) on last 32 AIVs")
     parser.add_argument("--send-order", choices=("flat", "out_fm_first", "in_first"), default="flat",
-                        help="split32 64P send order (default flat avoids WPool Ring3 2-phase stall)")
+                        help="split32 send order (default flat avoids WPool Ring3 2-phase stall)")
     parser.add_argument("--rank-cq", type=int, choices=(0, 1), default=0,
                         help="split32 Phase0->Phase1 rank_cq barrier (0=per_qp default, 1=rank_cq)")
     parser.add_argument("--verify", type=int, choices=(0, 1), default=1,
@@ -187,8 +187,8 @@ def parse_args(argv=None):
         args.split32 = 1
         if args.local_ranks != 8:
             parser.error("Split32 requires 8 ranks per node")
-        if world not in (32, 64):
-            parser.error("--split32 fused D+C requires world=32 or 64 (e.g. --nnodes 4/8 --local-ranks 8)")
+        if world > 64 or args.local_experts > 16:
+            parser.error("--split32 requires 1..8 nodes and at most 16 local experts")
         if args.nd != 32 or args.nc != 0:
             parser.error("--split32 fused D+C requires --nd 32 and --nc 0")
         if args.nw < 1 or args.ns < 1 or (args.nw + args.ns) > 32:

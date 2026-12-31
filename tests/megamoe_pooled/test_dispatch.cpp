@@ -18,6 +18,8 @@
 #include <tuple>
 #include <vector>
 
+#include "full5_qp_plan.hpp"
+
 #include <deep_gemm/megamoe_pooled/common.hpp>
 #include <deep_gemm/megamoe_pooled/dispatch/channel_policy.hpp>
 #include <deep_gemm/megamoe_pooled/dispatch/dispatch.hpp>
@@ -2703,39 +2705,78 @@ void test_seeded_route_reuse() {
     std::printf("[PASS] test_seeded_route_reuse\n");
 }
 
-void test_split32_ep32_routes() {
-    constexpr uint32_t ranks = 32u;
-    for (auto mode : {SendOrderMode::kFlat, SendOrderMode::kHalf16OutFmFirst, SendOrderMode::kHalf16InFirst}) {
-        for (uint32_t expert = 0; expert < 12; ++expert) {
-            uint32_t rx_two[ranks]{};
-            for (uint32_t r = 0; r < ranks; ++r) {
-                uint32_t fm = 0, two = 0, six = 0;
-                for (uint32_t peer = 0; peer < ranks; ++peer) {
-                    if (peer == r) continue;
-                    const auto target = split32_route_target(mode, r, peer, expert, ranks);
-                    CHECK(target.worker < 16u && target.sq_slot < 2u);
-                    CHECK(target.is_fm == same_node_8p(r, peer));
-                    if (target.is_fm) {
-                        CHECK(target.phase == 0u && target.sq_slot == 1u);
-                        CHECK(target.worker >= 8u && target.worker <= 14u);
-                        ++fm;
-                    } else {
-                        CHECK(target.phase == peer_send_phase(mode, r, peer));
-                        if (target.sq_slot) {
-                            CHECK(target.worker < 8u);
-                            ++rx_two[peer];
-                            ++two;
-                        } else {
-                            ++six;
+void test_split32_routes() {
+    for (uint32_t ranks = 0; ranks <= 72u; ++ranks) {
+        CHECK(is_split32_supported_ranks(ranks) == (ranks >= 8u && ranks <= 64u && ranks % 8u == 0u));
+    }
+    for (uint32_t ranks = 8; ranks <= 64; ranks += 8) {
+        for (auto mode : {SendOrderMode::kFlat, SendOrderMode::kHalf16OutFmFirst, SendOrderMode::kHalf16InFirst}) {
+            for (uint32_t experts : {6u, 12u, 14u, 15u, 16u}) {
+                uint32_t rx_two[kSplit32Ranks][kFastWqeMaxLocalExperts]{};
+                for (uint32_t r = 0; r < ranks; ++r) {
+                    Split32TxStaticTable tables[kSplit32TxWorkers];
+                    populate_split32_tx_static_tables(tables, mode, ranks, experts, r);
+                    uint32_t total = 0;
+                    for (const auto& table : tables) {
+                        const auto groups = (mode == SendOrderMode::kFlat ? 2u : 4u) * experts;
+                        const auto count = table.group_span[groups * 2u - 1u];
+                        CHECK(count <= kSplit32MaxBuckets);
+                        total += count;
+                    }
+                    CHECK(total == (ranks - 1u) * experts);
+                    for (uint32_t e = 0; e < experts; ++e) {
+                        uint32_t fm = 0, two = 0;
+                        for (uint32_t peer = 0; peer < ranks; ++peer) {
+                            if (peer == r) continue;
+                            const auto t = split32_route_target(mode, r, peer, e, ranks, experts);
+                            CHECK(t.worker < kSplit32TxWorkers && t.sq_slot < 2u);
+                            CHECK(t.is_fm == same_node_8p(r, peer));
+                            const auto& table = tables[t.worker];
+                            const uint32_t bucket = table.own_map[peer * experts + e];
+                            const uint32_t g = ((2u * t.phase + t.sq_slot) * experts + e) * 2u;
+                            CHECK(table.group_span[g] <= bucket && bucket < table.group_span[g + 1u]);
+                            const auto& b = table.bucket_info[bucket];
+                            CHECK(b.peer == peer && b.e_local == e && b.phase == t.phase && b.sq_slot == t.sq_slot);
+                            if (t.is_fm) {
+                                CHECK(t.phase == 0u && t.sq_slot == 1u);
+                                CHECK(t.worker == 8u + ((peer + 8u - r) % 8u) - 1u);
+                                ++fm;
+                            } else {
+                                CHECK(t.phase == peer_send_phase(mode, r, peer));
+                                if (t.sq_slot) {
+                                    CHECK(t.worker < 8u);
+                                    ++rx_two[peer][e];
+                                    ++two;
+                                }
+                            }
                         }
+                        CHECK(fm == 7u && two == (ranks - 8u) / 4u);
                     }
                 }
-                CHECK(fm == 7u && two == 6u && six == 18u);
+                for (uint32_t r = 0; r < ranks; ++r)
+                    for (uint32_t e = 0; e < experts; ++e) CHECK(rx_two[r][e] == (ranks - 8u) / 4u);
             }
-            for (auto count : rx_two) CHECK(count == 6u);
         }
     }
-    std::puts("[PASS] test_split32_ep32_routes");
+    std::puts("[PASS] test_split32_routes");
+}
+
+void test_shared_qp_plan() {
+    for (uint32_t nodes = 1; nodes <= 8; ++nodes) {
+        for (bool fused : {false, true}) {
+            for (std::string_view mode : {"auto", "mixed", "six"}) {
+                const auto q = pooled_full5::qp_plan(mode, fused, nodes, fused ? 32 : 16, fused ? 16 : 8);
+                const bool mixed = mode == "mixed" || (mode == "auto" && (fused || nodes > 1u));
+                CHECK(q.six_port_qps + q.two_port_qps == 32u);
+                CHECK(q.two_port_qps == (mixed ? (fused ? 8u : 6u) : 0u));
+                CHECK(q.d_six + q.d_two == (fused ? 24u : 16u));
+                CHECK(q.c_six + q.c_two == (fused ? 16u : 8u));
+                CHECK(q.d_two == (mixed ? (fused ? 8u : 4u) : 0u));
+                CHECK(q.c_two == (mixed ? (fused ? 4u : 2u) : 0u));
+            }
+        }
+    }
+    std::puts("[PASS] test_shared_qp_plan");
 }
 
 void test_split32_half16_and_16_8_7_balance() {
@@ -3069,7 +3110,8 @@ int main() {
     test_weight_round_send_order();
     test_mte_send_cursor();
     test_seeded_route_reuse();
-    test_split32_ep32_routes();
+    test_split32_routes();
+    test_shared_qp_plan();
     test_split32_half16_and_16_8_7_balance();
     test_host_cached_dispatch_layout();
     std::printf("ALL MegaMoE v2 Dispatch host tests PASSED.\n");

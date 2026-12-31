@@ -3,7 +3,7 @@
 本套脚本用于直接在 Ascend A5 多卡/多机集群（支持 1–32 台机器、每机 8 卡，涵盖 **8P / 16P / 24P / 32P / 64P / ... / 256P**）上构建、端到端验证和压测**完整五池单核融合算子**（`① Dispatch + ② Weights + ③ GMM + ④ SwiGLU + ⑤ Combine`，96 核零空闲，零 Mock）。
 
 - **零外部框架依赖**：仅依赖 CANN 9.3.0 + TileXR 核心 SDK（`include/tilexr/` 与 `lib64/libtile-comm.so`）+ Python 3 标准库，无需 Torch、MPI 或 HCCL。
-- **单域 32-QP 严格隔离**：每卡建立 1 个 32-QP TileXR 共享域，物理 SQ/CQ 在 `Pool D`（`QP 0..N_D`）与 `Pool C`（`QP N_D+1 .. N_D+1+senders`）间严格不交（`SQ_D ∩ SQ_C = ∅`，`CQ_D ∩ CQ_C = ∅`），启动前自动通过 `validate_run_config(kAllPoolsMask)` + `dispatch::validate_dispatch_launch` + `combine::validate` 三重校验。
+- **队列归属**  每卡建立一个含 32 条 CLOS QP 的 TileXR 共享域。独立 D/C 使用互不相交的物理 SQ/CQ。Split32 在 D 完成排空和同步后把同一组核和部分队列交给 C，同一阶段内仍保证独占写入。
 - **跨卡端到端数学验证**：无需跨机传输权重，每张卡以全局专家号 `e = dst_rank * L + le` 构造确定性混合正负符号 FP4 权重，运行真实五池 MXFP8×FP4 计算与跨机通信，并在 Host 端毫秒级逐元素校对全部 `T × H` 输出 `Y`（连跑 2 个 epoch 同步验证跨轮 workspace 复用）。
 - **硬件时钟对齐与计时**：内置 `pooled_clock_sample` / `pooled_clock_release` 硬件起跑线对齐，按每轮最慢 rank 统计 `slowest_mean_us / p50 / p95` 与全卡均值，并支持 `--cold-l2 1`（256 MiB 刷清 L2）与 `--msprof-dir` 采集。
 
@@ -17,12 +17,22 @@ export TILEXR_PREFIX=/path/to/TileXR/install
 bash tests/megamoe_pooled/run_full5_distributed.sh build
 ```
 
-普通版和 profiling 版都使用 Combine V8（R3、F1、S6、WQE32）。五池 Host 在建域前将
-`TILEXR_UDMA_SHARED_QP_COUNT` 设为 32，并支持 `--qp-ports auto|six` 两种网络口策略：
-- `--qp-ports auto`（默认）：`world < 32` 时 32 条 QP 全走 6-port；`world >= 32`（32P/64P）时
-  Pool D 与 Pool C 各自按 **3:1（6-port : 2-port）** 独立切分并按 rank 轮转（默认 `N_D=16, C_send=8` 时
-  `d_split=12:4, c_split=6:2`，`six_port_qps=26, two_port_qps=6`），吃满 6+2 全部 8 个物理口；
-- `--qp-ports six`：全规模强制全部 32 条共享 QP 走 6-port（`six_port_qps=32, two_port_qps=0`），便于同集群 A/B 对比。
+普通版和 profiling 版都使用 Combine V8。五池 Host 将 `TILEXR_UDMA_SHARED_QP_COUNT` 设为 32。
+`--qp-ports` 独立于 D/C 的核分配方式。
+
+| 模式 | 共享域 | D 使用的 CLOS QP | C 发送使用的 CLOS QP |
+|---|---|---|---|
+| `mixed`，Split32 | 24 条六端口，8 条两端口 | 16 + 8 | 12 + 4，复用已排空的 D 队列 |
+| `mixed`，独立 16D + 16C | 26 条六端口，6 条两端口 | 12 + 4 | 6 + 2 |
+| `six` | 32 条六端口 | 全部六端口 | 全部六端口 |
+
+`auto` 在 Split32 或多机时选择 `mixed`，单机独立 D/C 默认选择 `six`。
+Split32 需要每机 8 卡、1–8 台机器、每卡最多 16 个路由专家及可用的 TileXR FullMesh。
+32 表示复用的 AIV 数量。D 用 16 TX + 16 RX，C 用 16 Send + 16 Reduce。
+机内 FullMesh 的 7 条 QP 单独计数。采用默认 mesh 时，8P 只验证机内收发和核复用，
+16P 起才能比较 `mixed` 与 `six` 的跨机表现。每个 8 卡远端节点在 D 上分配 6 个主队列目标和 2 个次队列目标。
+这描述了目标分配，实际字节占比还取决于路由分布。
+
 启动时若 TileXR SDK 导出 `TileXRUDMAGetSharedQpPortCounts` 会自动回读校验并打印 `[TILEXR-PORTS]`。
 
 默认产物位于 `.build/pooled_full5/`：
@@ -39,12 +49,27 @@ bash tests/megamoe_pooled/run_full5_distributed.sh cpu
 
 ## 2. 启动命令模板
 
-### 2.1 单机 8P（EP8）快速验证与基准
+### 2.1 单机 8P 和双机 16P 的 BS1024 对照
+
+先在每台机器用相同提交构建 M128/N512 和 M256/N256。脚本末尾追加 `--dry-run` 可检查参数。
+
 ```bash
-python3 tests/megamoe_pooled/run_full5_distributed.py \
-  --nnodes 1 --node-rank 0 --tokens 256 --local-experts 6 --shared 1 \
-  --verify 1 --warmup 2 --iterations 10 --clock-align 1
+t=tests/megamoe_pooled
+POOLED_BLOCK_M=128 POOLED_BLOCK_N=512 bash "$t/run_full5_distributed.sh" build .build/m128
+POOLED_BLOCK_M=256 POOLED_BLOCK_N=256 bash "$t/run_full5_distributed.sh" build .build/m256
+
+# 单机
+bash "$t/run_pooled_1024.sh" .build/m128 .build/m256
+
+# 双机分别设置 NODE_RANK=0 和 NODE_RANK=1，MASTER_ADDR 为第一台机器的 IPv4
+NNODES=2 NODE_RANK="$NODE_RANK" MASTER_ADDR="$MASTER_ADDR" \
+    bash "$t/run_pooled_1024.sh" .build/m128 .build/m256
 ```
+
+每卡固定 1024 tokens、TopK 6、6 个本地路由专家和 1 个共享专家。8P 共 48 个路由专家，
+16P 共 96 个。每组执行两轮全量输出校验、一轮预热和十一轮冷 L2 计时。
+多机比较需要所有节点通过，并记录 rank 0 的端口回读和每轮最慢 rank 的耗时。
+第三个目录可传入 dev M128 构建，追加独立 D/C 的同配置对照。
 
 ### 2.2 4 机 32P（EP32，384 专家 `L=12` 或 192 专家 `L=6`）
 
@@ -135,9 +160,12 @@ python3 tests/megamoe_pooled/run_full5_distributed.py --dry-run \
 | `--local-experts` | `6` | 每卡路由专家数 `L`（总专家 `E = world × L`；32P/384E 用 `12`，64P/384E 用 `6`） |
 | `--topk` / `--shared` | `6` / `1` | `P`（`1..32`）与共享专家数 `F`（`0/1/2`） |
 | `--block-slots` | `0` | 环槽数 `B`；`0` 自动按负载均衡足量分配，显式传如 `16` 可压测环形复用反压 |
-| `--ng/--nw/--nd/--ns/--nc` | `32/16/16/16/16` | 五池核分配（需满足 `nw+nd+ns+nc <= 64` 且 `nd + c_send + 2 <= 32`） |
+| `--ng/--nw/--nd/--ns/--nc` | `32/16/16/16/16` | 独立核池需满足 `nw+nd+ns+nc <= 64` 且 `nd + c_send + 2 <= 32` |
+| `--split32` | `0` | 设为 `1` 自动选用 `nd=32, nc=0`，要求 `nw+ns <= 32`，有共享专家时需用 `--shared-emit swiglu` |
+| `--qp-ports` | `auto` | 可指定 `mixed` 或 `six`，适用于独立 D/C 和 Split32 |
 | `--route` | `balanced` | `balanced`（全集群均匀路由）或 `empty-last`（末 rank `T=0` 空输入校验） |
-| `--intra-node` | `mte` | 机内通道后端：`mte`（默认 UBMEM/HCCS）或 `urma`（FullMesh） |
+| `--intra-node` | `auto` | 可选 `mte` 或 `urma`，Split32 的 D 必须使用 FullMesh |
+| `--combine-intra` | 根据核分配选择 | 独立 C 默认 `mte`，Split32 默认 `mesh`，也可指定 `clos` |
 | `--batch-metadata` | `auto` | Dispatch 批量元数据开关：`auto` 根据 `peerMems` 自动开启或降级 |
 | `--verify` | `1` | `1` 在计时前执行 2 个 epoch 的全元素 `X->Y` 精度+复用验证；`0` 跳过 |
 | `--cold-l2` | `0` | `1` 在每轮计时前刷清 256 MiB HBM 缓冲以模拟冷 L2 |

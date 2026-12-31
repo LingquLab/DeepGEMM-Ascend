@@ -4,16 +4,18 @@
 //   - --backend mte  : HCCL UBMEM symmetric workspace (CommBackend::kMte, direct|push)
 //   - --backend urma : TileXR shared-QP Fast-WQE (CommBackend::kTileXrUrma via libtile-comm.so)
 //
-// Compile inside Ascend A5 container (CANN 9.3.0):
-//   /usr/bin/g++ -O2 -std=c++20 -pthread -Ideep_gemm/include -I$ASCEND_HOME_PATH/include \
-//     -L$ASCEND_HOME_PATH/lib64 -Wl,-rpath,$ASCEND_HOME_PATH/lib64 \
-//     tests/megamoe_pooled/dispatch_multirank_host.cpp -lascendcl -lhccl -ldl -o dispatch_multirank_host
-//
-// Run (one process per rank):
-//   ./dispatch_multirank_host <dispatch_snapshot.o> <master_ip> <master_port> <world_size> <rank> <local_dev> \
-//     [N_D=8] [T_max=256] [--backend mte|urma] [--intra-node mte|urma|auto] [--urma-min-bs 512] \
-//     [--tilexr-prefix <dir>] [--tilexr-domain 40] [--batch-metadata 0|1] [--split32 0|1] \
-//     [--send-order flat|out_fm_first|in_first] [--rank-cq 0|1] [--clock-align 0|1] [--clock-align-lead-us 50000]
+/*
+Compile inside Ascend A5 container (CANN 9.3.0):
+  /usr/bin/g++ -O2 -std=c++20 -pthread -Ideep_gemm/include -I$ASCEND_HOME_PATH/include \
+    -L$ASCEND_HOME_PATH/lib64 -Wl,-rpath,$ASCEND_HOME_PATH/lib64 \
+    tests/megamoe_pooled/dispatch_multirank_host.cpp -lascendcl -lhccl -ldl -o dispatch_multirank_host
+
+Run (one process per rank):
+  ./dispatch_multirank_host <dispatch_snapshot.o> <master_ip> <master_port> <world_size> <rank> <local_dev> \
+    [N_D=8] [T_max=256] [--backend mte|urma] [--intra-node mte|urma|auto] [--urma-min-bs 512] \
+    [--tilexr-prefix <dir>] [--tilexr-domain 40] [--batch-metadata 0|1] [--split32 0|1] \
+    [--send-order flat|out_fm_first|in_first] [--rank-cq 0|1] [--clock-align 0|1] [--clock-align-lead-us 50000]
+*/
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -425,7 +427,7 @@ struct TileXRDomainState {
             std::fprintf(stderr, "[rank %u] TileXR requires 1 <= N_D <= 32 and world <= 64\n", rank);
             return false;
         }
-        const bool mixed_ports = (world >= 32u);
+        const bool mixed_ports = (split32_mode || world > 8u);
         const uint32_t six_port_qps = world + (mixed_ports ? 24u : 32u);
         const uint32_t two_port_qps = mixed_ports ? 8u : 0u;
         const uint32_t n_two = mixed_ports ? std::min<uint32_t>(8u, N_D / 4u) : 0u;
@@ -582,12 +584,9 @@ struct TileXRDomainState {
 
         if (split32_mode) {
             // Split32 16TX+16RX 16+8+7 SQ table (31 SQs indexed by w*2 + s):
-            //   w=0..7  : s=0 intra-cab 6-port (world+0..7),  s=1 inter-cab 6-port (world+8..15)
-            //   w=8..11 : s=0 intra-cab 2-port (world+24..27), s=1 FullMesh 0..3
-            //   w=12..14: s=0 inter-cab 2-port (world+28..30), s=1 FullMesh 4..6
-            //   w=15    : s=0 inter-cab 2-port (world+31)
-            if (world != kSplit32Ranks || N_D != kSplit32PoolSize || !intra_node_urma) {
-                std::fprintf(stderr, "[rank %u] Split32 requires world=64, N_D=32, --intra-node urma\n", rank);
+            // All workers own SQ0, workers 0..7 own CLOS SQ1 and 8..14 own FullMesh SQ1.
+            if (!is_split32_supported_ranks(world) || N_D != kSplit32PoolSize || !intra_node_urma) {
+                std::fprintf(stderr, "[rank %u] Split32 requires 1..8 complete 8-rank nodes, N_D=32, --intra-node urma\n", rank);
                 return false;
             }
             std::vector<DispatchTileXRPeerCacheEntry> h_sq_cache(
@@ -652,7 +651,13 @@ struct TileXRDomainState {
                 }
             };
 
-            const uint32_t rep_clos_peer = (rank + 8u) % world;
+            const uint32_t rep_clos_peer = (rank + (world == 8u ? 1u : 8u)) % world;
+            // Idle CLOS descriptors are bound before the FullMesh loop fills peer_urma_base.
+            if (world == 8u) {
+                const auto& rm = local_table[static_cast<size_t>(rep_clos_peer) * 8u + (rep_clos_peer & 7u)];
+                if (!rm.addr) return false;
+                peer_urma_base[rep_clos_peer] = rm.addr + kPayloadOff;
+            }
             for (uint32_t idx = 0u; idx < kSplit32NumSqs; ++idx) {
                 const uint32_t w = idx / kSplit32MaxSqsPerTx;
                 const uint32_t s = idx % kSplit32MaxSqsPerTx;
@@ -841,7 +846,7 @@ int main(int argc, char** argv) {
     uint32_t Tmax = 256u;
     bool use_urma_backend = false;
     bool use_batch_meta = world > 1u && world <= kArrivalRanks;
-    int split32_arg = -1;  // -1 = auto (enabled when world==64 && N_D==32 && urma-fullmesh)
+    int split32_arg = -1;  // -1 = auto (enabled when complete 8-rank nodes && N_D==32 && urma-fullmesh)
     SendOrderMode send_order = SendOrderMode::kHalf16OutFmFirst;
     bool enable_rank_cq = true;
     IntraNodePolicy policy;
@@ -956,10 +961,10 @@ int main(int argc, char** argv) {
     const bool intra_node_urma = policy.fullmesh(Tmax);
     const bool use_split32 = (split32_arg >= 0)
                                  ? (split32_arg != 0)
-                                 : (use_urma_backend && intra_node_urma && world == kSplit32Ranks &&
+                                 : (use_urma_backend && intra_node_urma && is_split32_supported_ranks(world) &&
                                     N_D == kSplit32PoolSize);
-    if (use_split32 && (!use_urma_backend || !intra_node_urma || world != kSplit32Ranks || N_D != kSplit32PoolSize)) {
-        std::fprintf(stderr, "--split32 1 requires world=64, N_D=32, --backend urma --intra-node urma\n");
+    if (use_split32 && (!use_urma_backend || !intra_node_urma || !is_split32_supported_ranks(world) || N_D != kSplit32PoolSize)) {
+        std::fprintf(stderr, "--split32 1 requires 1..8 complete 8-rank nodes, N_D=32, --backend urma --intra-node urma\n");
         return 1;
     }
     const bool run_verify = (phase == "all" || phase == "trace");

@@ -733,8 +733,9 @@ inline void validate(const RunConfig& run) {
         throw std::invalid_argument("Combine output/RMS parameters");
     const auto* channels = reinterpret_cast<const CommChannelDesc*>(run.comm_channels_ptr);
     const bool fullmesh = is_combine_fullmesh(run);
-    if (fullmesh && (s.num_ranks <= 8u || g.send < 15u || !send_ub_plan(s.hidden, s.num_ranks).mesh_wqe_out))
-        throw std::invalid_argument("Combine FullMesh 7x1 requires >=15 senders, >8 ranks, and UB capacity");
+    if (fullmesh && (s.num_ranks < 8u || s.num_ranks % 8u != 0u || g.send < 15u ||
+                     !send_ub_plan(s.hidden, s.num_ranks).mesh_wqe_out))
+        throw std::invalid_argument("Combine FullMesh 7x1 requires complete 8-rank nodes, >=15 senders and UB capacity");
     RemoteRegion peer_return[kMaxRanks]{}, peer_ready[kMaxRanks]{};
     const uint64_t control_bytes = uint64_t{s.num_ranks} * kSignalStrideBytes;
     for (uint32_t worker = 0; worker < g.send; ++worker) {

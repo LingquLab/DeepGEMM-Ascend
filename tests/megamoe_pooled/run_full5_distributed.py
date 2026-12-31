@@ -105,6 +105,8 @@ def parse_args(argv=None):
                         help="override Combine Send g_done_bitmap tight wait + single-block scalar patch (host default 1)")
     parser.add_argument("--combine-fast-finish", type=int, choices=(0, 1), default=None,
                         help="override Combine S0 SIMT block_free + lean finish + final-block GMM2 flush (host default 1)")
+    parser.add_argument("--combine-ded-reduce", type=int, choices=(0, 1, 2), default=None,
+                        help="override Combine dedicated 16S+47R mode: 0=legacy 48W, 1=16S+47R 8-shard dyn, 2=16S+47R 0-atomic static (host default 0)")
     parser.add_argument("--w-rotate", type=int, choices=(0, 4, 8), default=8,
                         help="Pool W half-domain baton-relay rotation: 0=off, 4=4-AIV active, 8=8-AIV active (default 8)")
     parser.add_argument("--w-rotate-gran", type=int, default=2,
@@ -272,6 +274,8 @@ def launch_plan(args, resolved_profile_dir=None):
             cmd.extend(["--combine-fast-send", str(args.combine_fast_send)])
         if args.combine_fast_finish is not None:
             cmd.extend(["--combine-fast-finish", str(args.combine_fast_finish)])
+        if args.combine_ded_reduce is not None:
+            cmd.extend(["--combine-ded-reduce", str(args.combine_ded_reduce)])
 
         if args.msprof_dir is not None:
             prof_out = args.msprof_dir / f"rank_{global_rank}"

@@ -300,6 +300,8 @@ struct RunConfig {
     uint32_t gmm_trace_capacity;
     uint32_t reserved;
     uint64_t timeout_cycles;  // 0 = disabled or pool default wait timeout (ErrorCode::kWaitTimeout)
+    uint32_t flags_ext;       // Extended feature flags (kFlagExt*, since RunConfig::flags bits 0..31 are full)
+    uint32_t flags_ext_pad;
 };
 
 }  // namespace deep_gemm::megamoe_pooled

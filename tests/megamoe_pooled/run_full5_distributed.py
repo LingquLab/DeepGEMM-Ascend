@@ -105,6 +105,8 @@ def parse_args(argv=None):
                         help="override Combine Send g_done_bitmap tight wait + single-block scalar patch (host default 1)")
     parser.add_argument("--combine-fast-finish", type=int, choices=(0, 1), default=None,
                         help="override Combine S0 SIMT block_free + lean finish + final-block GMM2 flush (host default 1)")
+    parser.add_argument("--combine-ready-ring", type=int, choices=(0, 1), default=None,
+                        help="override Batch 2/3 O6b 1-word c_ready_ring (host default 1; pass 0 for A/B)")
     parser.add_argument("--w-rotate", type=int, choices=(0, 4, 8), default=8,
                         help="Pool W half-domain baton-relay rotation: 0=off, 4=4-AIV active, 8=8-AIV active (default 8)")
     parser.add_argument("--w-rotate-gran", type=int, default=2,
@@ -171,8 +173,8 @@ def parse_args(argv=None):
     fused_dc32 = bool(args.split32 or (args.nd == 32 and args.nc == 0))
     if fused_dc32:
         args.split32 = 1
-        if world != 64:
-            parser.error("--split32 fused D+C requires world=64 (e.g. --nnodes 8 --local-ranks 8)")
+        if world not in (32, 64):
+            parser.error("--split32 fused D+C requires world=32 or 64 (e.g. --nnodes 4/8 --local-ranks 8)")
         if args.nd != 32 or args.nc != 0:
             parser.error("--split32 fused D+C requires --nd 32 and --nc 0")
         if args.nw < 1 or args.ns < 1 or (args.nw + args.ns) > 32:
@@ -272,6 +274,8 @@ def launch_plan(args, resolved_profile_dir=None):
             cmd.extend(["--combine-fast-send", str(args.combine_fast_send)])
         if args.combine_fast_finish is not None:
             cmd.extend(["--combine-fast-finish", str(args.combine_fast_finish)])
+        if args.combine_ready_ring is not None:
+            cmd.extend(["--combine-ready-ring", str(args.combine_ready_ring)])
 
         if args.msprof_dir is not None:
             prof_out = args.msprof_dir / f"rank_{global_rank}"

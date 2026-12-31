@@ -246,7 +246,12 @@ public:
         const uint64_t t0 = trace_.now();
         asc_sync_wait(PIPE_FIX, PIPE_S, pending_fix_.evt);
         asc_sync_data_barrier(DSB_DDR);
-        asc_store_dev(pending_fix_.sig_ptr, pending_fix_.value);
+        // Batch 2/3 (O5): In SPSC mode (done_val != 0), Pool C consumes g_done /
+        // c_ready_ring published after done_seq; skip unused per-tile z_ready writes
+        // on GMM2 (~100 KiB dirty L2 lines saved) while always publishing GUReady on GMM1.
+        if (pending_fix_.is_linear1 || pending_fix_.done_val == 0u) {
+            asc_store_dev(pending_fix_.sig_ptr, pending_fix_.value);
+        }
         if (pending_fix_.done_sig != nullptr) {
             if (pending_fix_.done_val != 0u) {
                 // Atomic-free SPSC retirement store (bit 25 / bit 27): line 234 DSB_DDR already
@@ -494,10 +499,16 @@ public:
         const uint64_t tile_t0 = trace_.now();
         bool aborted_mid_tile = false;
         // Early mid-tile Opt-4 flush: after issuing 4 K-blocks for GMM1 (~10 us MMA queued)
-        // or 3 K-blocks for GMM2 (~6 us MMA queued), the previous tile's ~3 us PIPE_FIX has
-        // completely drained. Publishing GUReady/ZReady + done_tiles here preserves 100% FixSync
-        // overlap (minimal FixSync wait) while waking SwiGLU and WFree ~15 us earlier than is_last_k.
-        const uint32_t early_flush_k = is_linear1 ? (3u * kBlockK) : (2u * kBlockK);
+        // or 3 K-blocks for GMM2 (~2.7-3.5 us MMA queued), the previous tile's ~2.5 us
+        // PIPE_FIX has completely drained. Batch 3 (O5-tuned): when the deferred tile is
+        // GMM2, flush at 2*kBlockK (3 K-blocks, 100% FixSync overlap on both M128 & M256,
+        // still 1 K-block earlier on GMM2->GMM1 transitions while Routed->Shared boundary
+        // is flushed immediately by kFlagGmmTailFlushOnShared).
+        const uint32_t gmm2_flush_k = (num_k > 2u * kBlockK) ? (2u * kBlockK) : 0u;
+        const uint32_t early_flush_k =
+            (pending_fix_.active && !pending_fix_.is_linear1)
+                ? gmm2_flush_k
+                : (is_linear1 ? (3u * kBlockK) : (2u * kBlockK));
         // JIT SPSC prefetch trigger (~4.5 us before tile end, strictly >= early_flush_k):
         //   - GMM1 (H=5120 -> 20 K-blocks): k_idx = 16*256 (3 K-blocks left to issue)
         //   - GMM2 (I=2304 ->  9 K-blocks): k_idx =  5*256 (3 K-blocks left to issue)

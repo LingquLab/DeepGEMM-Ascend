@@ -137,6 +137,12 @@ inline constexpr uint32_t kFlagCombineFastSendLoop = 1u << 30;
 // lean S0 post-notified finish spin + targeted immediate Fixpipe flush on the final
 // Routed GMM2 block of the last expert (covering both --shared 1 and --shared 0).
 inline constexpr uint32_t kFlagCombineFastFinish = 1u << 31;
+// Optional RunConfig::flags_ext bit 0 (Batch 2/3 O6b; RunConfig::flags bits 0..31
+// are full): enable the 1-word 64-bit unidirectional c_ready_ring pushed by the
+// SPSC 1W GMM AIV dispatcher inside unused g_private lines [200..215] (256 entries,
+// B <= 128), replacing Combine Send's 128-slot vf_probe_ooo_ready + BlockDesc GM
+// scans and feeding directly into kFlagCombinePrebuildWqe / SIMT batch send.
+inline constexpr uint32_t kFlagExtCombineReadyRing = 1u << 0;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS
 #define DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS 16u

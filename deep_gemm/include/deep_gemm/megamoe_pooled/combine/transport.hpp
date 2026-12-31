@@ -433,6 +433,36 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_all_ready(
     }
 }
 
+// 1-warp SIMT parallel poll of pending 128B private epoch slots masked by a
+// 64-bit bitmask. Only active lanes issue GM reads; skips pass 2 when mask_hi
+// is 0. Returns updated still-pending 64-bit mask in out_mask[0..1] (lo, hi)
+// so S0 clears all finished workers in 1 warp shot and drops to pure scalar
+// loads (~0.2 us reaction) once <= 4 workers remain.
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll_pending_mask(
+    __gm__ uint32_t* sig_base,
+    uint32_t mask_lo, uint32_t mask_hi,
+    uint32_t epoch, __ubuf__ uint32_t* out_mask) {
+    constexpr uint32_t kSigWords = static_cast<uint32_t>(kSignalStrideBytes / sizeof(uint32_t));
+    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
+    bool miss_lo = false;
+    if ((mask_lo & (1u << lane)) != 0u) {
+        if (asc_ldcg(sig_base + uint64_t{lane} * kSigWords) != epoch) miss_lo = true;
+    }
+    const uint32_t still_lo = asc_ballot(miss_lo);
+    uint32_t still_hi = 0u;
+    if (mask_hi != 0u) {
+        bool miss_hi = false;
+        if ((mask_hi & (1u << lane)) != 0u) {
+            if (asc_ldcg(sig_base + uint64_t{lane + 32u} * kSigWords) != epoch) miss_hi = true;
+        }
+        still_hi = asc_ballot(miss_hi);
+    }
+    if (lane == 0u) {
+        out_mask[0] = still_lo;
+        out_mask[1] = still_hi;
+    }
+}
+
 // 1-warp SIMT parallel bulk store of final block_free[0..slots-1] on S0
 // (replaces 76 serial uncached DDR stores with 3 parallel warp iterations).
 __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_bulk_store_block_free(

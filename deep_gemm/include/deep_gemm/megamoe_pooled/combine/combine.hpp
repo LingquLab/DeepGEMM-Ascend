@@ -134,6 +134,38 @@ struct DeviceIO {
         }
         return true;
     }
+    // Hybrid SIMT/scalar pending-mask poll on contiguous 128B private epoch slots:
+    // uses 1-warp SIMT when > 4 workers remain (clearing 40+ finished bits in 1 shot),
+    // and drops to pure scalar loads when <= 4 remain (0 SIMT launch / fence / DSB_UB,
+    // ~0.2 us reaction latency on the final straggler).
+    __aicore__ uint64_t poll_private_pending_mask(uint64_t first, uint64_t pending_mask) const {
+        if (pending_mask == 0ull) return 0ull;
+        uint32_t rem = 0u;
+        for (uint64_t tmp = pending_mask; tmp != 0ull; tmp &= (tmp - 1ull)) {
+            if (++rem > 4u) break;
+        }
+        if (rem <= 4u || !async_mte || !mte_ops.ub.simt) {
+            uint64_t still = 0ull;
+            uint64_t m = pending_mask;
+            while (m != 0ull) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(m));
+                m &= (m - 1ull);
+                if (private_load_relaxed(first + bit) != run.epoch) {
+                    still |= (uint64_t{1} << bit);
+                }
+            }
+            return still;
+        }
+        auto* out = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kSimtReadyResultOffset});
+        auto* base = signal_ptr(run.workspace_base, run.regions.c_private_progress, first);
+        const uint32_t lo = static_cast<uint32_t>(pending_mask);
+        const uint32_t hi = static_cast<uint32_t>(pending_mask >> 32u);
+        asc_vf_call<vf_poll_pending_mask>(cce::dim3(32u), base, lo, hi, run.epoch, out);
+        fence<PIPE_V, PIPE_S>(7u);
+        asc_sync_data_barrier(DSB_UB);
+        __asm__ __volatile__("" ::: "memory");
+        return uint64_t{out[0]} | (uint64_t{out[1]} << 32u);
+    }
     __aicore__ uint32_t nblocks() const { return load(run.regions.nblocks); }
     __aicore__ bool stopped(StopSite = StopSite::step) const {
         if (async_mte && mte_ops.ub.simt) {

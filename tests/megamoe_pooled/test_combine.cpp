@@ -3421,7 +3421,7 @@ static void test_dedicated_send_47r_reduce() {
     REQUIRE(c::reduce_workers(48u, probe.flags, 0u) == 47u);
     REQUIRE(c::reduce_slot(1u, 48u, probe.flags, 0u) != kNone);
 
-    for (uint32_t mode : {c::kCombineDedReduceShard8, c::kCombineDedReduceStatic}) {
+    for (uint32_t mode : {c::kCombineDedReduceShard8, c::kCombineDedReduceStaticW8, c::kCombineDedReduceStaticW32}) {
         probe.reserved = mode;
         REQUIRE(c::is_combine_ded_reduce(probe));
         REQUIRE(c::swiglu_compute_workers(probe) == 15u);
@@ -3436,12 +3436,12 @@ static void test_dedicated_send_47r_reduce() {
         }
     }
 
-    // 2. End-to-end 63-worker fused 5-pool sentinel execution for BOTH 8-shard dynamic
-    //    (mode=1) and 0-atomic static weighted (mode=2) across T=17 (fewer than workers)
-    //    and T=256 (multi-chunk), plus T=0 on rank 1 inside World.
+    // 2. End-to-end 63-worker fused 5-pool sentinel execution for 8-shard dynamic (mode=1)
+    //    and 1:1 strided 0-atomic static (mode=2 w=8, mode=3 w=32) across T=17 and T=256
+    //    (plus T=0 on rank 1 inside World).
     const uint32_t flags =
         kFlagFusedDispatchCombine32 | kFlagCombineReduceSafeStream | kFlagCombineFastFinish;
-    for (uint32_t mode : {c::kCombineDedReduceShard8, c::kCombineDedReduceStatic}) {
+    for (uint32_t mode : {c::kCombineDedReduceShard8, c::kCombineDedReduceStaticW8, c::kCombineDedReduceStaticW32}) {
         for (uint32_t tokens : {17u, 256u}) {
             World world(2, tokens, 6, 1, 24, 63, false, false, 1024, flags, mode);
             for (auto& r : world.ranks) {
@@ -3465,6 +3465,13 @@ static void test_dedicated_send_47r_reduce() {
                 uint32_t total_out = 0u;
                 for (uint32_t w = 16u; w < 63u; ++w) {
                     total_out += r->adapters[w]->outputs;
+                    if (c::is_combine_ded_static(mode)) {
+                        const uint32_t rid = w - 16u;
+                        const uint32_t exp = (rid < r->run.shape.num_tokens)
+                            ? (1u + (r->run.shape.num_tokens - 1u - rid) / 47u)
+                            : 0u;
+                        REQUIRE(r->adapters[w]->outputs == exp);
+                    }
                 }
                 REQUIRE(total_out == r->run.shape.num_tokens);
                 REQUIRE(*signal_ptr(r->run.workspace_base, r->run.regions.c_private_progress,
@@ -3473,7 +3480,7 @@ static void test_dedicated_send_47r_reduce() {
                                     pl.notify_done_count) == 0u);
                 REQUIRE(*signal_ptr(r->run.workspace_base, r->run.regions.c_private_progress,
                                     pl.all_rank_ready) == 0u);
-                if (mode == c::kCombineDedReduceStatic) {
+                if (c::is_combine_ded_static(mode)) {
                     for (uint32_t s = 0u; s < c::kCombineReduceShardCount; ++s) {
                         REQUIRE(*signal_ptr(r->run.workspace_base, r->run.regions.c_private_progress,
                                             pl.sentinel_shard_cursor + s) == 0u);

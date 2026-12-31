@@ -162,15 +162,21 @@ __aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw,
 // Dedicated-Send + borrowed-SwiGLU-Reduce mode encoded in RunConfig::reserved
 // bits [1:0] (masked out of gmm_opt on Host, always 0 in legacy runs):
 //   0: legacy (S1..S15 collaborate on Reduce; Pool W joins; single-word atomics)
-//   1: dedicated 16S + 47R (16R + 16W + 15SwiGLU), 8-shard 128B dynamic steal + SIMT finish
-//   2: dedicated 16S + 47R (16R + 16W + 15SwiGLU), 0-atomic static weighted + SIMT finish
-inline constexpr uint32_t kCombineReduceShardCount = 8u;
-inline constexpr uint32_t kCombineDedReduceMask    = 3u;
-inline constexpr uint32_t kCombineDedReduceShard8  = 1u;
-inline constexpr uint32_t kCombineDedReduceStatic  = 2u;
+//   1: dedicated 16S + 47R (16R + 16W + 15SwiGLU), 8-shard 128B dynamic steal + hybrid finish
+//   2: dedicated 16S + 47R (16R + 16W + 15SwiGLU), 0-atomic 1:1 strided static (pre-dd w=8) + hybrid finish
+//   3: dedicated 16S + 47R (16R + 16W + 15SwiGLU), 0-atomic 1:1 strided static (pre-dd w=32) + hybrid finish
+inline constexpr uint32_t kCombineReduceShardCount   = 8u;
+inline constexpr uint32_t kCombineDedReduceMask      = 3u;
+inline constexpr uint32_t kCombineDedReduceShard8    = 1u;
+inline constexpr uint32_t kCombineDedReduceStatic    = 2u;
+inline constexpr uint32_t kCombineDedReduceStaticW8  = 2u;
+inline constexpr uint32_t kCombineDedReduceStaticW32 = 3u;
 
 __aicore__ inline uint32_t combine_ded_reduce_mode(uint32_t reserved) {
     return reserved & kCombineDedReduceMask;
+}
+__aicore__ inline bool is_combine_ded_static(uint32_t mode) {
+    return mode == kCombineDedReduceStaticW8 || mode == kCombineDedReduceStaticW32;
 }
 __aicore__ inline bool is_combine_ded_reduce(uint32_t flags, uint32_t reserved) {
     return is_fused_dc32(flags) && (combine_ded_reduce_mode(reserved) != 0u);

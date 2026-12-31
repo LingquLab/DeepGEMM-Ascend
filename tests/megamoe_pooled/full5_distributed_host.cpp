@@ -173,7 +173,7 @@ struct Full5Options {
     uint32_t combine_reduce_safe = 1u;         // 1: Combine Reduce safe fallback to 4B probe + finer tail chunking (bit 29)
     uint32_t combine_fast_send = 1u;           // 1: Combine Send g_done_bitmap tight wait + single-block scalar WQE patch (bit 30)
     uint32_t combine_fast_finish = 1u;         // 1: Combine S0 SIMT block_free + lean finish + final-block Routed GMM2 flush (bit 31)
-    uint32_t combine_ded_reduce = 0u;          // 0: legacy 48W (S1..S15 collab); 1: 16S+47R (16R+16W+15SwiGLU) 8-shard dyn; 2: 16S+47R 0-atomic static
+    uint32_t combine_ded_reduce = 0u;          // 0: legacy 48W; 1: 16S+47R 8-shard dyn; 2: 16S+47R 0-atomic 1:1 strided (pre-dd w=8); 3: 16S+47R 0-atomic 1:1 strided (pre-dd w=32)
 
     uint32_t nnodes = 1u;
     uint32_t node_rank = 0u;

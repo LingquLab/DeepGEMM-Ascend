@@ -173,6 +173,7 @@ struct Full5Options {
     uint32_t combine_reduce_safe = 1u;         // 1: Combine Reduce safe fallback to 4B probe + finer tail chunking (bit 29)
     uint32_t combine_fast_send = 1u;           // 1: Combine Send g_done_bitmap tight wait + single-block scalar WQE patch (bit 30)
     uint32_t combine_fast_finish = 1u;         // 1: Combine S0 SIMT block_free + lean finish + final-block Routed GMM2 flush (bit 31)
+    uint32_t combine_ded_reduce = 0u;          // 0: legacy 48W (S1..S15 collab); 1: 16S+47R (16R+16W+15SwiGLU) 8-shard dyn; 2: 16S+47R 0-atomic static
 
     uint32_t nnodes = 1u;
     uint32_t node_rank = 0u;
@@ -357,6 +358,7 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--combine-reduce-safe") o.combine_reduce_safe = parse_u32(v);
         else if (k == "--combine-fast-send") o.combine_fast_send = parse_u32(v);
         else if (k == "--combine-fast-finish") o.combine_fast_finish = parse_u32(v);
+        else if (k == "--combine-ded-reduce") o.combine_ded_reduce = parse_u32(v);
         else if (k == "--clock-align-mode") o.clock_align_mode = v;
         else if (k == "--nnodes") o.nnodes = parse_u32(v);
         else if (k == "--node-rank") o.node_rank = parse_u32(v);
@@ -1918,7 +1920,7 @@ void check_five_pool_completion(
             if (rcp(cp.data_done + i) == epoch) ++dd_cnt;
             if (rcp(cp.notify_done + i) == epoch) ++nd_cnt;
         }
-        const uint32_t rcnt = c::reduce_workers(eff_c);
+        const uint32_t rcnt = c::reduce_workers(eff_c, run.flags, run.reserved);
         for (uint32_t i = 0u; i < rcnt; ++i) {
             if (rcp(cp.reduce_done + i) == epoch) ++rd_cnt;
         }
@@ -2013,13 +2015,14 @@ void execute(Runtime& rt, const Full5Options& o) {
     const uint32_t E = world * o.local_experts;
 
     // Cross-rank launch contract check before interpreting any remote regions.
-    const std::array<uint64_t, 33> contract{
+    const std::array<uint64_t, 34> contract{
         o.nnodes, o.local_ranks, o.tokens, Tmax, o.local_experts, o.topk, o.shared, o.hidden,
         o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc, o.verify, o.warmup, o.iterations,
         o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms},
         uint64_t{o.qp_ports == "six"}, o.split32, o.rank_cq, o.shared_fixpipe_atomic,
         o.gmm_tail_flush, o.combine_prebuild, o.combine_ro_noso,
-        o.combine_reduce_safe, o.combine_fast_send, o.combine_fast_finish};
+        o.combine_reduce_safe, o.combine_fast_send, o.combine_fast_finish,
+        o.combine_ded_reduce};
     for (const auto& peer : rt.gather(contract)) {
         require(peer == contract, "rank configuration mismatch across cluster");
     }
@@ -2048,7 +2051,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     run.activation_clamp = 7.0f;
     run.gmm_deferred_fix_publish = (o.gmm_opt & 1u) ? 1u : 0u;
     run.gmm_dynamic_l2_evict = (o.gmm_opt & 2u) ? 1u : 0u;
-    run.reserved = o.gmm_opt & ~3u;
+    run.reserved = (o.gmm_opt & ~3u) | (o.combine_ded_reduce & c::kCombineDedReduceMask);
     const uint32_t total_c_for_flags = c::full5_combine_total_workers(run);
     if (o.shared_fixpipe_atomic != 0u &&
         c::shared_atomic_y_eligible(run, total_c_for_flags)) {
@@ -2058,7 +2061,7 @@ void execute(Runtime& rt, const Full5Options& o) {
         (run.flags & p::kFlagGmmDirectSharedAtomicY) != 0u) {
         run.flags |= p::kFlagEarlyPoolWReduce;
     }
-    if (o.send_early_reduce != 0u &&
+    if (o.send_early_reduce != 0u && o.combine_ded_reduce == 0u &&
         c::sentinel_reduce_eligible(run, total_c_for_flags)) {
         run.flags |= p::kFlagCombineSendEarlyReduce;
     }
@@ -2086,7 +2089,7 @@ void execute(Runtime& rt, const Full5Options& o) {
     const auto d_priv = d::recommended_dispatch_private_sizes(
         run.shape, false, 0u, 0u, 0u, d::kDefaultPayloadBatchRows, 0u, p::kMaxAIVCores, fused);
     const auto c_priv = c::private_sizes(
-        run.shape, c::full5_combine_total_workers(o.nc, o.nw, run.flags), run.flags);
+        run.shape, c::full5_combine_total_workers(run), run.flags);
     p::PoolPrivateSizes priv{};
     priv.d_send_staging_bytes = d_priv.d_send_staging_bytes;
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;

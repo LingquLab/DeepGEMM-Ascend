@@ -115,6 +115,25 @@ struct DeviceIO {
         return DeviceMemOps::atomic_add32(
             signal_ptr(run.workspace_base, run.regions.c_private_progress, index), delta);
     }
+    // 1-warp SIMT parallel poll of contiguous 128B private epoch signals (e.g.
+    // p.notify_done[0..15] in 1 warp read, p.reduce_done[0..46] in 2 warp reads),
+    // eliminating 47-core single-word atomic_add32 exit serialization on S0.
+    __aicore__ bool poll_private_all_epoch(uint64_t first, uint32_t count) const {
+        if (!count) return true;
+        if (async_mte && mte_ops.ub.simt) {
+            auto* out = reinterpret_cast<__ubuf__ uint32_t*>(uintptr_t{kSimtReadyResultOffset});
+            auto* base = signal_ptr(run.workspace_base, run.regions.c_private_progress, first);
+            asc_vf_call<vf_poll_all_ready>(cce::dim3(32u), base, count, run.epoch, out);
+            fence<PIPE_V, PIPE_S>(7u);
+            asc_sync_data_barrier(DSB_UB);
+            __asm__ __volatile__("" ::: "memory");
+            return out[0] != 0u;
+        }
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (private_load_relaxed(first + i) != run.epoch) return false;
+        }
+        return true;
+    }
     __aicore__ uint32_t nblocks() const { return load(run.regions.nblocks); }
     __aicore__ bool stopped(StopSite = StopSite::step) const {
         if (async_mte && mte_ops.ub.simt) {

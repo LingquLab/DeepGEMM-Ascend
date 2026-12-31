@@ -159,14 +159,51 @@ __aicore__ inline uint32_t full5_combine_total_workers(uint32_t nc, uint32_t nw,
     }
     return nc;
 }
+// Dedicated-Send + borrowed-SwiGLU-Reduce mode encoded in RunConfig::reserved
+// bits [1:0] (masked out of gmm_opt on Host, always 0 in legacy runs):
+//   0: legacy (S1..S15 collaborate on Reduce; Pool W joins; single-word atomics)
+//   1: dedicated 16S + 47R (16R + 16W + 15SwiGLU), 8-shard 128B dynamic steal + SIMT finish
+//   2: dedicated 16S + 47R (16R + 16W + 15SwiGLU), 0-atomic static weighted + SIMT finish
+inline constexpr uint32_t kCombineReduceShardCount = 8u;
+inline constexpr uint32_t kCombineDedReduceMask    = 3u;
+inline constexpr uint32_t kCombineDedReduceShard8  = 1u;
+inline constexpr uint32_t kCombineDedReduceStatic  = 2u;
+
+__aicore__ inline uint32_t combine_ded_reduce_mode(uint32_t reserved) {
+    return reserved & kCombineDedReduceMask;
+}
+__aicore__ inline bool is_combine_ded_reduce(uint32_t flags, uint32_t reserved) {
+    return is_fused_dc32(flags) && (combine_ded_reduce_mode(reserved) != 0u);
+}
+__aicore__ inline bool is_combine_ded_reduce(const RunConfig& run) {
+    return is_combine_ded_reduce(run.flags, run.reserved);
+}
+__aicore__ inline uint32_t swiglu_compute_workers(const RunConfig& run) {
+    const uint32_t ns = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)];
+    const bool ext_disp = ((run.reserved & 8u) == 0u) && (ns >= 2u);
+    return ext_disp ? (ns - 1u) : ns;
+}
+__aicore__ inline uint32_t full5_combine_swiglu_base(const RunConfig& run) {
+    const uint32_t base = effective_pool_size(run);
+    const uint32_t nw = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)];
+    return (nw >= 1u && base + nw <= kMaxAIVCores) ? (base + nw) : base;
+}
+
 __aicore__ inline uint32_t full5_combine_total_workers(const RunConfig& run) {
     if (is_fused_dc32(run)) {
         const uint32_t base = effective_pool_size(run);
         const uint32_t nw = run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)];
-        if (nw >= 1u && base + nw <= kMaxAIVCores) {
-            return base + nw;
+        uint32_t total = base;
+        if (nw >= 1u && total + nw <= kMaxAIVCores) {
+            total += nw;
         }
-        return base;
+        if (is_combine_ded_reduce(run)) {
+            const uint32_t ns_comp = swiglu_compute_workers(run);
+            if (ns_comp >= 1u && total + ns_comp <= kMaxAIVCores) {
+                total += ns_comp;
+            }
+        }
+        return total;
     }
     return full5_combine_total_workers(
         run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)],
@@ -194,11 +231,27 @@ struct ReduceRange {
 // and batch UB metadata prefetch.
 inline constexpr uint32_t kDedicatedReduceHeadStartTokens = 4u;
 __aicore__ inline uint32_t reduce_workers(uint32_t n) { return n <= 1u ? 1u : n - 1u; }
+__aicore__ inline uint32_t reduce_workers(uint32_t n, uint32_t flags, uint32_t reserved) {
+    if (n <= 1u) return 1u;
+    if (is_combine_ded_reduce(flags, reserved)) {
+        const auto g = groups(n, flags);
+        if (g.reduce > 0u) return g.reduce;
+    }
+    return n - 1u;
+}
 __aicore__ inline uint32_t reduce_slot(uint32_t id, uint32_t n, uint32_t flags = 0u) {
     if (n <= 1u) return 0u;
     if (id == 0u) return kNone;
     const auto g = groups(n, flags);
     return id >= g.send ? id - g.send : g.reduce + (id - 1u);
+}
+__aicore__ inline uint32_t reduce_slot(uint32_t id, uint32_t n, uint32_t flags, uint32_t reserved) {
+    if (n <= 1u) return 0u;
+    if (is_combine_ded_reduce(flags, reserved)) {
+        const auto g = groups(n, flags);
+        return id >= g.send ? (id - g.send) : kNone;
+    }
+    return reduce_slot(id, n, flags);
 }
 __aicore__ inline ReduceRange reduce_range(uint32_t id, uint32_t n, uint32_t num_tokens, uint32_t flags = 0u) {
     if (!num_tokens) return {0u, 0u, 1u};
@@ -321,7 +374,7 @@ static_assert(sizeof(PeerChannelIndex) == 8u);
 
 struct PrivateLayout {
     uint64_t data_done, notify_done, reduce_done, errors, all_rank_ready, pool_stop, any_error,
-             reduce_done_count, output_y_zero_done, notify_done_count;
+             reduce_done_count, output_y_zero_done, notify_done_count, sentinel_shard_cursor;
     uint64_t peer_channels, peer_channel_stride, bytes;
     __aicore__ uint64_t send_done(uint32_t s, uint32_t i, Groups g) const {
         return uint64_t{s} * g.send + i;
@@ -342,7 +395,9 @@ __aicore__ inline PrivateLayout private_layout(
     p.reduce_done_count = p.any_error + 1u;
     p.output_y_zero_done = p.reduce_done_count + 1u;
     p.notify_done_count = p.output_y_zero_done + 1u;
-    const uint64_t signal_bytes = (p.notify_done_count + 1u) * kSignalStrideBytes;
+    p.sentinel_shard_cursor = p.notify_done_count + 1u;
+    const uint64_t signal_bytes =
+        (p.sentinel_shard_cursor + kCombineReduceShardCount) * kSignalStrideBytes;
     uint64_t bytes = 0;
     if (!checked_align_up_u64(signal_bytes, kRegionAlignBytes, p.peer_channels) ||
         !checked_align_up_u64(uint64_t{ranks} * sizeof(PeerChannelIndex),

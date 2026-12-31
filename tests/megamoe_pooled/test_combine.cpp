@@ -123,7 +123,7 @@ struct IO {
     void store(const RegionEntry& r, uint64_t i, uint32_t value) { *signal_ptr(run.workspace_base, r, i) = value; }
     uint32_t private_load_relaxed(uint64_t i) const { return private_load(i); }
     uint32_t private_load(uint64_t i) const {
-        const auto g = c::groups(run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]);
+        const auto g = c::groups(c::effective_pool_size(run), run.flags);
         if (i < uint64_t{run.shape.num_block_slots} * g.send) ++send_done_reads;
         return load(run.regions.c_private_progress, i);
     }
@@ -274,7 +274,7 @@ struct IO {
     uint32_t sentinel_slot_idx = 0;
     bool uses_sentinel_reduce() const {
         return enable_sentinel &&
-            c::sentinel_reduce_eligible(run, run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)]);
+            c::sentinel_reduce_eligible(run, c::effective_pool_size(run));
     }
     bool uses_shared_atomic_y() const {
         return enable_shared_atomic_y &&
@@ -307,7 +307,7 @@ struct IO {
             if (why != c::DrainReason::abort) {
                 ++deferred_mte_flushes;
                 for (const auto& j : jobs) {
-                    if (run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] > 1u)
+                    if (c::effective_pool_size(run) > 1u)
                         mte.submit(j.first, j.second, run.shape.hidden * 2u);
                     else std::memcpy(reinterpret_cast<void*>(j.second), reinterpret_cast<const void*>(j.first),
                                      run.shape.hidden * 2u);
@@ -408,10 +408,16 @@ struct Rank {
     std::vector<bool> shared;
     std::vector<uint32_t> ready_at;
     uint32_t published = 0;
-    explicit Rank(ShapeConfig shape, uint32_t workers, bool fp32, bool rms) {
+    explicit Rank(ShapeConfig shape, uint32_t workers, bool fp32, bool rms,
+                  uint32_t flags = 0u, uint32_t reserved = 0u) {
         run.shape = shape; run.epoch = 7; run.protocol_version = kProtocolVersion;
-        run.pool_map = make_pool_map(1, 1, 1, 1, workers);
-        const auto plan = compute_workspace_layout(shape, c::private_sizes(shape, workers));
+        run.flags = flags; run.reserved = reserved;
+        if (c::is_fused_dc32(flags)) {
+            run.pool_map = make_pool_map(1, 16, kFusedDispatchCombinePoolSize, 16, 0);
+        } else {
+            run.pool_map = make_pool_map(1, 1, 1, 1, workers);
+        }
+        const auto plan = compute_workspace_layout(shape, c::private_sizes(shape, workers, flags));
         REQUIRE(plan.ok);
         memory.resize((plan.total_bytes + 128u) / 8u + 16u);
         run.workspace_base = (reinterpret_cast<uintptr_t>(memory.data()) + 127u) & ~uintptr_t{127};
@@ -446,11 +452,12 @@ struct World {
     uint32_t tick = 0, workers, topk, hold_ready = kNone, hold_gdone = kNone;
     bool route_late = false, fail_network = false, hold_dend = false, hold_gend = false, hold_route = false, peer_mte = false;
     World(uint32_t size, uint32_t tokens, uint32_t p, uint32_t shared, uint32_t slots,
-          uint32_t n, bool fp32 = false, bool rms = false, uint32_t hidden = 1024) : workers(n), topk(p) {
+          uint32_t n, bool fp32 = false, bool rms = false, uint32_t hidden = 1024,
+          uint32_t flags = 0u, uint32_t reserved = 0u) : workers(n), topk(p) {
         for (uint32_t r = 0; r < size; ++r) {
             const uint32_t t = size > 1u && r == 1u ? 0u : tokens;
             ShapeConfig shape{size, r, size * 2u, shared, t, tokens ? tokens : 1u, p, hidden, 512, slots, 0};
-            ranks.push_back(std::make_unique<Rank>(shape, workers, fp32, rms));
+            ranks.push_back(std::make_unique<Rank>(shape, workers, fp32, rms, flags, reserved));
         }
         for (auto& rank : ranks)
             for (uint32_t i = 0; i < workers; ++i) {
@@ -677,7 +684,7 @@ bool IO::send(uint32_t s, uint32_t m, const RowDesc& row, bool shared, uint64_t&
             ++shared_atomic_sends;
         }
         const uintptr_t dst_addr = reinterpret_cast<uintptr_t>(target) | (atomic_shared ? 1ull : 0ull);
-        if (run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] > 1u)
+        if (c::effective_pool_size(run) > 1u)
             mte.submit(reinterpret_cast<uintptr_t>(source), dst_addr, run.shape.hidden * 2u);
         else std::memcpy(target, source, run.shape.hidden * 2u);
         goal = 0;
@@ -788,7 +795,7 @@ bool IO::send_prepared_batch(const c::PreparedBlock* batch, uint32_t count,
         }
     } else {
         for (const auto& m : mte_items) {
-            if (run.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] > 1u)
+            if (c::effective_pool_size(run) > 1u)
                 mte.submit(m.src, m.dst, row_bytes);
             else std::memcpy(reinterpret_cast<void*>(m.dst), reinterpret_cast<const void*>(m.src), row_bytes);
             if (urma_first) send_order.push_back(0u);
@@ -3402,8 +3409,84 @@ static void test_sentinel_fp32_rms_topk_gt6() {
     }
 }
 
+static void test_dedicated_send_47r_reduce() {
+    // 1. Worker count & slot mapping contract for 16S + 47R (16R + 16W + 15SwiGLU = 63 workers).
+    RunConfig probe{};
+    probe.flags = kFlagFusedDispatchCombine32 | kFlagCombineReduceSafeStream | kFlagCombineFastFinish;
+    probe.pool_map.pool_size[static_cast<uint32_t>(PoolId::kD)] = 32u;
+    probe.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)] = 16u;
+    probe.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)] = 16u;
+    probe.pool_map.pool_size[static_cast<uint32_t>(PoolId::kC)] = 0u;
+    REQUIRE(c::full5_combine_total_workers(probe) == 48u);
+    REQUIRE(c::reduce_workers(48u, probe.flags, 0u) == 47u);
+    REQUIRE(c::reduce_slot(1u, 48u, probe.flags, 0u) != kNone);
+
+    for (uint32_t mode : {c::kCombineDedReduceShard8, c::kCombineDedReduceStatic}) {
+        probe.reserved = mode;
+        REQUIRE(c::is_combine_ded_reduce(probe));
+        REQUIRE(c::swiglu_compute_workers(probe) == 15u);
+        REQUIRE(c::full5_combine_swiglu_base(probe) == 48u);
+        REQUIRE(c::full5_combine_total_workers(probe) == 63u);
+        REQUIRE(c::reduce_workers(63u, probe.flags, probe.reserved) == 47u);
+        for (uint32_t w = 0u; w < 16u; ++w) {
+            REQUIRE(c::reduce_slot(w, 63u, probe.flags, probe.reserved) == kNone);
+        }
+        for (uint32_t w = 16u; w < 63u; ++w) {
+            REQUIRE(c::reduce_slot(w, 63u, probe.flags, probe.reserved) == w - 16u);
+        }
+    }
+
+    // 2. End-to-end 63-worker fused 5-pool sentinel execution for BOTH 8-shard dynamic
+    //    (mode=1) and 0-atomic static weighted (mode=2) across T=17 (fewer than workers)
+    //    and T=256 (multi-chunk), plus T=0 on rank 1 inside World.
+    const uint32_t flags =
+        kFlagFusedDispatchCombine32 | kFlagCombineReduceSafeStream | kFlagCombineFastFinish;
+    for (uint32_t mode : {c::kCombineDedReduceShard8, c::kCombineDedReduceStatic}) {
+        for (uint32_t tokens : {17u, 256u}) {
+            World world(2, tokens, 6, 1, 24, 63, false, false, 1024, flags, mode);
+            for (auto& r : world.ranks) {
+                *signal_ptr(r->run.workspace_base, r->run.regions.w_end) = r->run.epoch;
+                for (auto& a : r->adapters) {
+                    a->enable_simt_batch = true;
+                    a->enable_sentinel = true;
+                    a->aggregate_stop = true;
+                    a->queue_capacity = 1024u;
+                }
+            }
+            world.finish();
+            world.verify();
+            for (const auto& r : world.ranks) {
+                const auto pl = c::private_layout(r->run.shape.num_block_slots, 63u,
+                                                  r->run.shape.num_ranks, flags);
+                // S0..S15 must execute ZERO Reduce tokens; atomic finish counters must remain 0.
+                for (uint32_t w = 0u; w < 16u; ++w) {
+                    REQUIRE(r->adapters[w]->outputs == 0u);
+                }
+                uint32_t total_out = 0u;
+                for (uint32_t w = 16u; w < 63u; ++w) {
+                    total_out += r->adapters[w]->outputs;
+                }
+                REQUIRE(total_out == r->run.shape.num_tokens);
+                REQUIRE(*signal_ptr(r->run.workspace_base, r->run.regions.c_private_progress,
+                                    pl.reduce_done_count) == 0u);
+                REQUIRE(*signal_ptr(r->run.workspace_base, r->run.regions.c_private_progress,
+                                    pl.notify_done_count) == 0u);
+                REQUIRE(*signal_ptr(r->run.workspace_base, r->run.regions.c_private_progress,
+                                    pl.all_rank_ready) == 0u);
+                if (mode == c::kCombineDedReduceStatic) {
+                    for (uint32_t s = 0u; s < c::kCombineReduceShardCount; ++s) {
+                        REQUIRE(*signal_ptr(r->run.workspace_base, r->run.regions.c_private_progress,
+                                            pl.sentinel_shard_cursor + s) == 0u);
+                    }
+                }
+            }
+        }
+    }
+}
+
 int main() {
     test_partition_and_capacity(); std::puts("PASS partition and UB capacity");
+    test_dedicated_send_47r_reduce(); std::puts("PASS 16S+47R dedicated Send + borrowed SwiGLU Reduce (8-shard dyn & 0-atomic static)");
     test_stage16d_fullmesh7x1(); std::puts("PASS Stage 16D FullMesh 7x1 bijection, UB plan, validation and row ownership");
     test_stage18_dual_path_atomic_y(); std::puts("PASS Stage 18 dual-path BF16 atomic-add to output_y (commutative bit-exact)");
     test_sentinel_fp32_rms_topk_gt6(); std::puts("PASS extended sentinel Reduce (FP32, RMSNorm, TopK 8/10, TopK 11 fallback, standalone FullMesh)");

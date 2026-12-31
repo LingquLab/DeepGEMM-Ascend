@@ -158,8 +158,12 @@ inline constexpr uint32_t kFlagExtCombineReadyRing = 1u << 0;
 //   bit 11 (2048) : shared_steal (O(need) rotated idle-only peer steal)
 //   bit 12 (4096) : simt_push (32-lane SIMT scatter push64)
 //   bit 13 (8192) : FIFO for fully ready routed GMM2 blocks, retaining three until GMM1 issue ends
+//   bit 14 (16384): single UB task mirror, publish 4 KiB via MTE3 (external one-word rings)
 //   bit 15 (32768): unified_wsg_simt_sched (single borrowed AIV manages W+S+G via 1-word SPSC rings)
+//   bit 18 (262144): copy the current completion page via MTE2 before SIMT retirement
+inline constexpr uint32_t kWsgPaceFlagBulkDone = 1u << 18;
 inline constexpr uint32_t kWsgPaceFlagGmm2Fifo = 1u << 13;
+inline constexpr uint32_t kWsgPaceFlagTaskMirror = 1u << 14;
 inline constexpr uint32_t kWsgPaceFlagUnifiedSched = 1u << 15;
 inline constexpr uint32_t kFusedDispatchCombinePoolSize = 32u;
 #ifndef DEEP_GEMM_FUSED_COMBINE_SEND_WORKERS

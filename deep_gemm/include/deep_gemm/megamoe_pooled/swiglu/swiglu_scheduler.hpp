@@ -237,6 +237,10 @@ __aicore__ inline bool emit_early_shared_blocks(
 
         MemOps::barrier_ddr();
         MemOps::store32(signal_ptr(run.workspace_base, run.regions.plan_ready, s), g);
+        if (unified_wsg_eligible(run)) {
+            MemOps::store64(wsg_input_ptr(run.workspace_base, run.regions.g_private, s),
+                            wsg_pack_input(g, kNone, first, valid));
+        }
         MemOps::store32(signal_ptr(run.workspace_base, run.regions.x_ready, s), g);
         MemOps::barrier_ddr();
 
@@ -268,10 +272,9 @@ __attribute__((noinline)) __aicore__ bool run_swiglu_pool_unified_impl(
 ) {
     const uint32_t B = run.shape.num_block_slots;
     const uint32_t ep = run.epoch;
-    auto* const my_ring = unified_line_u64(
-        run.workspace_base, run.regions.g_private, kUnifiedSRingLine + local_id);
-    auto* const my_done = unified_line_u32(
-        run.workspace_base, run.regions.g_private, kUnifiedSDoneLine + local_id);
+    auto* const my_ring = task_ring_ptr(
+        run.workspace_base, run.regions.g_private, kUnifiedSRingLine + local_id, run.w_pace_flags);
+    auto* const my_done = wsg_done_ptr(run.workspace_base, run.regions.g_private, kWsgSBase + local_id);
     auto* const shutdown_sig = unified_line_u32(
         run.workspace_base, run.regions.g_private, kUnifiedShutdownLine);
     auto* const local_stop_sig = signal_ptr(run.workspace_base, run.regions.local_stop, 0u);

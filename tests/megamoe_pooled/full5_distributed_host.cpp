@@ -332,7 +332,7 @@ struct Full5Options {
                 "--w-rotate-backoff must be in [0, 3]");
         require(wsg_unified <= 1u,
                 "--wsg-unified must be 0 or 1");
-        if (w_pace_flags & p::kWsgPaceFlagGmm2Fifo) {
+        if (wsg_unified || (w_pace_flags & (p::kWsgPaceFlagGmm2Fifo | p::kWsgPaceFlagUnifiedSched))) {
             // A retained block can pin the next slot needed by Dispatch
             // before DEnd. For the launcher's balanced routes, each source
             // sends at most ceil(T * topk / E) rows to any one expert.
@@ -2138,7 +2138,7 @@ void execute(Runtime& rt, const Full5Options& o) {
 
     require(p::build_region_table(run.shape, priv, run.regions), "build_region_table failed");
     if (o.shared_emit == "swiglu" && o.shared) run.flags |= p::kFlagSwigluEmitEarlyShared;
-    require(p::valid_schedule(run), "unsupported WSG/ActReady/FIFO/activation-ring configuration");
+    require(p::valid_schedule(run), "unsupported WSG/ActReady/FIFO/task-mirror/activation-ring configuration");
     if (o.combine_ready_ring && p::uses_one_word_dispatcher(run) &&
         run.regions.g_private.bytes >= p::kCombineReadyRingMinGPrivateBytes) {
         run.flags_ext |= p::kFlagExtCombineReadyRing;

@@ -879,8 +879,9 @@ __attribute__((noinline)) __aicore__ void run_weights_worker_unified_spsc(
 
     auto* my_timing = worker_timing_slot_ptr(plan.workspace_base, plan.w_private, pool_size, local_id);
     auto* local_stop_sig = signal_ptr(plan.workspace_base, plan.local_stop, 0u);
-    auto* my_ring = unified_line_u64(plan.workspace_base, plan.g_private, kUnifiedWRingLine + local_id);
-    auto* my_done = unified_line_u32(plan.workspace_base, plan.g_private, kUnifiedWDoneLine + local_id);
+    auto* my_ring = task_ring_ptr(
+        plan.workspace_base, plan.g_private, kUnifiedWRingLine + local_id, plan.w_pace_flags);
+    auto* my_done = wsg_done_ptr(plan.workspace_base, plan.g_private, kWsgWBase + local_id);
     auto* shutdown_sig = unified_line_u32(plan.workspace_base, plan.g_private, kUnifiedShutdownLine);
 
     if (my_timing != nullptr) {
@@ -925,46 +926,25 @@ __attribute__((noinline)) __aicore__ void run_weights_worker_unified_spsc(
             break;
         }
 
-        if (wt.flat_strips) {
-            if (wt.strip_begin < wt.strip_end) {
-                const uint64_t t_exp0 = (my_timing != nullptr || my_wt != nullptr) ? MemOps::now_cycle() : 0u;
-                const bool ok = detail::call_expand_flat_strips(
-                    expander, plan, wt.layer, wt.expert, wt.slot,
-                    wt.strip_begin, wt.strip_end, fast_should_stop
-                );
-                if (my_timing != nullptr || my_wt != nullptr) {
-                    const uint64_t t_exp1 = MemOps::now_cycle();
-                    total_expand_cycles += (t_exp1 >= t_exp0) ? (t_exp1 - t_exp0) : 0u;
-                    record_w_trace(t_exp0, t_exp1,
-                                   wt.layer == 0u ? WeightsTraceKind::kW1Expand : WeightsTraceKind::kW2Expand,
-                                   wt.expert, wt.slot, wt.layer);
-                }
-                if (!ok) break;
-                const uint64_t strips = static_cast<uint64_t>(wt.strip_end - wt.strip_begin);
-                total_k32_strips += strips;
-                total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
+        const K32Range range{wt.k32_begin, wt.k32_end, wt.n_begin, wt.n_end};
+        if (range.count() > 0u && wt.n_begin < wt.n_end) {
+            const uint64_t t_exp0 = (my_timing != nullptr || my_wt != nullptr) ? MemOps::now_cycle() : 0u;
+            const bool ok = detail::call_expand_n_range(
+                expander, plan, wt.layer, wt.expert, wt.slot,
+                wt.n_begin, wt.n_end, range, fast_should_stop
+            );
+            if (my_timing != nullptr || my_wt != nullptr) {
+                const uint64_t t_exp1 = MemOps::now_cycle();
+                total_expand_cycles += (t_exp1 >= t_exp0) ? (t_exp1 - t_exp0) : 0u;
+                record_w_trace(t_exp0, t_exp1,
+                               wt.layer == 0u ? WeightsTraceKind::kW1Expand : WeightsTraceKind::kW2Expand,
+                               wt.expert, wt.slot, wt.layer);
             }
-        } else {
-            const K32Range range{wt.k32_begin, wt.k32_end, wt.n_begin, wt.n_end};
-            if (range.count() > 0u && wt.n_begin < wt.n_end) {
-                const uint64_t t_exp0 = (my_timing != nullptr || my_wt != nullptr) ? MemOps::now_cycle() : 0u;
-                const bool ok = detail::call_expand_n_range(
-                    expander, plan, wt.layer, wt.expert, wt.slot,
-                    wt.n_begin, wt.n_end, range, fast_should_stop
-                );
-                if (my_timing != nullptr || my_wt != nullptr) {
-                    const uint64_t t_exp1 = MemOps::now_cycle();
-                    total_expand_cycles += (t_exp1 >= t_exp0) ? (t_exp1 - t_exp0) : 0u;
-                    record_w_trace(t_exp0, t_exp1,
-                                   wt.layer == 0u ? WeightsTraceKind::kW1Expand : WeightsTraceKind::kW2Expand,
-                                   wt.expert, wt.slot, wt.layer);
-                }
-                if (!ok) break;
-                const uint64_t strips =
-                    static_cast<uint64_t>(range.count()) * static_cast<uint64_t>(wt.n_end - wt.n_begin);
-                total_k32_strips += strips;
-                total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
-            }
+            if (!ok) break;
+            const uint64_t strips =
+                static_cast<uint64_t>(range.count()) * static_cast<uint64_t>(wt.n_end - wt.n_begin);
+            total_k32_strips += strips;
+            total_expanded_bytes += strips * static_cast<uint64_t>(kBlockN) * kMxGroupSize;
         }
 
         detail::call_wait_mte3_local(expander);

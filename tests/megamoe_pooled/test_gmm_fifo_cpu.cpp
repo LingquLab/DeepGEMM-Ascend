@@ -129,7 +129,8 @@ void test_fifo(uint32_t flags) {
     run.publish(cfg.regions.nblocks, 0, 7);
     run.publish(cfg.regions.d_end, 0);
     TestMemOps::script = &run;
-    run_gmm_spsc_1w_dispatcher_worker<TestMemOps>(cfg);
+    alignas(512) uint8_t scratch[kTaskScratchBytes];
+    run_gmm_spsc_1w_dispatcher_worker<TestMemOps>(cfg, scratch);
     assert(run.step == 10);
     std::vector<uint32_t> expected;
     for (uint32_t s : {5u, 1u, 3u, 4u, 0u, 2u, 6u})
@@ -138,6 +139,171 @@ void test_fifo(uint32_t flags) {
     assert(*signal_ptr(cfg.workspace_base, cfg.regions.g_end, 0) == 1u);
     std::free(ws);
 }
+
+// Replay each worker's SPSC queue. Alternate between one completion and
+// retiring the entire published prefix to exercise coalesced done_seq.
+struct ReplayMemOps {
+    static inline RunConfig* run;
+    static inline std::vector<uint64_t> words;
+    static inline uint32_t burst;
+    static inline uint32_t idle;
+    static inline uint32_t probes;
+    static inline uint32_t routed_s, routed_g2;
+    static constexpr uint32_t shared = 1024u / kBlockM;
+    static constexpr uint32_t release_w2 = 48u;
+    static constexpr uint32_t release_rest = 64u;
+    static uint32_t load32(const uint32_t* p) {
+        const auto& cfg = *run;
+        const auto& r = cfg.regions.g_private;
+        const uint64_t offset = uintptr_t(p) - uintptr_t(wsg_done_ptr(cfg.workspace_base, r, 0u));
+        if (offset >= kWsgDoneBytes || offset % kWsgDoneStride) return *p;
+        const uint32_t w = offset / kWsgDoneStride;
+        auto* ring = task_ring_ptr(cfg.workspace_base, r, kUnifiedGRingLine + w, cfg.w_pace_flags);
+        uint32_t seq = *p;
+        for (uint32_t n = 0; n < burst; ++n) {
+            const uint64_t word = ring[seq & kUnifiedRingMask];
+            if ((word >> 56u) != unified_epoch8(seq + 1u)) break;
+            if (burst == 3u && probes < release_rest) {
+                if (w >= kWsgSBase && !(word & (1ull << 31u))) ++routed_s;
+                if (w >= kWsgWBase && w < kWsgSBase && probes < release_w2 &&
+                    (word & 127u) == 3u) break;  // Hold all W2[1] partitions.
+            }
+            words.push_back(w);
+            words.push_back(word);
+            ++seq;
+        }
+        *wsg_done_ptr(cfg.workspace_base, r, w) = seq;
+        return seq;
+    }
+    static uint64_t load64(const uint64_t* p) {
+        // Delay slot zero for four scans. Other blocks must progress.
+        if (burst == 5u && p == wsg_input_ptr(run->workspace_base, run->regions.g_private, 0u)) {
+            if (++probes <= 4u) return 0u;
+            assert(probes == 5u && !words.empty());
+        }
+        if (burst == 3u) {
+            // Admit one block of expert 0 first. Then reveal two more and
+            // one of expert 1. The fourth full S mask alone cannot trigger G2.
+            const auto slot = p - wsg_input_ptr(run->workspace_base, run->regions.g_private, 0u);
+            if (slot == shared + 2u) {
+                ++probes;
+                if (probes == release_w2) {
+                    assert(routed_s == 4u * run->shape.a_routed() && !routed_g2);
+                    assert(*signal_ptr(run->workspace_base, run->regions.w2_ready, 0u));
+                    assert(!*signal_ptr(run->workspace_base, run->regions.w2_ready, 1u));
+                }
+                if (probes == release_rest) assert(routed_g2 == run->shape.num_z_slices());
+            }
+            if (slot > shared && probes < release_rest) {
+                if (probes < 16u || (slot != shared + 1u && slot != shared + 6u && slot != shared + 12u))
+                    return 0u;
+            }
+        }
+        return *p;
+    }
+    static void store32(uint32_t* p, uint32_t v) { *p = v; }
+    static void store64(uint64_t* p, uint64_t v) {
+        if (burst == 3u && probes < release_rest) {
+            auto* base = unified_line_u64(run->workspace_base, run->regions.g_private, kUnifiedGRingLine);
+            const auto off = uintptr_t(p) - uintptr_t(base);
+            if (off < kWsgWBase * kSignalStrideBytes && ((v >> 50u) & 7u) == 2u) {
+                assert(probes >= release_w2 && (v & 511u) == shared);
+                ++routed_g2;
+            }
+        }
+        *p = v;
+    }
+    static void barrier_ddr() {}
+    static void backoff(uint64_t) { assert(++idle < 10000u); }
+};
+
+std::vector<uint64_t> replay_wsg(uint32_t burst, bool interleaved) {
+    Script script;
+    auto& cfg = script.cfg;
+    cfg.epoch = 1u;
+    constexpr uint32_t per_expert = 1024u / kBlockM;
+    constexpr uint32_t blocks = per_expert * 7u;
+    cfg.shape = {16u, 0u, 96u, 1u, 1024u, 1024u, 6u, 5120u, 2304u, blocks, 0u};
+    cfg.pool_map = make_pool_map(32, 16, 16, 16, 16);
+    if (interleaved) {
+        for (uint32_t w = 0; w < 32; ++w) cfg.pool_map.aic_local_id[w] = (w % 16u) * 2u + w / 16u;
+    }
+    cfg.w_pace_flags = kWsgPaceFlagUnifiedSched | kWsgPaceFlagGmm2Fifo;
+    cfg.reserved = (1u << 27) | (1u << 19) | (1u << 20) | kGmmOptWPoolRing3;
+    PoolPrivateSizes priv{};
+    priv.g_private_bytes = gmm_private_bytes(blocks, 6);
+    auto& r = cfg.regions;
+    assert(build_region_table(cfg.shape, priv, r) && valid_schedule(cfg));
+    auto* ws = std::aligned_alloc(kRegionAlignBytes, r.total_bytes);
+    assert(ws);
+    cfg.workspace_base = uintptr_t(ws);
+    zero_local_signals_host(ws, r);
+    for (uint32_t e = 0; e < 6; ++e) {
+        auto* ec = expert_count_slot_ptr(cfg.workspace_base, r, e);
+        ec->count = per_expert;
+        ec->ready_epoch = cfg.epoch;
+    }
+    for (uint32_t s = 0; s < blocks; ++s) {
+        const bool shared = s < per_expert;
+        const uint32_t e = shared ? kNone : (s - per_expert) % 6u;
+        const uint32_t first = (shared ? s : (s - per_expert) / 6u) * kBlockM;
+        block_slot_ptr(cfg.workspace_base, r, s)->desc = {1u, s, uint32_t(shared), e, first, kBlockM};
+        script.publish(r.plan_ready, s);
+        script.publish(r.x_ready, s);
+        *wsg_input_ptr(cfg.workspace_base, r.g_private, s) = wsg_pack_input(1u, e, first, kBlockM);
+    }
+    script.publish(r.nblocks, 0, blocks);
+    script.publish(r.d_end, 0);
+    ReplayMemOps::run = &cfg;
+    ReplayMemOps::words.clear();
+    ReplayMemOps::idle = ReplayMemOps::probes = 0u;
+    ReplayMemOps::routed_s = ReplayMemOps::routed_g2 = 0u;
+    ReplayMemOps::burst = burst;
+    run_gmm_dispatcher_worker<ReplayMemOps>(cfg);
+    if (burst == 3u) assert(ReplayMemOps::probes == ReplayMemOps::release_rest);
+    if (burst == 5u) assert(ReplayMemOps::probes == 5u);
+    for (auto region : {r.g_end, r.w_end, r.s_end}) assert(*signal_ptr(cfg.workspace_base, region, 0u) == 1u);
+    for (uint32_t s = 0; s < blocks; ++s) assert(*signal_ptr(cfg.workspace_base, r.g_done, s) == 1u);
+    uint32_t total = 0u;
+    for (uint32_t w = 0; w < 32; ++w) total += *wsg_done_ptr(cfg.workspace_base, r.g_private, w);
+    assert(total == 1064u);
+    std::free(ws);
+    return ReplayMemOps::words;
+}
+
+void test_wsg_simt_replay() {
+    for (bool interleaved : {false, true}) {
+        for (uint32_t burst : {1u, 2u, 3u, 5u}) {
+            const auto stream = replay_wsg(burst, interleaved);
+            uint32_t seen[3][56]{};
+            uint32_t w_count = 0;
+            bool first_g = true;
+            for (size_t i = 0; i < stream.size(); i += 2) {
+                const uint32_t w = stream[i];
+                const uint64_t word = stream[i+1];
+                if (w >= kWsgWBase && w < kWsgSBase) { ++w_count; continue; }
+                const uint32_t slot = word & 511u;
+                const uint32_t phase = w >= kWsgSBase ? 1u : ((word >> 51u) & 1u) * 2u;
+                const uint32_t tile = w >= kWsgSBase ? ((word >> 25u) & 63u) : ((word >> 43u) & 127u);
+                if (first_g && w < kWsgWBase) {
+                    if (burst == 5u) assert(slot != 0u);
+                    first_g = false;
+                }
+                assert(slot < 7u * 1024u / kBlockM && tile < 32);
+                assert(!(seen[phase][slot] & (1u << tile)));
+                seen[phase][slot] |= 1u << tile;
+            }
+            assert(w_count == 96);
+            for (uint32_t s = 0; s < 7u * 1024u / kBlockM; ++s) {
+                assert(seen[0][s] == wsg::expected_mask(4608 / kBlockN));
+                assert(seen[1][s] == seen[0][s]);
+                assert(seen[2][s] == wsg::expected_mask(5120 / kBlockN));
+            }
+        }
+    }
+    std::printf("[PASS] WSG SIMT replay M%u, sequential and interleaved worker IDs\n", kBlockM);
+}
+
 
 void test_fifo_batch() {
     Gmm2ReadyFifo fifo;
@@ -183,6 +349,7 @@ void test_weight_order() {
 
 int main() {
     test_fifo_batch();
+    test_wsg_simt_replay();
     test_weight_order();
     test_fifo(0u);
     test_fifo(1393u);

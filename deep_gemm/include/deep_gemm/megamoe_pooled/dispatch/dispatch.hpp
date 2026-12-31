@@ -2450,6 +2450,16 @@ struct DeviceIO {
     }
 
     __aicore__ void publish_x_ready(uint32_t s, uint32_t g) {
+        if (unified_wsg_eligible(run)) {
+            // The final helper may differ from the PlanReady producer. Read the
+            // immutable descriptor only after the handoff and all payload DMAs.
+            const auto* desc = block_desc_ptr(run.workspace_base + run.regions.block_desc.offset, s);
+            const uint64_t ready = wsg_pack_input(g, DeviceMemOps::load32(&desc->expert),
+                                                  DeviceMemOps::load32(&desc->first),
+                                                  DeviceMemOps::load32(&desc->valid));
+            DeviceMemOps::barrier_ddr();
+            DeviceMemOps::store64(wsg_input_ptr(run.workspace_base, run.regions.g_private, s), ready);
+        }
         release_signal_after_pipe_s(signal_ptr(run.workspace_base, run.regions.x_ready, s), g);
     }
 

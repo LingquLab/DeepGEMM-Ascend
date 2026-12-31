@@ -21,6 +21,19 @@ class Full5LauncherTest(unittest.TestCase):
                 self.assertEqual(int(argv[argv.index("--w-pace-flags") + 1]), flags | 8192)
         self.assertEqual(launcher.parse_args([]).w_pace_flags, 0)
 
+    def test_wsg_mte2(self):
+        args = launcher.parse_args(["--wsg-unified", "1", "--wsg-mte2", "1"])
+        for proc in launcher.launch_plan(args)["processes"]:
+            argv = proc["argv"]
+            self.assertEqual(int(argv[argv.index("--w-pace-flags") + 1]), 1 << 18)
+
+    def test_task_mirror(self):
+        args = launcher.parse_args(["--task-mirror", "1", "--gmm2-fifo", "1", "--w-pace-flags", "288"])
+        for proc in launcher.launch_plan(args)["processes"]:
+            argv = proc["argv"]
+            self.assertEqual(int(argv[argv.index("--w-pace-flags") + 1]), 288 | 8192 | 16384)
+        self.assertEqual(launcher.parse_args(["--task-mirror", "0"]).w_pace_flags, 0)
+
     def test_wsg_and_ready_ring_ep8(self):
         args = launcher.parse_args(["--wsg-unified", "1", "--combine-ready-ring", "1",
                                     "--w-pace-flags", "1393", "--s-pace-cyc", "120"])
@@ -47,6 +60,15 @@ class Full5LauncherTest(unittest.TestCase):
             ["--w-pace-flags", "32768", "--gmm-opt", "8"],
             ["--w-pace-flags", "32", "--gmm-opt", "0"],
             ["--gmm2-fifo", "1", "--gmm-opt", "0"],
+            ["--wsg-mte2", "1"],
+            ["--wsg-unified", "1", "--task-mirror", "1"],
+            ["--wsg-unified", "1", "--block-slots", "3"],
+            ["--wsg-unified", "1", "--act-ring-slots", "8", "--gmm-opt", "0"],
+            ["--w-pace-flags", "65536"],
+            ["--w-pace-flags", "131072"],
+            ["--task-mirror", "1", "--gmm-opt", "0"],
+            ["--task-mirror", "1", "--w-pace-flags", "4096"],
+            ["--w-pace-flags", "16384", "--ns", "1"],
             ["--w-pace-flags", "8192", "--block-slots", "3"],
             ["--gmm2-fifo", "1", "--act-ring-slots", "3", "--shared", "0", "--gmm-opt", "134217728"],
             ["--w-pace-cyc", "-1"],

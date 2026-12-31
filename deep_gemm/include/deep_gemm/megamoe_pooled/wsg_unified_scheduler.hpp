@@ -1,12 +1,14 @@
 #pragma once
 
 // Copyright (c) 2026, DeepGEMM Ascend contributors.
-// The last S AIV dispatches W, S and G. Its scalar loop owns the queues,
-// and a 32-lane SIMT poll reports changed worker sequences in two masks.
+// A single AIV admits blocks. Two warp-wide phases own completion and publication.
 // Worker rings and completion counters occupy existing g_private lines.
 // See kUnified*Line below and the GmmPoolHeader layout assertions.
 
 #include <cstdint>
+#ifndef __CCE__
+#include <new>
+#endif
 
 #include <deep_gemm/megamoe_pooled/common.hpp>
 
@@ -132,23 +134,18 @@ inline constexpr uint32_t kUnifiedShutdownLine = 0u;
 inline constexpr uint32_t kUnifiedWorkerErrFlagLine = 3u;
 inline constexpr uint32_t kUnifiedAbortedWorkersLine = 4u;
 inline constexpr uint32_t kUnifiedTailDrainLine = 6u;
-inline constexpr uint32_t kUnifiedGDoneLine = 72u;   // 32 lines: 72..103 (after g_done_bitmap at line 7)
 inline constexpr uint32_t kUnifiedGRingLine = 104u;  // 32 lines: 104..135
 inline constexpr uint32_t kUnifiedWRingLine = 136u;  // 16 lines: 136..151
 inline constexpr uint32_t kUnifiedSRingLine = 152u;  // 16 lines: 152..167
-inline constexpr uint32_t kUnifiedWDoneLine = 168u;  // 16 lines: 168..183
-inline constexpr uint32_t kUnifiedSDoneLine = 184u;  // 16 lines: 184..199
+inline constexpr uint32_t kUnifiedTaskEndLine = kUnifiedSRingLine + kUnifiedMaxS;
 
 inline constexpr uint32_t kUnifiedRingCap = 8u;
 inline constexpr uint32_t kUnifiedRingMask = kUnifiedRingCap - 1u;
 inline constexpr uint32_t kUnifiedJobCap = 64u;
-inline constexpr uint32_t kUnifiedJobMask = kUnifiedJobCap - 1u;
 inline constexpr uint32_t kUnifiedSQCap = 256u;
 inline constexpr uint32_t kUnifiedSQMask = kUnifiedSQCap - 1u;
-inline constexpr uint32_t kUnifiedGDepth = 3u;
+inline constexpr uint32_t kUnifiedGDepth = kBlockM == 128u ? 5u : 3u;
 inline constexpr uint32_t kUnifiedSDepth = 2u;
-
-inline constexpr uint32_t kUnifiedGmmLayerShutdown = 3u;
 
 __aicore__ inline __gm__ uint32_t* unified_line_u32(
     uint64_t ws_base, const RegionEntry& g_priv, uint32_t line_idx
@@ -163,6 +160,166 @@ __aicore__ inline __gm__ uint64_t* unified_line_u64(
     return reinterpret_cast<__gm__ uint64_t*>(
         static_cast<uintptr_t>(ws_base + g_priv.offset + static_cast<uint64_t>(line_idx) * kSignalStrideBytes));
 }
+
+// The single producer keeps a worker-major [32 G + 16 W + 16 S][8] image.
+// Align the absolute address inside the existing 8 KiB of task lines. No
+// change to done_seq, Combine's ReadyRing, workspace size or epoch reset.
+// Opt-in hardware assumption: each aligned 512 B sector of a full 4 KiB
+// MTE3 store is coherent for concurrent readers of its 64-bit task words.
+inline constexpr uint32_t kTaskMirrorAlign = 512u;
+inline constexpr uint32_t kTaskMirrorWords = (kUnifiedMaxG + kUnifiedMaxW + kUnifiedMaxS) * kUnifiedRingCap;
+inline constexpr uint32_t kTaskMirrorBytes = kTaskMirrorWords * sizeof(uint64_t);
+static_assert(kTaskMirrorBytes == 4096u);
+// One allocation at the dispatcher entry. Multiple template-local arrays
+// would all count against the fused kernel's static UB limit.
+inline constexpr uint32_t kTaskPollBytes = 576u;
+static_assert(kWsgInputOffset + 8u * kUnifiedMaxBlocks <= kUnifiedGRingLine * kSignalStrideBytes);
+static_assert(kUnifiedTaskEndLine <= kCombineReadyRingLine);
+static_assert(kUnifiedRingCap * sizeof(uint64_t) <= kSignalStrideBytes);
+static_assert(kWsgSBase + kUnifiedMaxS == 64u && kWsgWBase + kUnifiedMaxW == kWsgSBase);
+static_assert(kUnifiedGDepth < kUnifiedRingCap && kUnifiedSDepth < kUnifiedRingCap);
+
+namespace wsg {
+// One entry covers an interval of tiles in a domain. The scalar producer
+// advances block cursors. Only the lane owning a worker can mutate its tail.
+struct Range {
+    uint64_t word;  // block template, n_tile and queue epoch are zero
+    uint32_t start;
+    uint32_t end;
+};
+
+struct alignas(64) State {
+    uint32_t tail[64], seen[64];
+    uint32_t map[64][kUnifiedRingCap];  // G/S: slice payload, W: chain
+    uint32_t await_gen[kUnifiedMaxBlocks];
+    uint64_t input[kUnifiedMaxBlocks];
+    uint32_t discovered[4];
+    uint32_t expected[3][kUnifiedMaxBlocks];
+    uint32_t done[3][kUnifiedMaxBlocks];
+    uint32_t completed[3][4];
+    uint32_t split[kUnifiedMaxBlocks];
+    uint32_t depth_mask[kUnifiedGDepth], s_mask[kUnifiedSDepth];
+    uint32_t g_domain[2], s_domain[2];
+    uint32_t g_space[2], s_space[2];
+    Range ranges[2][kUnifiedJobCap];
+    uint32_t g_count[2];
+    uint32_t s_queue[2][kUnifiedSQCap];
+    uint32_t s_head[2], s_tail[2], s_count[2];
+
+    // One outstanding partition per weight chain. Alternate between its
+    // workers so that the remaining chains advance without a global barrier.
+    uint32_t chains, weights;
+    uint32_t owner[8][2], step[8], busy[8];
+    uint32_t w_retired[32], w_changed, w_allow;
+    uint32_t w_id[32], w_n[2], w_k[2];
+    uint32_t error;
+    alignas(32) uint32_t snapshot[kWsgDoneBytes / sizeof(uint32_t)];
+};
+
+#ifdef __CCE__
+using StatePtr = __ubuf__ State*;
+#else
+using StatePtr = State*;
+#endif
+}  // namespace wsg
+
+// The separate non-unified one-word scheduler can use this same allocation.
+inline constexpr uint32_t kTaskScratchBytes = sizeof(wsg::State);
+static_assert(kTaskScratchBytes >= kTaskMirrorBytes + kTaskPollBytes);
+
+#ifdef __CCE__
+using TaskScratchPtr = __ubuf__ uint8_t*;
+#else
+using TaskScratchPtr = uint8_t*;
+#endif
+
+static_assert(kUnifiedWRingLine == kUnifiedGRingLine + kUnifiedMaxG);
+static_assert(kUnifiedSRingLine == kUnifiedWRingLine + kUnifiedMaxW);
+static_assert(kTaskMirrorBytes + kTaskMirrorAlign - 1u <=
+              (kUnifiedTaskEndLine - kUnifiedGRingLine) * kSignalStrideBytes);
+
+__aicore__ inline __gm__ uint64_t* task_ring_ptr(
+    uint64_t ws_base, const RegionEntry& g_priv, uint32_t line, uint32_t flags
+) {
+    if ((flags & kWsgPaceFlagUnifiedSched) || !(flags & kWsgPaceFlagTaskMirror))
+        return unified_line_u64(ws_base, g_priv, line);
+    const uint64_t start = ws_base + g_priv.offset + kUnifiedGRingLine * kSignalStrideBytes;
+    const uint64_t base = (start + kTaskMirrorAlign - 1u) & ~uint64_t{kTaskMirrorAlign - 1u};
+    return reinterpret_cast<__gm__ uint64_t*>(static_cast<uintptr_t>(base)) +
+           (line - kUnifiedGRingLine) * kUnifiedRingCap;
+}
+
+#ifdef __CCE__
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_zero_task_mirror(__ubuf__ uint64_t* words) {
+    for (uint32_t i = static_cast<uint32_t>(threadIdx.x); i < kTaskMirrorWords; i += 32u) words[i] = 0u;
+}
+#endif
+
+template <typename MemOps, bool Mirror>
+struct TaskRingPublisher {
+    __gm__ uint64_t* base;
+#ifdef __CCE__
+    __ubuf__ uint64_t* image;
+#else
+    uint64_t* image;
+#endif
+    bool dirty = false;
+    bool pending = false;
+
+    __aicore__ inline void init() {
+        if constexpr (Mirror) {
+#ifdef __CCE__
+            asc_vf_call<vf_zero_task_mirror>(cce::dim3(32u), image);
+            asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID5);
+            asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID5);
+            asc_sync_data_barrier(DSB_UB);
+#else
+            for (uint32_t i = 0u; i < kTaskMirrorWords; ++i) image[i] = 0u;
+#endif
+        }
+    }
+
+    // The previous transfer may overlap upstream polling and retirements.
+    // Drain it before touching the single image again, or leaving the dispatcher.
+    __aicore__ inline void wait() {
+#ifdef __CCE__
+        if constexpr (Mirror) {
+            if (pending) {
+                asc_sync_wait(PIPE_MTE3, PIPE_S, EVENT_ID5);
+                pending = false;
+            }
+        }
+#endif
+    }
+
+    __aicore__ inline void store(uint32_t line, uint32_t slot, uint64_t word) {
+        const uint32_t worker = line - kUnifiedGRingLine;
+        if constexpr (Mirror) {
+            image[worker * kUnifiedRingCap + slot] = word;
+            dirty = true;
+        } else {
+            MemOps::store64(base + worker * (kSignalStrideBytes / sizeof(uint64_t)) + slot, word);
+        }
+    }
+
+    __aicore__ inline void flush() {
+        if constexpr (Mirror) {
+            if (!dirty) return;
+#ifdef __CCE__
+            asc_sync_data_barrier(DSB_UB);
+            asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID5);
+            asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID5);
+            asc_copy_ub2gm(base, image, 1u, kTaskMirrorBytes, 0u, 0u);
+            asc_sync_notify(PIPE_MTE3, PIPE_S, EVENT_ID5);
+            pending = true;
+#else
+            // CPU workers use acquire loads on individual task words.
+            for (uint32_t i = 0u; i < kTaskMirrorWords; ++i) MemOps::store64(base + i, image[i]);
+#endif
+            dirty = false;
+        }
+    }
+};
 
 // Division-free 8-bit non-zero ring epoch in [1..255] matching spsc_1w_epoch8(seq).
 __aicore__ inline uint32_t unified_epoch8(uint32_t seq) {
@@ -197,11 +354,6 @@ __aicore__ inline uint64_t unified_pack_g_u64(
            (ep8 << 56u);
 }
 
-__aicore__ inline uint64_t unified_pack_g_shutdown_u64(uint32_t seq) {
-    return (static_cast<uint64_t>(kUnifiedGmmLayerShutdown) << 50u) |
-           (static_cast<uint64_t>(unified_epoch8(seq)) << 56u);
-}
-
 struct UnifiedWTask {
     uint32_t layer;
     uint32_t expert;
@@ -210,63 +362,17 @@ struct UnifiedWTask {
     uint32_t n_end;
     uint32_t k32_begin;
     uint32_t k32_end;
-    uint32_t strip_begin;
-    uint32_t strip_end;
-    bool flat_strips;
     bool shutdown;
 };
-
-__aicore__ inline uint64_t unified_pack_w_u64(
-    uint32_t layer, uint32_t expert, uint32_t slot,
-    uint32_t n_begin, uint32_t n_end, uint32_t k32_begin, uint32_t k32_end, uint32_t seq
-) {
-    return (static_cast<uint64_t>(layer & 1u)) |
-           (static_cast<uint64_t>(expert & 0x3fu) << 1u) |
-           (static_cast<uint64_t>(slot & 0x3fu) << 7u) |
-           (static_cast<uint64_t>(n_begin & 0x1fu) << 13u) |
-           (static_cast<uint64_t>(n_end & 0x1fu) << 18u) |
-           (static_cast<uint64_t>(k32_begin & 0x1ffu) << 23u) |
-           (static_cast<uint64_t>(k32_end & 0x1ffu) << 32u) |
-           (static_cast<uint64_t>(unified_epoch8(seq)) << 56u);
-}
-
-__aicore__ inline uint64_t unified_pack_w_flat_u64(
-    uint32_t layer, uint32_t expert, uint32_t slot,
-    uint32_t strip_begin, uint32_t strip_end, uint32_t seq
-) {
-    return (static_cast<uint64_t>(layer & 1u)) |
-           (static_cast<uint64_t>(expert & 0x3fu) << 1u) |
-           (static_cast<uint64_t>(slot & 0x3fu) << 7u) |
-           (static_cast<uint64_t>(strip_begin & 0x1fffu) << 13u) |
-           (static_cast<uint64_t>(strip_end & 0x1fffu) << 26u) |
-           (1ull << 42u) |
-           (static_cast<uint64_t>(unified_epoch8(seq)) << 56u);
-}
-
-__aicore__ inline uint64_t unified_pack_w_shutdown_u64(uint32_t seq) {
-    return (1ull << 41u) | (static_cast<uint64_t>(unified_epoch8(seq)) << 56u);
-}
 
 __aicore__ inline void unified_unpack_w_u64(uint64_t w, UnifiedWTask& out) {
     out.layer = static_cast<uint32_t>(w & 1u);
     out.expert = static_cast<uint32_t>((w >> 1u) & 0x3fu);
     out.slot = static_cast<uint32_t>((w >> 7u) & 0x3fu);
-    out.flat_strips = ((w >> 42u) & 1ull) != 0ull;
-    if (out.flat_strips) {
-        out.strip_begin = static_cast<uint32_t>((w >> 13u) & 0x1fffu);
-        out.strip_end = static_cast<uint32_t>((w >> 26u) & 0x1fffu);
-        out.n_begin = 0u;
-        out.n_end = 0u;
-        out.k32_begin = 0u;
-        out.k32_end = 0u;
-    } else {
-        out.n_begin = static_cast<uint32_t>((w >> 13u) & 0x1fu);
-        out.n_end = static_cast<uint32_t>((w >> 18u) & 0x1fu);
-        out.k32_begin = static_cast<uint32_t>((w >> 23u) & 0x1ffu);
-        out.k32_end = static_cast<uint32_t>((w >> 32u) & 0x1ffu);
-        out.strip_begin = 0u;
-        out.strip_end = 0u;
-    }
+    out.n_begin = static_cast<uint32_t>((w >> 13u) & 0x1fu);
+    out.n_end = static_cast<uint32_t>((w >> 18u) & 0x1fu);
+    out.k32_begin = static_cast<uint32_t>((w >> 23u) & 0x1ffu);
+    out.k32_end = static_cast<uint32_t>((w >> 32u) & 0x1ffu);
     out.shutdown = ((w >> 41u) & 1ull) != 0ull;
 }
 
@@ -289,14 +395,6 @@ __aicore__ inline uint32_t unified_pack_s_payload32(
            ((kind & 1u) << 31u);
 }
 
-__aicore__ inline uint64_t unified_pack_s_u64(uint32_t payload32, uint32_t seq) {
-    return static_cast<uint64_t>(payload32) | (static_cast<uint64_t>(unified_epoch8(seq)) << 56u);
-}
-
-__aicore__ inline uint64_t unified_pack_s_shutdown_u64(uint32_t seq) {
-    return (1ull << 32u) | (static_cast<uint64_t>(unified_epoch8(seq)) << 56u);
-}
-
 __aicore__ inline void unified_unpack_s_u64(uint64_t w, UnifiedSTask& out) {
     out.slot = static_cast<uint32_t>(w & 0x1ffu);
     out.gen = static_cast<uint32_t>((w >> 9u) & 0x7fu);
@@ -306,112 +404,9 @@ __aicore__ inline void unified_unpack_s_u64(uint64_t w, UnifiedSTask& out) {
     out.shutdown = ((w >> 32u) & 1ull) != 0ull;
 }
 
-// Tiny 320-byte UB mailbox owned by vf_wsg_simt_poll (ZERO PIPE_S -> UB writes in hot loop!).
-struct alignas(64) UnifiedSimtPollUb {
-    uint32_t prev_g[32];   // 128 B: owned & updated exclusively by SIMT VF
-    uint32_t prev_ws[32];  // 128 B: [0..15]=W, [16..30]=S
-    uint32_t g_chg;        // Changed G lanes bitmask
-    uint32_t ws_chg;       // Changed W[0..15] / S[16..30] lanes bitmask
-    uint32_t pad[14];
-};
-static_assert(sizeof(UnifiedSimtPollUb) == 320u);
-
 namespace detail {
-
-#ifdef __CCE__
-
-// 1-shot 32-lane parallel UB zeroing (runs ONCE at epoch start).
-__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_wsg_simt_poll_init(
-    __ubuf__ UnifiedSimtPollUb* ub
-) {
-    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
-    ub->prev_g[lane] = 0u;
-    ub->prev_ws[lane] = 0u;
-    if (lane == 0u) {
-        ub->g_chg = 0u;
-        ub->ws_chg = 0u;
-    }
-}
-
-// Ultra-compact (< 500 B) 32-lane SIMT change-detector VF:
-//   - All parameters arrive in scalar registers (ZERO PIPE_S -> UB writes!)
-//   - prev_g / prev_ws stay in SIMT registers across internal spin iterations
-//   - Issues ONLY 2 parallel asc_ldcg waves across active lanes (skipping idle lanes)
-//   - Returns immediately via 1-cycle asc_ballot the instant ANY of the 64 workers completes!
-__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_wsg_simt_poll(
-    uint64_t g_priv,
-    uint32_t active_g_mask,
-    uint32_t active_ws_mask,
-    uint32_t max_spins,
-    __ubuf__ UnifiedSimtPollUb* ub
-) {
-    const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
-    const bool do_g = ((active_g_mask >> lane) & 1u) != 0u;
-    const bool do_ws = ((active_ws_mask >> lane) & 1u) != 0u;
-    auto* const gd = reinterpret_cast<__gm__ uint32_t*>(
-        static_cast<uintptr_t>(g_priv + static_cast<uint64_t>(kUnifiedGDoneLine + lane) * kSignalStrideBytes));
-    auto* const wsd = reinterpret_cast<__gm__ uint32_t*>(
-        static_cast<uintptr_t>(g_priv + static_cast<uint64_t>(kUnifiedWDoneLine + lane) * kSignalStrideBytes));
-
-    const uint32_t pg = do_g ? ub->prev_g[lane] : 0u;
-    const uint32_t pws = do_ws ? ub->prev_ws[lane] : 0u;
-
-    uint32_t g_chg = 0u;
-    uint32_t ws_chg = 0u;
-    for (uint32_t sp = 0u; sp < max_spins; ++sp) {
-        uint32_t gc = pg;
-        bool g_ok = false;
-        if (do_g) {
-            gc = asc_ldcg(gd);
-            g_ok = (gc > pg);
-        }
-        g_chg = asc_ballot(g_ok);
-
-        uint32_t wsc = pws;
-        bool ws_ok = false;
-        if (do_ws) {
-            wsc = asc_ldcg(wsd);
-            ws_ok = (wsc > pws);
-        }
-        ws_chg = asc_ballot(ws_ok);
-
-        if ((g_chg | ws_chg) != 0u) {
-            if (g_ok) ub->prev_g[lane] = gc;
-            if (ws_ok) ub->prev_ws[lane] = wsc;
-            break;
-        }
-    }
-    if (lane == 0u) {
-        ub->g_chg = g_chg;
-        ub->ws_chg = ws_chg;
-    }
-}
-
-#endif  // __CCE__
-
-struct UnifiedGJob {
-    uint32_t slot;
-    uint32_t gen;
-    uint32_t b;
-    uint32_t expert;
-    uint32_t first;
-    uint32_t valid;
-    uint8_t layer;
-    uint8_t kind;
-    uint8_t flags;
-    uint8_t active;
-    uint16_t num_tiles;
-    uint16_t split_n;
-    uint16_t next_d0;
-    uint16_t next_d1;
-    uint16_t done_tiles;
-};
-
 __aicore__ inline void u3_mset(uint64_t m[2], uint32_t s) { m[s >> 6u] |= (1ull << (s & 63u)); }
 __aicore__ inline void u3_mclr(uint64_t m[2], uint32_t s) { m[s >> 6u] &= ~(1ull << (s & 63u)); }
-__aicore__ inline uint32_t u3_mpop(const uint64_t m[2]) {
-    return static_cast<uint32_t>(__builtin_popcountll(m[0]) + __builtin_popcountll(m[1]));
-}
 __aicore__ inline uint32_t u3_mfirst(const uint64_t m[2]) {
     if (m[0] != 0ull) return static_cast<uint32_t>(__builtin_ctzll(m[0]));
     if (m[1] != 0ull) return 64u + static_cast<uint32_t>(__builtin_ctzll(m[1]));
@@ -420,1492 +415,701 @@ __aicore__ inline uint32_t u3_mfirst(const uint64_t m[2]) {
 
 }  // namespace detail
 
-template <typename MemOps>
-__attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
-    const RunConfig& cfg, uint32_t ns_work
-) {
+namespace wsg {
+
 #ifdef __CCE__
-    if ASCEND_IS_AIC {
+#define DG_WSG_LANE __simt_callee__ __aicore__ inline
+#else
+#define DG_WSG_LANE inline
+#endif
+
+template <typename Ptr>
+DG_WSG_LANE uint32_t add_local(Ptr dst, uint32_t increment) {
+#ifdef __CCE__
+    return asc_atomic_add(dst, increment);
+#else
+    uint32_t prev = *dst;
+    *dst += increment;
+    return prev;
+#endif
+}
+
+// Each (stage, slot, tile) is issued exactly once. Adding disjoint bit
+// values gives the union. Only the last contributor reports the block.
+DG_WSG_LANE void retire_task(StatePtr st, uint32_t w, uint32_t task) {
+    if (w >= kWsgWBase && w < kWsgSBase) {
+        const uint32_t chain = task;
+        const uint32_t t = st->step[chain]++;
+        st->busy[chain] = 0u;
+        if (add_local(st->w_retired + t, 1u) + 1u == st->chains)
+            add_local(&st->w_changed, 1u << t);
         return;
     }
-#endif
-    const uint64_t ws_base = cfg.workspace_base;
-    const uint64_t g_priv = ws_base + cfg.regions.g_private.offset;
-    const uint64_t base_plan_ready = ws_base + cfg.regions.plan_ready.offset;
-    const uint64_t base_x_ready = ws_base + cfg.regions.x_ready.offset;
-    const uint64_t base_block_desc = ws_base + cfg.regions.block_desc.offset;
-    const uint64_t base_ec = ws_base + cfg.regions.expert_block_count.offset;
-    const uint64_t base_d_end = ws_base + cfg.regions.d_end.offset;
-    const uint64_t base_nblocks = ws_base + cfg.regions.nblocks.offset;
-    const uint64_t base_w1_ready = ws_base + cfg.regions.w1_ready.offset;
-    const uint64_t base_w2_ready = ws_base + cfg.regions.w2_ready.offset;
-    const uint64_t base_w1_free = ws_base + cfg.regions.w1_free.offset;
-    const uint64_t base_w2_free = ws_base + cfg.regions.w2_free.offset;
-    GmmCompletionPublisher<MemOps> completion(cfg);
-    const uint64_t base_w_end = ws_base + cfg.regions.w_end.offset;
-    const uint64_t base_s_end = ws_base + cfg.regions.s_end.offset;
-    const uint64_t base_g_end = ws_base + cfg.regions.g_end.offset;
-    const uint64_t base_local_stop = ws_base + cfg.regions.local_stop.offset;
+    const uint32_t slot = task & 0x1ffu;
+    const uint32_t tile = (task >> 25u) & 63u;
+    const uint32_t phase = w >= kWsgSBase ? 1u : ((task >> 31u) * 2u);
+    const uint32_t bit = 1u << tile;
+    const uint32_t before = add_local(&st->done[phase][slot], bit);
+    if ((before | bit) == st->expected[phase][slot])
+        add_local(&st->completed[phase][slot >> 5u], 1u << (slot & 31u));
+}
 
-    auto sig_ptr = [](uint64_t base, uint32_t idx) __aicore__ -> __gm__ uint32_t* {
-        return reinterpret_cast<__gm__ uint32_t*>(
-            static_cast<uintptr_t>(base + static_cast<uint64_t>(idx) * kSignalStrideBytes));
-    };
-    auto bdesc_u64 = [base_block_desc](uint32_t s) __aicore__ -> const __gm__ uint64_t* {
-        return reinterpret_cast<const __gm__ uint64_t*>(
-            static_cast<uintptr_t>(base_block_desc + static_cast<uint64_t>(s) * kBlockDescStrideBytes));
-    };
-    auto ec_ptr = [base_ec](uint32_t e) __aicore__ -> __gm__ ExpertBlockCountSlot* {
-        return reinterpret_cast<__gm__ ExpertBlockCountSlot*>(
-            static_cast<uintptr_t>(base_ec + static_cast<uint64_t>(e) * kExpertCountStrideBytes));
-    };
-    auto g_ring_ptr = [g_priv](uint32_t w) __aicore__ -> __gm__ uint64_t* {
-        return reinterpret_cast<__gm__ uint64_t*>(
-            static_cast<uintptr_t>(g_priv + static_cast<uint64_t>(kUnifiedGRingLine + w) * kSignalStrideBytes));
-    };
-    auto w_ring_ptr = [g_priv](uint32_t w) __aicore__ -> __gm__ uint64_t* {
-        return reinterpret_cast<__gm__ uint64_t*>(
-            static_cast<uintptr_t>(g_priv + static_cast<uint64_t>(kUnifiedWRingLine + w) * kSignalStrideBytes));
-    };
-    auto s_ring_ptr = [g_priv](uint32_t s) __aicore__ -> __gm__ uint64_t* {
-        return reinterpret_cast<__gm__ uint64_t*>(
-            static_cast<uintptr_t>(g_priv + static_cast<uint64_t>(kUnifiedSRingLine + s) * kSignalStrideBytes));
-    };
-
-    const uint32_t ep = cfg.epoch;
-    const uint32_t B = cfg.shape.num_block_slots;
-    const uint32_t L = cfg.shape.local_experts();
-    const uint32_t H = cfg.shape.hidden;
-    const uint32_t I = cfg.shape.intermediate_hidden;
-    const uint32_t A_routed = cfg.shape.a_routed();
-    const uint32_t A_shared = cfg.shape.a_shared();
-    const uint32_t O = cfg.shape.num_z_slices();
-    const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
-    const uint32_t nw = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)];
-    const uint32_t w_ring = wpool_ring_slots(cfg.reserved);
-
-    // Unified W mode:
-    //   - w_flat_dom (w_pace_flags bit 4 or w_pace_period_cyc != 0): ALL 16 W AIVs active in
-    //     parallel on Die-local 1D flat (N * K32) contiguous strips in W1[e]->W2[e] order,
-    //     combining full K160 chunk efficiency + 14 GB/s BIU-safe pacing + ~17 us fastE0 W1[0]!
-    //   - Fallback (rot8 / legacy): 8 balanced chains across K32 with w_gran = 32 (1 hop/expert).
-    const bool w_flat_dom = ((cfg.w_pace_flags & 16u) != 0u) || (cfg.w_pace_period_cyc != 0u);
-    const bool fast_sched = ((cfg.w_pace_flags & 64u) != 0u);
-    const bool fixed_fifo = (cfg.w_pace_flags & kWsgPaceFlagGmm2Fifo) != 0u;
-    const bool tail_shared_g2 = ((cfg.w_pace_flags & 1024u) != 0u);
-    const uint32_t g_depth = fast_sched ? 4u : kUnifiedGDepth;
-    const uint32_t act_ring_slots = cfg.act_ring_slots;
-    const uint32_t early_sh_cnt = compute_early_shared_blocks(
-        cfg.shape.num_shared_experts, cfg.shape.num_tokens, cfg.shape.num_block_slots);
-    const bool rot_en = (cfg.flags & (1u << 16u)) != 0u;
-    const uint32_t raw_gran = (cfg.flags >> 17u) & 0xfu;
-    const uint32_t w_gran = (rot_en && raw_gran >= 3u) ? raw_gran : 32u;
-    const uint32_t active_per_dom = (!rot_en || ((cfg.flags & (1u << 21u)) != 0u)) ? 4u : 2u;
-    const bool w_alt_single = (w_flat_dom && ((cfg.w_pace_flags & 512u) == 0u)) || ((cfg.reserved & 16u) != 0u);
-    const bool w_dyn_ring = w_flat_dom && (w_ring != 0u) && ((cfg.w_pace_flags & 512u) == 0u);
-    const bool parity_alt = (cfg.reserved & 524288u) != 0u;
-    const bool enable_safe_w_drop = (cfg.reserved & 67108864u) != 0u;
-    const bool want_w_half_n = (cfg.reserved & 131072u) != 0u;
-    const bool defer_shared_gmm2_tail =
-        ((cfg.flags & kFlagGmmDirectSharedAtomicY) != 0u) &&
-        cfg.shape.num_shared_experts == 1u &&
-        !cfg.output_is_fp32 && !cfg.enable_rms_norm && cfg.output_y != 0u;
-    const bool early_pool_w_reduce =
-        defer_shared_gmm2_tail && ((cfg.flags & kFlagEarlyPoolWReduce) != 0u);
-
-    // --- Step 0 (t ~ 10-11 us): Ultra-Fast Cold-Start Wave 0 for all 32 AICs FIRST! ---
-    uint8_t g_dom[kUnifiedMaxG];
-    uint32_t dom_cnt_g[2] = {0u, 0u};
-    for (uint32_t phys = 0u; phys < kMaxAICores; ++phys) {
-        if (cfg.pool_map.aic_pool[phys] != static_cast<uint32_t>(PoolId::kG)) continue;
-        const uint32_t lid = cfg.pool_map.aic_local_id[phys];
-        if (lid >= ng || lid >= kUnifiedMaxG) continue;
-        const uint32_t d = phys / kNumAICoresPerDomain;
-        g_dom[lid] = static_cast<uint8_t>(d < 2u ? d : 0u);
-        ++dom_cnt_g[g_dom[lid]];
+#ifndef __CCE__
+inline void retire(StatePtr st, uint32_t w, uint32_t seq) {
+    const uint32_t task = st->map[w][(seq - 1u) & kUnifiedRingMask];
+    if (w < kWsgWBase && !(task >> 31u)) {
+        const uint32_t slot = task & 511u;
+        const uint32_t d = (task >> 25u) < st->split[slot] ? 0u : 1u;
+        const uint32_t shared = ((st->input[slot] >> 41u) & 31u) == kWsgShared;
+        st->s_queue[d][st->s_tail[d]++ & kUnifiedSQMask] = task | (shared << 31u);
     }
-    const bool dual_half_g = (dom_cnt_g[0] > 0u && dom_cnt_g[1] > 0u);
-    const bool strict_all = dual_half_g && ((cfg.reserved & 262144u) != 0u);
-    const bool strict_routed = dual_half_g && !strict_all && ((cfg.reserved & 1048576u) != 0u);
-    const bool soft_tail = (strict_all || strict_routed) && ((cfg.reserved & 2097152u) != 0u);
-
-    uint32_t blk_b[kUnifiedMaxBlocks];
-    uint32_t blk_first[kUnifiedMaxBlocks];
-    uint32_t blk_gen[kUnifiedMaxBlocks];
-    uint16_t blk_expert[kUnifiedMaxBlocks];
-    uint16_t blk_valid[kUnifiedMaxBlocks];
-    uint16_t blk_s_rem[kUnifiedMaxBlocks];
-    uint8_t blk_kind[kUnifiedMaxBlocks];
-    uint8_t blk_phase[kUnifiedMaxBlocks];
-
-    detail::UnifiedGJob jobs[kUnifiedJobCap];
-    uint32_t job_tail = 0u;
-    uint32_t cur_d0_q = 0u;
-    uint32_t cur_d1_q = 0u;
-
-    uint32_t g_tail[kUnifiedMaxG];
-    uint32_t g_done[kUnifiedMaxG];
-    uint16_t g_slot_job[kUnifiedMaxG][kUnifiedRingCap];
-    uint16_t g_slot_ntile[kUnifiedMaxG][kUnifiedRingCap];
-    uint8_t g_last_layer[kUnifiedMaxG];
-    uint16_t g_last_slot[kUnifiedMaxG];
-    for (uint32_t w = 0u; w < ng; ++w) {
-        g_tail[w] = 0u;
-        g_done[w] = 0u;
-        g_last_layer[w] = 0u;
-        g_last_slot[w] = 0xffffu;
-    }
-
-    uint32_t g_need_mask = (ng >= 32u) ? 0xffffffffu : ((1u << ng) - 1u);
-    uint32_t g_active_mask = 0u;
-    uint32_t g_shutdown_sent_mask = 0u;
-    uint32_t discovered = 0u;
-    uint32_t gmm1_staged_blocks = 0u;
-    Gmm2ReadyFifo fifo;
-    uint32_t inflight_g_jobs = 0u;
-    uint32_t unissued_d0 = 0u;
-    uint32_t unissued_d1 = 0u;
-    uint32_t next_b_slot = 0u;
-    uint32_t next_b_gen = 1u;
-    // Reserve a queue entry before accepting each G1 slice. A single
-    // budget covers either domain, even with all S workers on one die.
-    uint32_t s_reserved = 0u;
-    uint32_t s_rem_blocks = 0u;
-
-    uint64_t wait_x_mask[2] = {0ull, 0ull};
-    uint64_t sh_g1_mask[2] = {0ull, 0ull};
-    uint64_t sh_g2_mask[2] = {0ull, 0ull};
-    ActivationCredits credits;
-    credits.init(act_ring_slots);
-    uint64_t rt_g1_exp[kUnifiedMaxExperts][2];
-    uint64_t rt_g2_exp[kUnifiedMaxExperts][2];
-    uint32_t rt_g1_exp_mask = 0u;
-    uint32_t rt_g2_exp_mask = 0u;
-    for (uint32_t e = 0u; e < L; ++e) {
-        rt_g1_exp[e][0] = 0ull; rt_g1_exp[e][1] = 0ull;
-        rt_g2_exp[e][0] = 0ull; rt_g2_exp[e][1] = 0ull;
-    }
-
-    const bool stop_early = (MemOps::load32(sig_ptr(base_local_stop, 0u)) == ep);
-    // Immediate Wave-0 SharedGMM1 probe + 32-AIC push BEFORE any W/S/B/VF setup!
-    uint32_t w0_init_end = 0u;
-    if (!stop_early) {
-        const uint32_t max_w0 = (B < 4u) ? B : 4u;
-        uint32_t w0_n = 0u;
-        for (uint32_t s = 0u; s < max_w0; ++s) {
-            if (MemOps::load32(sig_ptr(base_plan_ready, s)) == 1u &&
-                MemOps::load32(sig_ptr(base_x_ready, s)) == 1u) {
-                ++w0_n;
-            } else {
-                break;
-            }
-        }
-        if (w0_n > 0u) {
-            MemOps::barrier_ddr();
-            w0_init_end = w0_n;
-            for (uint32_t s = 0u; s < w0_n; ++s) {
-                const __gm__ uint64_t* bd = bdesc_u64(s);
-                const uint64_t w0 = MemOps::load64(bd + 0u);
-                const uint64_t w1 = MemOps::load64(bd + 1u);
-                const uint64_t w2 = MemOps::load64(bd + 2u);
-                blk_gen[s] = 1u;
-                blk_b[s] = static_cast<uint32_t>(w0 >> 32u);
-                blk_kind[s] = static_cast<uint8_t>(static_cast<uint32_t>(w1));
-                blk_expert[s] = static_cast<uint16_t>(static_cast<uint32_t>(w1 >> 32u));
-                blk_first[s] = static_cast<uint32_t>(w2);
-                blk_valid[s] = static_cast<uint16_t>(static_cast<uint32_t>(w2 >> 32u));
-                if (blk_kind[s] == static_cast<uint8_t>(BlockKind::kShared)) {
-                    const uint32_t num_tiles = A_shared;
-                    const uint32_t split_n =
-                        dual_half_g ? half_domain_split_n(num_tiles, blk_b[s], parity_alt)
-                                    : (dom_cnt_g[0] > 0u ? num_tiles : 0u);
-                    auto& jb = jobs[job_tail];
-                    jb.slot = s; jb.gen = 1u; jb.b = blk_b[s]; jb.expert = kNone;
-                    jb.first = blk_first[s]; jb.valid = blk_valid[s];
-                    jb.layer = 1u; jb.kind = static_cast<uint8_t>(BlockKind::kShared);
-                    jb.flags = 0u; jb.active = 1u;
-                    jb.num_tiles = static_cast<uint16_t>(num_tiles);
-                    jb.split_n = static_cast<uint16_t>(split_n);
-                    jb.next_d0 = 0u; jb.next_d1 = static_cast<uint16_t>(split_n);
-                    jb.done_tiles = 0u;
-                    ++job_tail;
-                    ++inflight_g_jobs;
-                    unissued_d0 += split_n;
-                    unissued_d1 += (num_tiles - split_n);
-                    blk_phase[s] = 3u;
-                    ++gmm1_staged_blocks;
-                    if (ns_work > 0u) {
-                        blk_s_rem[s] = static_cast<uint16_t>(num_tiles);
-                        ++s_rem_blocks;
-                        s_reserved += num_tiles;
-                    } else {
-                        blk_s_rem[s] = 0u;
-                    }
-                } else {
-                    blk_phase[s] = 2u;
-                    const uint32_t e = blk_expert[s];
-                    detail::u3_mset(rt_g1_exp[e], s);
-                    rt_g1_exp_mask |= (1u << e);
-                }
-            }
-            discovered = w0_n;
-            next_b_slot = w0_n % B;
-            next_b_gen = 1u + (w0_n / B);
-
-            // Push 1 tile immediately to every AIC so all 32 AICs start at t ~ 10-11 us!
-            if (job_tail > 0u) {
-                const bool w0_can_steal = !strict_all;
-                for (uint32_t w = 0u; w < ng; ++w) {
-                    uint32_t dom = g_dom[w];
-                    uint32_t& cq = (dom == 0u) ? cur_d0_q : cur_d1_q;
-                    while (cq < job_tail) {
-                        const auto& jb = jobs[cq];
-                        if ((dom == 0u) ? (jb.next_d0 < jb.split_n) : (jb.next_d1 < jb.num_tiles)) break;
-                        ++cq;
-                    }
-                    uint32_t pick_q = cq;
-                    if (pick_q >= job_tail && w0_can_steal) {
-                        dom ^= 1u;
-                        uint32_t& oq = (dom == 0u) ? cur_d0_q : cur_d1_q;
-                        while (oq < job_tail) {
-                            const auto& jb = jobs[oq];
-                            if ((dom == 0u) ? (jb.next_d0 < jb.split_n) : (jb.next_d1 < jb.num_tiles)) break;
-                            ++oq;
-                        }
-                        pick_q = oq;
-                    }
-                    if (pick_q < job_tail) {
-                        auto& jb = jobs[pick_q];
-                        const uint32_t n_tile = (dom == 0u) ? jb.next_d0++ : jb.next_d1++;
-                        if (fixed_fifo) fifo.on_push(jb);
-                        if (dom == 0u && unissued_d0 > 0u) --unissued_d0;
-                        if (dom == 1u && unissued_d1 > 0u) --unissued_d1;
-                        const uint32_t tflags = (dom != g_dom[w]) ? 2u : 0u;
-                        g_tail[w] = 1u;
-                        g_slot_job[w][0] = static_cast<uint16_t>(pick_q);
-                        g_slot_ntile[w][0] = static_cast<uint16_t>(n_tile);
-                        g_last_layer[w] = 1u;
-                        g_last_slot[w] = static_cast<uint16_t>(jb.slot);
-                        g_active_mask |= (1u << w);
-                        MemOps::store64(&g_ring_ptr(w)[0],
-                                        unified_pack_g_u64(jb.slot, 1u, kNone, jb.first, jb.valid,
-                                                           n_tile, 1u, static_cast<uint32_t>(BlockKind::kShared),
-                                                           tflags, 1u));
-                    }
-                }
-            }
-        }
-    }
-
-#ifdef __CCE__
-    alignas(64) __ubuf__ uint8_t ub_poll_buf[sizeof(UnifiedSimtPollUb)];
-    auto* ub_poll = reinterpret_cast<__ubuf__ UnifiedSimtPollUb*>(ub_poll_buf);
-    asc_vf_call<detail::vf_wsg_simt_poll_init>(cce::dim3(32u), ub_poll);
+    retire_task(st, w, task);
+}
 #endif
 
-    // --- Step 1 (t ~ 12 us): Resolve W/S domains & IMMEDIATELY launch W1[0] while 32 AICs compute Wave-0! ---
-    uint32_t dom_cnt_s[2] = {0u, 0u};
-    uint32_t s_dom_mask[2] = {0u, 0u};
-    uint8_t dom_w[2][kUnifiedMaxW];
-    uint32_t dom_w_cnt[2] = {0u, 0u};
-    constexpr uint32_t kDom0AivLim = 2u * kNumAICoresPerDomain;
-    for (uint32_t phys = 0u; phys < kMaxAIVCores; ++phys) {
-        const uint32_t p = cfg.pool_map.aiv_pool[phys];
-        if (p == static_cast<uint32_t>(PoolId::kS)) {
-            const uint32_t lid = cfg.pool_map.aiv_local_id[phys];
-            if (lid < ns_work && lid < kUnifiedMaxS) {
-                const uint32_t d = (phys < kDom0AivLim) ? 0u : 1u;
-                s_dom_mask[d] |= (1u << lid);
-                ++dom_cnt_s[d];
-            }
-        } else if (p == static_cast<uint32_t>(PoolId::kW)) {
-            const uint32_t lid = cfg.pool_map.aiv_local_id[phys];
-            if (lid < nw && lid < kUnifiedMaxW) {
-                const uint32_t d = (phys < kDom0AivLim) ? 0u : 1u;
-                dom_w[d][dom_w_cnt[d]++] = static_cast<uint8_t>(lid);
-            }
-        }
-    }
-
-    uint8_t w_chain_len[kUnifiedMaxW] = {};
-    uint8_t w_chain_lid[kUnifiedMaxW][4];
-    uint32_t w_active_chains = 0u;
-    uint16_t w_flat_sb[2][2][kUnifiedMaxW];
-    uint16_t w_flat_se[2][2][kUnifiedMaxW];
-    uint16_t w_k32_begin[2][2][8];
-    uint16_t w_k32_end[2][2][8];
-
-    if (w_flat_dom && nw > 0u) {
-        // 1D flat (N * K32) Die-local strip mode: ALL nw W AIVs active concurrently!
-        const bool has_two_w_doms = want_w_half_n && (dom_w_cnt[0] > 0u && dom_w_cnt[1] > 0u);
-        uint8_t cid_dom[kUnifiedMaxW];
-        uint8_t cid_sub[kUnifiedMaxW];
-        uint32_t cid_dom_cnt[kUnifiedMaxW];
-        if (has_two_w_doms) {
-            uint32_t c = 0u;
-            for (uint32_t d = 0u; d < 2u; ++d) {
-                for (uint32_t i = 0u; i < dom_w_cnt[d] && c < kUnifiedMaxW; ++i, ++c) {
-                    w_chain_lid[c][0] = dom_w[d][i];
-                    w_chain_len[c] = 1u;
-                    cid_dom[c] = static_cast<uint8_t>(d);
-                    cid_sub[c] = static_cast<uint8_t>(i);
-                    cid_dom_cnt[c] = dom_w_cnt[d];
-                }
-            }
-            w_active_chains = c;
-        } else {
-            w_active_chains = nw;
-            for (uint32_t lid = 0u; lid < nw; ++lid) {
-                w_chain_lid[lid][0] = static_cast<uint8_t>(lid);
-                w_chain_len[lid] = 1u;
-                cid_dom[lid] = 0u;
-                cid_sub[lid] = static_cast<uint8_t>(lid);
-                cid_dom_cnt[lid] = nw;
-            }
-        }
-        for (uint32_t ly = 0u; ly < 2u; ++ly) {
-            const uint32_t num_k32 = ((ly == 0u) ? H : I) / kMxGroupSize;
-            const uint32_t nb = (ly == 0u) ? A_routed : O;
-            for (uint32_t ep_par = 0u; ep_par < 2u; ++ep_par) {
-                const uint32_t split = has_two_w_doms ? half_domain_split_n(nb, ep_par, parity_alt) : nb;
-                for (uint32_t cid = 0u; cid < w_active_chains; ++cid) {
-                    const uint32_t n0 = (has_two_w_doms && cid_dom[cid] == 1u) ? split : 0u;
-                    const uint32_t n1 = (has_two_w_doms && cid_dom[cid] == 0u) ? split : nb;
-                    const uint32_t tot = (n1 - n0) * num_k32;
-                    const uint32_t base = n0 * num_k32;
-                    const uint32_t sub = cid_sub[cid];
-                    const uint32_t dcnt = cid_dom_cnt[cid];
-                    if ((dcnt & (dcnt - 1u)) == 0u) {
-                        const uint32_t sh = static_cast<uint32_t>(__builtin_ctz(dcnt));
-                        w_flat_sb[ly][ep_par][cid] = static_cast<uint16_t>(base + ((tot * sub) >> sh));
-                        w_flat_se[ly][ep_par][cid] = static_cast<uint16_t>(base + ((tot * (sub + 1u)) >> sh));
-                    } else {
-                        w_flat_sb[ly][ep_par][cid] = static_cast<uint16_t>(base + (tot * sub) / dcnt);
-                        w_flat_se[ly][ep_par][cid] = static_cast<uint16_t>(base + (tot * (sub + 1u)) / dcnt);
-                    }
-                }
-            }
-        }
-    } else if (dom_w_cnt[0] > 0u && dom_w_cnt[1] > 0u) {
-        const uint32_t c0 = active_per_dom < dom_w_cnt[0] ? active_per_dom : dom_w_cnt[0];
-        const uint32_t c1 = active_per_dom < dom_w_cnt[1] ? active_per_dom : dom_w_cnt[1];
-        const uint32_t c_half = c0 < c1 ? c0 : c1;
-        w_active_chains = 2u * c_half;
-        for (uint32_t d = 0u; d < 2u; ++d) {
-            for (uint32_t i = 0u; i < dom_w_cnt[d]; ++i) {
-                const uint32_t cid = d * c_half + (i % c_half);
-                const uint32_t pos = w_chain_len[cid];
-                if (pos < 4u) {
-                    w_chain_lid[cid][pos] = dom_w[d][i];
-                    w_chain_len[cid] = static_cast<uint8_t>(pos + 1u);
-                }
-            }
-        }
-    } else if (nw > 0u) {
-        const uint32_t nc = (2u * active_per_dom < nw) ? (2u * active_per_dom) : nw;
-        w_active_chains = nc;
-        for (uint32_t lid = 0u; lid < nw; ++lid) {
-            const uint32_t cid = lid % nc;
-            const uint32_t pos = w_chain_len[cid];
-            if (pos < 4u) {
-                w_chain_lid[cid][pos] = static_cast<uint8_t>(lid);
-                w_chain_len[cid] = static_cast<uint8_t>(pos + 1u);
-            }
-        }
-    }
-
-    if (!w_flat_dom && w_active_chains > 0u) {
-        for (uint32_t ly = 0u; ly < 2u; ++ly) {
-            const uint32_t K = (ly == 0u) ? H : I;
-            const uint32_t total_k32 = K / kMxGroupSize;
-            const bool rev_even = ((total_k32 % w_active_chains) != 0u);
-            const uint32_t base_k = total_k32 / w_active_chains;
-            const uint32_t rem_k = total_k32 % w_active_chains;
-            for (uint32_t ep_par = 0u; ep_par < 2u; ++ep_par) {
-                for (uint32_t cid = 0u; cid < w_active_chains; ++cid) {
-                    const uint32_t sid = (rev_even && (ep_par == 0u)) ? (w_active_chains - 1u - cid) : cid;
-                    const uint32_t kb = sid * base_k + (sid < rem_k ? sid : rem_k);
-                    const uint32_t ke = kb + base_k + (sid < rem_k ? 1u : 0u);
-                    w_k32_begin[ly][ep_par][cid] = static_cast<uint16_t>(kb);
-                    w_k32_end[ly][ep_par][cid] = static_cast<uint16_t>(ke);
-                }
-            }
-        }
-    }
-
-    uint32_t w_tail[kUnifiedMaxW];
-    uint32_t w_done[kUnifiedMaxW];
-    uint8_t w_slot_task[kUnifiedMaxW][kUnifiedRingCap];
-    uint8_t w_slot_chain[kUnifiedMaxW][kUnifiedRingCap];
-    for (uint32_t w = 0u; w < nw; ++w) {
-        w_tail[w] = 0u;
-        w_done[w] = 0u;
-    }
-    uint8_t w_chain_pos[kUnifiedMaxW] = {};
-    uint8_t w_chain_task[kUnifiedMaxW] = {};
-    uint8_t w_chain_step[kUnifiedMaxW] = {};
-    uint8_t w_chain_inflight[kUnifiedMaxW] = {};
-    uint8_t w_chain_next_e[2][kUnifiedMaxW] = {};
-    uint32_t w_free_chains = (w_active_chains >= 32u) ? 0xffffffffu : ((1u << w_active_chains) - 1u);
-    uint32_t ws_active_mask = 0u;
-
-    const uint32_t w_depth = w_flat_dom ? 4u : 1u;
-    const uint32_t total_w_tasks = kWeightLayers * L;
-    // Immediately push W1[0] right after Wave-0 G push (t ~ 12 us)! Under w_flat_dom + fastE0,
-    // ALL 16 W AIVs expand W1[0] unthrottled (~17 us -> ready at t ~ 29 us, BEFORE Wave-0 ends!),
-    // and push_w_tasks() immediately pre-queues up to w_depth=4 tasks per W worker so W workers
-    // NEVER stop-and-wait on the dispatcher between experts!
-    if (!stop_early && total_w_tasks > 0u && w_active_chains > 0u) {
-        bool e0_known_empty = false;
-        if (MemOps::load32(&ec_ptr(0u)->ready_epoch) == ep) {
-            MemOps::barrier_ddr();
-            e0_known_empty = (MemOps::load32(&ec_ptr(0u)->count) == 0u);
-        }
-        if (!e0_known_empty) {
-            const uint32_t nb0 = A_routed;
-            const uint32_t steps0 = w_flat_dom ? 1u : ((nb0 + w_gran - 1u) / w_gran);
-            const uint32_t n_end0 = (w_gran < nb0) ? w_gran : nb0;
-            for (uint32_t cid = 0u; cid < w_active_chains; ++cid) {
-                const uint32_t wid = w_chain_lid[cid][0];
-                const uint32_t clen = w_chain_len[cid];
-                w_chain_pos[cid] = static_cast<uint8_t>((1u < clen) ? 1u : 0u);
-                if (1u < steps0) {
-                    w_chain_step[cid] = 1u;
-                } else {
-                    w_chain_step[cid] = 0u;
-                    w_chain_task[cid] = 1u;
-                    w_chain_next_e[0][cid] = 1u;
-                }
-                w_tail[wid] = 1u;
-                w_slot_task[wid][0] = 0u;
-                w_slot_chain[wid][0] = static_cast<uint8_t>(cid);
-                w_chain_inflight[cid] = 1u;
-                if (1u >= w_depth) w_free_chains &= ~(1u << cid);
-                ws_active_mask |= (1u << wid);
-                if (w_flat_dom) {
-                    MemOps::store64(&w_ring_ptr(wid)[0],
-                                    unified_pack_w_flat_u64(0u, 0u, 0u,
-                                                            w_flat_sb[0][0][cid], w_flat_se[0][0][cid], 1u));
-                } else {
-                    MemOps::store64(&w_ring_ptr(wid)[0],
-                                    unified_pack_w_u64(0u, 0u, 0u, 0u, n_end0,
-                                                       w_k32_begin[0][0][cid], w_k32_end[0][0][cid], 1u));
-                }
-            }
-        }
-    }
-
-    for (uint32_t s = w0_init_end; s < B; ++s) {
-        blk_gen[s] = 1u;
-        blk_phase[s] = 0u;
-    }
-
-    uint32_t ec_unk_mask = (L >= 32u) ? 0xffffffffu : ((1u << L) - 1u);
-    uint32_t exp_total_blks[kUnifiedMaxExperts];
-    uint32_t exp_w1_disp[kUnifiedMaxExperts];
-    uint32_t exp_w2_disp[kUnifiedMaxExperts];
-    uint32_t exp_w1_ret[kUnifiedMaxExperts];
-    uint32_t exp_w2_ret[kUnifiedMaxExperts];
-    static constexpr uint32_t kUnifiedMaxNTile = 16u;
-    static constexpr uint32_t kUnifiedNtExpCap = 8u;
-    uint8_t exp_nt_iss[2][kUnifiedNtExpCap][kUnifiedMaxNTile];
-    uint8_t exp_nt_ret[2][kUnifiedNtExpCap][kUnifiedMaxNTile];
-    const uint32_t max_nt = (A_routed > O ? A_routed : O);
-    const uint32_t nt_lim = (max_nt < kUnifiedMaxNTile) ? max_nt : kUnifiedMaxNTile;
-    for (uint32_t e = 0u; e < L; ++e) {
-        exp_total_blks[e] = 0u;
-        exp_w1_disp[e] = 0u;
-        exp_w2_disp[e] = 0u;
-        exp_w1_ret[e] = 0u;
-        exp_w2_ret[e] = 0u;
-        if (fast_sched && e < kUnifiedNtExpCap) {
-            for (uint32_t nt = 0u; nt < nt_lim; ++nt) {
-                exp_nt_iss[0][e][nt] = 0u;
-                exp_nt_iss[1][e][nt] = 0u;
-                exp_nt_ret[0][e][nt] = 0u;
-                exp_nt_ret[1][e][nt] = 0u;
-            }
-        }
-    }
-    uint32_t w1_ready_mask = 0u;
-    uint32_t w2_ready_mask = 0u;
-    uint32_t w1_free_mask = 0u;
-    uint32_t w2_free_mask = 0u;
-
-    uint8_t w_task_layer[32];
-    uint8_t w_task_expert[32];
-    uint8_t w_task_slot[32];
-    uint8_t w_task_nblocks[32];
-    uint8_t w_task_steps[32];
-    uint16_t w_task_rem[32];
-    for (uint32_t t = 0u; t < total_w_tasks; ++t) {
-        uint32_t ly = 0u, ex = 0u;
-        decode_weight_task(t, L, w_alt_single, fixed_fifo && !w_dyn_ring ? w_ring : 0u, ly, ex);
-        const uint32_t nb = (ly == 0u) ? A_routed : O;
-        const uint32_t steps = w_flat_dom ? 1u : ((nb + w_gran - 1u) / w_gran);
-        w_task_layer[t] = static_cast<uint8_t>(ly);
-        w_task_expert[t] = static_cast<uint8_t>(ex);
-        w_task_slot[t] = static_cast<uint8_t>((w_ring != 0u) ? (ex % w_ring) : ex);
-        w_task_nblocks[t] = static_cast<uint8_t>(nb);
-        w_task_steps[t] = static_cast<uint8_t>(steps);
-        w_task_rem[t] = static_cast<uint16_t>(w_active_chains * steps);
-    }
-
-    uint32_t s_q[2][kUnifiedSQCap];
-    uint32_t s_q_head[2] = {0u, 0u};
-    uint32_t s_q_tail[2] = {0u, 0u};
-
-    uint32_t s_tail[kUnifiedMaxS];
-    uint32_t s_done[kUnifiedMaxS];
-    uint16_t s_slot_blk[kUnifiedMaxS][kUnifiedRingCap];
-    for (uint32_t s = 0u; s < ns_work; ++s) {
-        s_tail[s] = 0u;
-        s_done[s] = 0u;
-    }
-
-    uint32_t s_need_mask = (ns_work >= 32u) ? 0xffffffffu : ((1u << ns_work) - 1u);
-    uint32_t s_idle_mask = s_need_mask;
-
-    uint32_t w_done_tasks = 0u;
-    bool w_end_pub = false;
-    bool w_shut_sent = false;
-    bool s_end_pub = false;
-    bool s_shut_sent = false;
-    uint32_t s_active_slices = 0u;
-    uint32_t d_end_seen = 0u;
-    uint32_t nblocks = 0u;
-    uint32_t completed_blocks = 0u;
-    bool gmm2_burst = false;
-    bool tail_drain_pub = false;
-    bool sh_tail_open = false;
-    bool aborted = false;
-
-    if (total_w_tasks == 0u || nw == 0u) {
-        w_done_tasks = total_w_tasks;
-        if (nw > 0u) {
-            MemOps::store32(sig_ptr(base_w_end, 0u), ep);
-            w_end_pub = true;
-        }
-    }
-
-    auto complete_w_task = [&](uint32_t t) __aicore__ {
-        const uint32_t ly = w_task_layer[t];
-        const uint32_t ex = w_task_expert[t];
-        const uint32_t bit = 1u << ex;
-        if (ly == 0u) {
-            if ((w1_ready_mask & bit) == 0u) {
-                w1_ready_mask |= bit;
-                MemOps::store32(sig_ptr(base_w1_ready, ex), 1u);
-            }
-        } else {
-            if ((w2_ready_mask & bit) == 0u) {
-                w2_ready_mask |= bit;
-                MemOps::store32(sig_ptr(base_w2_ready, ex), 1u);
-            }
-        }
-        ++w_done_tasks;
-        if (w_done_tasks >= total_w_tasks && !w_end_pub) {
-            w_end_pub = true;
-            MemOps::store32(sig_ptr(base_w_end, 0u), ep);
-        }
-    };
-
-    auto push_w_tasks = [&]() __aicore__ -> bool {
-        if (w_end_pub) {
-            if (!w_shut_sent && nw > 0u) {
-                w_shut_sent = true;
-                for (uint32_t wid = 0u; wid < nw; ++wid) {
-                    const uint32_t seq = w_tail[wid] + 1u;
-                    w_tail[wid] = seq;
-                    MemOps::store64(&w_ring_ptr(wid)[(seq - 1u) & kUnifiedRingMask],
-                                    unified_pack_w_shutdown_u64(seq));
-                }
-                return true;
-            }
-            return false;
-        }
-        if (w_free_chains == 0u) return false;
-        bool pushed = false;
-        uint32_t fc = w_free_chains;
-        while (fc != 0u) {
-            const uint32_t cid = static_cast<uint32_t>(__builtin_ctz(fc));
-            fc &= (fc - 1u);
-            if (w_dyn_ring) {
-                // Dynamic ready-driven W1/W2 dispatch under WPool Ring (no head-of-line blocking
-                // of W1[e] behind W2[e-1] waiting on W2Free, or vice versa!).
-                while (w_chain_inflight[cid] < w_depth) {
-                    auto layer_ready = [&](uint32_t ly) __aicore__ -> bool {
-                        const uint32_t e = w_chain_next_e[ly][cid];
-                        if (e >= L) return false;
-                        if (e < w_ring) return true;
-                        const uint32_t pbit = 1u << (e - w_ring);
-                        return (ly == 0u) ? (((w1_ready_mask & pbit) != 0u) && ((w1_free_mask & pbit) != 0u))
-                                          : (((w2_ready_mask & pbit) != 0u) && ((w2_free_mask & pbit) != 0u));
-                    };
-                    const bool r0 = layer_ready(0u);
-                    const bool r1 = layer_ready(1u);
-                    if (!r0 && !r1) break;
-                    uint32_t ly = 0u;
-                    if (r0 && r1) {
-                        // Prefer W1[e] -> W2[e] alternating order (W2[e] before W1[e+1]).
-                        ly = (w_chain_next_e[1][cid] < w_chain_next_e[0][cid]) ? 1u : 0u;
-                    } else {
-                        ly = r0 ? 0u : 1u;
-                    }
-                    const uint32_t ex = w_chain_next_e[ly][cid]++;
-                    const uint32_t t = (ex << 1u) | ly;
-                    if (((ec_unk_mask & (1u << ex)) == 0u) && exp_total_blks[ex] == 0u) {
-                        if (w_task_rem[t] > 1u) {
-                            --w_task_rem[t];
-                        } else if (w_task_rem[t] > 0u) {
-                            w_task_rem[t] = 0u;
-                            complete_w_task(t);
-                        }
-                        continue;
-                    }
-                    const uint32_t wid = w_chain_lid[cid][0];
-                    const uint32_t seq = w_tail[wid] + 1u;
-                    const uint32_t ridx = (seq - 1u) & kUnifiedRingMask;
-                    w_tail[wid] = seq;
-                    w_slot_task[wid][ridx] = static_cast<uint8_t>(t);
-                    w_slot_chain[wid][ridx] = static_cast<uint8_t>(cid);
-                    ++w_chain_inflight[cid];
-                    ws_active_mask |= (1u << wid);
-                    MemOps::store64(&w_ring_ptr(wid)[ridx],
-                                    unified_pack_w_flat_u64(ly, ex, w_task_slot[t],
-                                                            w_flat_sb[ly][ex & 1u][cid],
-                                                            w_flat_se[ly][ex & 1u][cid], seq));
-                    pushed = true;
-                    if (w_chain_inflight[cid] >= w_depth) {
-                        w_free_chains &= ~(1u << cid);
-                        break;
-                    }
-                }
-                continue;
-            }
-            while (w_chain_task[cid] < total_w_tasks) {
-                const uint32_t t = w_chain_task[cid];
-                const uint32_t ly = w_task_layer[t];
-                const uint32_t ex = w_task_expert[t];
-                // Even an empty expert publishes WReady. Preserve the dependency
-                // on the previous owner, or e + ring can overwrite e - ring.
-                if (w_ring != 0u && ex >= w_ring) {
-                    const uint32_t prev_e = ex - w_ring;
-                    const uint32_t pbit = 1u << prev_e;
-                    const bool ready_ok = (ly == 0u) ? ((w1_ready_mask & pbit) != 0u)
-                                                     : ((w2_ready_mask & pbit) != 0u);
-                    const bool free_ok = (ly == 0u) ? ((w1_free_mask & pbit) != 0u)
-                                                    : ((w2_free_mask & pbit) != 0u);
-                    if (!ready_ok || !free_ok) break;
-                }
-                if (((ec_unk_mask & (1u << ex)) == 0u) && exp_total_blks[ex] == 0u) {
-                    const uint32_t rem_steps = w_task_steps[t] - w_chain_step[cid];
-                    w_chain_step[cid] = 0u;
-                    ++w_chain_task[cid];
-                    if (w_task_rem[t] > rem_steps) {
-                        w_task_rem[t] = static_cast<uint16_t>(w_task_rem[t] - rem_steps);
-                    } else if (w_task_rem[t] > 0u) {
-                        w_task_rem[t] = 0u;
-                        complete_w_task(t);
-                    }
-                    continue;
-                }
-                const uint32_t step = w_chain_step[cid];
-                const uint32_t steps = w_task_steps[t];
-                const uint32_t pos = w_chain_pos[cid];
-                const uint32_t wid = w_chain_lid[cid][pos];
-                const uint32_t clen = w_chain_len[cid];
-                w_chain_pos[cid] = static_cast<uint8_t>((pos + 1u < clen) ? (pos + 1u) : 0u);
-                if (step + 1u < steps) {
-                    w_chain_step[cid] = static_cast<uint8_t>(step + 1u);
-                } else {
-                    w_chain_step[cid] = 0u;
-                    ++w_chain_task[cid];
-                }
-
-                const uint32_t seq = w_tail[wid] + 1u;
-                const uint32_t ridx = (seq - 1u) & kUnifiedRingMask;
-                w_tail[wid] = seq;
-                w_slot_task[wid][ridx] = static_cast<uint8_t>(t);
-                w_slot_chain[wid][ridx] = static_cast<uint8_t>(cid);
-                ++w_chain_inflight[cid];
-                ws_active_mask |= (1u << wid);
-
-                if (w_flat_dom) {
-                    MemOps::store64(&w_ring_ptr(wid)[ridx],
-                                    unified_pack_w_flat_u64(ly, ex, w_task_slot[t],
-                                                            w_flat_sb[ly][ex & 1u][cid],
-                                                            w_flat_se[ly][ex & 1u][cid], seq));
-                } else {
-                    const uint32_t nb = w_task_nblocks[t];
-                    const uint32_t n_begin = step * w_gran;
-                    const uint32_t n_end = (n_begin + w_gran < nb) ? (n_begin + w_gran) : nb;
-                    MemOps::store64(&w_ring_ptr(wid)[ridx],
-                                    unified_pack_w_u64(ly, ex, w_task_slot[t], n_begin, n_end,
-                                                       w_k32_begin[ly][ex & 1u][cid],
-                                                       w_k32_end[ly][ex & 1u][cid], seq));
-                }
-                pushed = true;
-                if (w_chain_inflight[cid] >= w_depth) {
-                    w_free_chains &= ~(1u << cid);
-                    break;
-                }
-            }
-        }
-        return pushed;
-    };
-
-    auto push_s_slices = [&]() __aicore__ -> bool {
-        if (s_end_pub) {
-            if (!s_shut_sent && ns_work > 0u) {
-                s_shut_sent = true;
-                for (uint32_t sid = 0u; sid < ns_work; ++sid) {
-                    const uint32_t seq = s_tail[sid] + 1u;
-                    s_tail[sid] = seq;
-                    MemOps::store64(&s_ring_ptr(sid)[(seq - 1u) & kUnifiedRingMask],
-                                    unified_pack_s_shutdown_u64(seq));
-                }
-                return true;
-            }
-            return false;
-        }
-        if (s_need_mask == 0u || (s_q_head[0] == s_q_tail[0] && s_q_head[1] == s_q_tail[1])) return false;
-        bool pushed = false;
-        // O(1) per-domain bitmask S push (prefers idle workers first, zero 15-way inner scan!)
-        for (uint32_t dom = 0u; dom < 2u; ++dom) {
-            const uint32_t dmask = s_dom_mask[dom];
-            while (s_q_head[dom] != s_q_tail[dom]) {
-                uint32_t cand = s_idle_mask & dmask;
-                if (cand == 0u) cand = s_need_mask & dmask;
-                if (cand == 0u) break;
-                const uint32_t best_sid = static_cast<uint32_t>(__builtin_ctz(cand));
-
-                const uint32_t head = s_q_head[dom];
-                const uint32_t payload32 = s_q[dom][head & kUnifiedSQMask];
-                const uint16_t blk_s = static_cast<uint16_t>(payload32 & 0x1ffu);
-                s_q_head[dom] = head + 1u;
-                --s_reserved;
-                const uint32_t seq = s_tail[best_sid] + 1u;
-                const uint32_t ridx = (seq - 1u) & kUnifiedRingMask;
-                s_tail[best_sid] = seq;
-                s_slot_blk[best_sid][ridx] = blk_s;
-                s_idle_mask &= ~(1u << best_sid);
-                ws_active_mask |= (1u << (16u + best_sid));
-                if (seq - s_done[best_sid] >= kUnifiedSDepth) {
-                    s_need_mask &= ~(1u << best_sid);
-                }
-
-                MemOps::store64(&s_ring_ptr(best_sid)[ridx], unified_pack_s_u64(payload32, seq));
-                pushed = true;
-            }
-        }
-        return pushed;
-    };
-
-    auto stage_g_job = [&](uint32_t s, uint32_t layer) __aicore__ -> bool {
-        const uint32_t q = job_tail;
-        const uint32_t jidx = q & kUnifiedJobMask;
-        if (q >= kUnifiedJobCap && jobs[jidx].active != 0u) return false;
-
-        const bool is_routed = (blk_kind[s] == static_cast<uint8_t>(BlockKind::kRouted));
-        const uint32_t num_tiles = (layer == 1u) ? (is_routed ? A_routed : A_shared) : O;
-        if (layer == 1u && s_reserved + num_tiles > kUnifiedSQCap) return false;
-        const uint32_t parity_key = is_routed ? static_cast<uint32_t>(blk_expert[s]) : blk_b[s];
-        const uint32_t split_n =
-            dual_half_g ? half_domain_split_n(num_tiles, parity_key, parity_alt)
-                        : (dom_cnt_g[0] > 0u ? num_tiles : 0u);
-
-        uint32_t flags = 0u;
-        if (!fast_sched && is_routed && blk_expert[s] < kUnifiedMaxExperts &&
-            ((ec_unk_mask & (1u << blk_expert[s])) == 0u)) {
-            const uint32_t e = blk_expert[s];
-            const uint32_t prev = (layer == 1u) ? exp_w1_disp[e] : exp_w2_disp[e];
-            if (prev + 1u >= exp_total_blks[e]) {
-                flags |= 1u;
-                if (enable_safe_w_drop) {
-                    const uint32_t ret = (layer == 1u) ? exp_w1_ret[e] : exp_w2_ret[e];
-                    if (ret + 1u >= exp_total_blks[e]) flags |= 4u;
-                }
-            }
-        }
-
-        auto& jb = jobs[jidx];
-        jb.slot = s;
-        jb.gen = blk_gen[s];
-        jb.b = blk_b[s];
-        jb.expert = blk_expert[s];
-        jb.first = blk_first[s];
-        jb.valid = blk_valid[s];
-        jb.layer = static_cast<uint8_t>(layer);
-        jb.kind = blk_kind[s];
-        jb.flags = static_cast<uint8_t>(flags);
-        jb.active = 1u;
-        jb.num_tiles = static_cast<uint16_t>(num_tiles);
-        jb.split_n = static_cast<uint16_t>(split_n);
-        jb.next_d0 = 0u;
-        jb.next_d1 = static_cast<uint16_t>(split_n);
-        jb.done_tiles = 0u;
-
-        job_tail = q + 1u;
-        ++inflight_g_jobs;
-        unissued_d0 += split_n;
-        unissued_d1 += (num_tiles - split_n);
-
-        if (layer == 1u) {
-            blk_phase[s] = 3u;
-            ++gmm1_staged_blocks;
-            if (ns_work > 0u) {
-                blk_s_rem[s] = static_cast<uint16_t>(num_tiles);
-                ++s_rem_blocks;
-                s_reserved += num_tiles;
-            } else {
-                blk_s_rem[s] = 0u;
-            }
-            if (is_routed) {
-                const uint32_t e = blk_expert[s];
-                detail::u3_mclr(rt_g1_exp[e], s);
-                if ((rt_g1_exp[e][0] | rt_g1_exp[e][1]) == 0ull) rt_g1_exp_mask &= ~(1u << e);
-                ++exp_w1_disp[e];
-            } else {
-                detail::u3_mclr(sh_g1_mask, s);
-            }
-        } else {
-            blk_phase[s] = 5u;
-            if (is_routed) {
-                const uint32_t e = blk_expert[s];
-                detail::u3_mclr(rt_g2_exp[e], s);
-                if ((rt_g2_exp[e][0] | rt_g2_exp[e][1]) == 0ull) rt_g2_exp_mask &= ~(1u << e);
-                ++exp_w2_disp[e];
-            } else {
-                detail::u3_mclr(sh_g2_mask, s);
-            }
-        }
-        return true;
-    };
-
-    auto admit_and_push_g = [&]() __aicore__ -> bool {
-        constexpr uint32_t kMinHalfTiles = 32u;
-        auto can_stage_g1 = [&](uint32_t s) __aicore__ -> bool {
-            const uint32_t prev_b = megamoe_act_ring_prev_block(
-                blk_b[s], act_ring_slots, early_sh_cnt, tail_shared_g2);
-            return credits.available(prev_b, act_ring_slots, early_sh_cnt, tail_shared_g2);
-        };
-        auto try_stage_mask_g1 = [&](const uint64_t m[2]) __aicore__ -> bool {
-            for (uint32_t wi = 0u; wi < 2u; ++wi) {
-                uint64_t bits = m[wi];
-                while (bits != 0ull) {
-                    const uint32_t b = static_cast<uint32_t>(__builtin_ctzll(bits));
-                    bits &= (bits - 1ull);
-                    const uint32_t s = (wi << 6u) + b;
-                    if (can_stage_g1(s)) return stage_g_job(s, 1u);
-                }
-            }
-            return false;
-        };
-
-        if (fixed_fifo) {
-            // WSG sets rt_g2_exp only when blk_s_rem reaches zero.
-            fifo.collect(rt_g2_exp_mask, rt_g2_exp, w2_ready_mask,
-                         [](uint32_t) __aicore__ { return true; });
-        }
-        while (((dom_cnt_g[0] > 0u) && (unissued_d0 < kMinHalfTiles)) ||
-               ((dom_cnt_g[1] > 0u) && (unissued_d1 < kMinHalfTiles))) {
-            const uint32_t g2_elig = fixed_fifo ? 0u : (rt_g2_exp_mask & w2_ready_mask);
-            const uint32_t g1_elig = rt_g1_exp_mask & w1_ready_mask;
-
-            if (!fast_sched) {
-                if (!gmm2_burst && g2_elig != 0u) {
-                    uint32_t cnt = 0u, em = g2_elig;
-                    while (em != 0u && cnt < kGmm2BurstWatermark) {
-                        const uint32_t e = static_cast<uint32_t>(__builtin_ctz(em));
-                        em &= (em - 1u);
-                        cnt += detail::u3_mpop(rt_g2_exp[e]);
-                    }
-                    if (cnt >= kGmm2BurstWatermark) gmm2_burst = true;
-                } else if (gmm2_burst && g2_elig == 0u) {
-                    gmm2_burst = false;
-                }
-            }
-
-            bool staged = false;
-            if (fixed_fifo && fifo.can_admit(d_end_seen != 0u, nblocks)) {
-                if (!stage_g_job(fifo.next_slot(), 2u)) break;
-                ++fifo.admitted;
-                staged = true;
-            } else if ((fast_sched || gmm2_burst) && g2_elig != 0u) {
-                const uint32_t e = static_cast<uint32_t>(__builtin_ctz(g2_elig));
-                staged = stage_g_job(detail::u3_mfirst(rt_g2_exp[e]), 2u);
-            }
-            if (!staged && act_ring_slots != 0u && !tail_shared_g2 && (sh_g2_mask[0] | sh_g2_mask[1]) != 0ull) {
-                staged = stage_g_job(detail::u3_mfirst(sh_g2_mask), 2u);
-            }
-            if (!staged && g1_elig != 0u) {
-                uint32_t em = g1_elig;
-                while (em != 0u && !staged) {
-                    const uint32_t e = static_cast<uint32_t>(__builtin_ctz(em));
-                    em &= (em - 1u);
-                    staged = try_stage_mask_g1(rt_g1_exp[e]);
-                }
-            }
-            if (!staged && !fast_sched && g2_elig != 0u) {
-                const uint32_t e = static_cast<uint32_t>(__builtin_ctz(g2_elig));
-                staged = stage_g_job(detail::u3_mfirst(rt_g2_exp[e]), 2u);
-            }
-            if (!staged && (sh_g1_mask[0] | sh_g1_mask[1]) != 0ull) {
-                staged = try_stage_mask_g1(sh_g1_mask);
-            }
-            if (!staged && (sh_g2_mask[0] | sh_g2_mask[1]) != 0ull) {
-                const bool more_blocks = !(d_end_seen != 0u && discovered == nblocks);
-                const bool slots_tight =
-                    more_blocks && ((discovered >= B) || ((discovered - completed_blocks) + 1u >= B));
-                bool all_rt_g2_disp = sh_tail_open;
-                if (!all_rt_g2_disp && ec_unk_mask == 0u) {
-                    all_rt_g2_disp = true;
-                    for (uint32_t e = 0u; e < L; ++e) {
-                        if (exp_w2_disp[e] < exp_total_blks[e]) {
-                            all_rt_g2_disp = false;
-                            break;
-                        }
-                    }
-                    if (all_rt_g2_disp && unissued_d0 == 0u && unissued_d1 == 0u) {
-                        sh_tail_open = true;
-                        if (early_pool_w_reduce) {
-                            MemOps::store32(routed_tail_ready_ptr(ws_base, cfg.regions), ep);
-                        }
-                    }
-                }
-                const bool g1_tail_ready =
-                    tail_shared_g2 && !defer_shared_gmm2_tail &&
-                    (d_end_seen != 0u && gmm1_staged_blocks >= nblocks);
-                const bool sh_g2_release =
-                    slots_tight || g1_tail_ready || (defer_shared_gmm2_tail ? sh_tail_open : all_rt_g2_disp);
-                if (ng <= 1u || sh_g2_release) {
-                    staged = stage_g_job(detail::u3_mfirst(sh_g2_mask), 2u);
-                }
-            }
-            if (!staged) break;
-        }
-
-        if (g_need_mask == 0u) return false;
-        while (cur_d0_q < job_tail) {
-            if (jobs[cur_d0_q & kUnifiedJobMask].next_d0 < jobs[cur_d0_q & kUnifiedJobMask].split_n) break;
-            ++cur_d0_q;
-        }
-        while (cur_d1_q < job_tail) {
-            if (jobs[cur_d1_q & kUnifiedJobMask].next_d1 < jobs[cur_d1_q & kUnifiedJobMask].num_tiles) break;
-            ++cur_d1_q;
-        }
-        if (cur_d0_q >= job_tail && cur_d1_q >= job_tail) return false;
-
-        const bool all_gmm1_staged = (d_end_seen != 0u) && (gmm1_staged_blocks >= nblocks);
-        if (all_gmm1_staged && !tail_drain_pub) {
-            tail_drain_pub = true;
-            MemOps::store32(sig_ptr(g_priv, kUnifiedTailDrainLine), 1u);
-        }
-        const bool tail_open = soft_tail && tail_drain_pub;
-        const bool can_steal_all = !dual_half_g || (!strict_all && !strict_routed) || tail_open;
-        const bool can_steal_shared = dual_half_g && strict_routed && !tail_open;
-
-        auto pick_dom = [&](uint32_t w, uint32_t dom, bool shared_only) __aicore__ -> uint32_t {
-            uint32_t& cq = (dom == 0u) ? cur_d0_q : cur_d1_q;
-            while (cq < job_tail) {
-                const auto& jb = jobs[cq & kUnifiedJobMask];
-                if ((dom == 0u) ? (jb.next_d0 < jb.split_n) : (jb.next_d1 < jb.num_tiles)) break;
-                ++cq;
-            }
-            if (cq >= job_tail) return 0xffffffffu;
-            const uint32_t lim = (cq + 3u < job_tail) ? (cq + 3u) : job_tail;
-            uint32_t fb = 0xffffffffu;
-            for (uint32_t q = cq; q < lim; ++q) {
-                const auto& jb = jobs[q & kUnifiedJobMask];
-                const bool has = (dom == 0u) ? (jb.next_d0 < jb.split_n) : (jb.next_d1 < jb.num_tiles);
-                if (!has) continue;
-                if (shared_only && jb.kind != static_cast<uint8_t>(BlockKind::kShared)) continue;
-                if (fixed_fifo && jb.layer == 2u && jb.kind == static_cast<uint8_t>(BlockKind::kRouted)) {
-                    if (!fifo.is_front(jb.slot)) continue;
-                    return q;
-                }
-                if (fb == 0xffffffffu) fb = q;
-                if (!(jb.layer == 2u && g_last_layer[w] == 1u &&
-                      g_last_slot[w] == static_cast<uint16_t>(jb.slot))) {
-                    return q;
-                }
-            }
-            return fb;
-        };
-
-        bool pushed = false;
-        for (uint32_t lvl = 0u; lvl < g_depth; ++lvl) {
-            if (cur_d0_q >= job_tail && cur_d1_q >= job_tail) break;
-            uint32_t gm = g_need_mask;
-            while (gm != 0u) {
-                const uint32_t w = static_cast<uint32_t>(__builtin_ctz(gm));
-                gm &= (gm - 1u);
-                if (g_tail[w] - g_done[w] != lvl) continue;
-                const uint32_t my_dom = g_dom[w];
-                uint32_t chosen_dom = my_dom;
-                uint32_t chosen_q = pick_dom(w, my_dom, false);
-                if (chosen_q == 0xffffffffu && (can_steal_all || can_steal_shared)) {
-                    chosen_dom = my_dom ^ 1u;
-                    chosen_q = pick_dom(w, chosen_dom, can_steal_shared);
-                }
-                if (chosen_q == 0xffffffffu) continue;
-
-                const uint32_t jidx = chosen_q & kUnifiedJobMask;
-                auto& jb = jobs[jidx];
-                uint32_t n_tile = 0u;
-                if (chosen_dom == 0u) {
-                    n_tile = jb.next_d0++;
-                    if (unissued_d0 > 0u) --unissued_d0;
-                } else {
-                    n_tile = jb.next_d1++;
-                    if (unissued_d1 > 0u) --unissued_d1;
-                }
-                if (fixed_fifo) fifo.on_push(jb);
-                uint32_t tflags = static_cast<uint32_t>(jb.flags) | ((chosen_dom != my_dom) ? 2u : 0u);
-                if (fast_sched && jb.kind == static_cast<uint8_t>(BlockKind::kRouted) &&
-                    jb.expert < kUnifiedNtExpCap && n_tile < kUnifiedMaxNTile &&
-                    ((ec_unk_mask & (1u << jb.expert)) == 0u)) {
-                    const uint32_t ly = jb.layer - 1u;
-                    const uint32_t e = jb.expert;
-                    if (++exp_nt_iss[ly][e][n_tile] >= exp_total_blks[e]) {
-                        tflags |= 1u;
-                        if (enable_safe_w_drop && exp_nt_ret[ly][e][n_tile] + 1u >= exp_total_blks[e]) {
-                            tflags |= 4u;
-                        }
-                    }
-                }
-                const uint32_t seq = g_tail[w] + 1u;
-                const uint32_t ridx = (seq - 1u) & kUnifiedRingMask;
-                g_tail[w] = seq;
-                g_slot_job[w][ridx] = static_cast<uint16_t>(jidx);
-                g_slot_ntile[w][ridx] = static_cast<uint16_t>(n_tile);
-                g_last_layer[w] = jb.layer;
-                g_last_slot[w] = static_cast<uint16_t>(jb.slot);
-                g_active_mask |= (1u << w);
-                if (seq - g_done[w] >= g_depth) {
-                    g_need_mask &= ~(1u << w);
-                }
-
-                // 1 posted 64-bit store publishes payload + ready epoch atomically (ZERO DSB_DDR)!
-                MemOps::store64(&g_ring_ptr(w)[ridx],
-                                unified_pack_g_u64(jb.slot, jb.gen, jb.expert, jb.first, jb.valid, n_tile,
-                                                   jb.layer, jb.kind, tflags, seq));
-                pushed = true;
-            }
-        }
-        return pushed;
-    };
-
-    auto poll_upstream = [&]() __aicore__ -> bool {
-        bool prog = false;
-        if (ec_unk_mask != 0u) {
-            uint32_t ready_em = 0u;
-            uint32_t um = ec_unk_mask;
-            while (um != 0u) {
-                const uint32_t e = static_cast<uint32_t>(__builtin_ctz(um));
-                um &= (um - 1u);
-                if (MemOps::load32(&ec_ptr(e)->ready_epoch) == ep) ready_em |= (1u << e);
-            }
-            if (ready_em != 0u) {
-                MemOps::barrier_ddr();
-                prog = true;
-                while (ready_em != 0u) {
-                    const uint32_t e = static_cast<uint32_t>(__builtin_ctz(ready_em));
-                    ready_em &= (ready_em - 1u);
-                    exp_total_blks[e] = MemOps::load32(&ec_ptr(e)->count);
-                    ec_unk_mask &= ~(1u << e);
-                    if (exp_w1_ret[e] >= exp_total_blks[e]) {
-                        w1_free_mask |= (1u << e);
-                        MemOps::store32(sig_ptr(base_w1_free, e), ep);
-                    }
-                    if (exp_w2_ret[e] >= exp_total_blks[e]) {
-                        w2_free_mask |= (1u << e);
-                        MemOps::store32(sig_ptr(base_w2_free, e), ep);
-                    }
-                }
-            }
-        }
-        if (d_end_seen == 0u && MemOps::load32(sig_ptr(base_d_end, 0u)) == ep) {
-            MemOps::barrier_ddr();
-            nblocks = MemOps::load32(sig_ptr(base_nblocks, 0u));
-            d_end_seen = 1u;
-            prog = true;
-        }
-        if (d_end_seen == 0u || discovered < nblocks) {
-            uint32_t bs[8], bg[8];
-            uint32_t bn = 0u;
-            const uint32_t bcap = 8u;
-            uint32_t cs = next_b_slot, cg = next_b_gen;
-            while (bn < bcap && (d_end_seen == 0u || discovered + bn < nblocks)) {
-                if (blk_phase[cs] != 0u || blk_gen[cs] != cg) break;
-                if (MemOps::load32(sig_ptr(base_plan_ready, cs)) != cg) break;
-                bs[bn] = cs; bg[bn] = cg;
-                ++bn;
-                if (++cs == B) { cs = 0u; ++cg; }
-            }
-            if (bn > 0u) {
-                MemOps::barrier_ddr();
-                prog = true;
-                for (uint32_t bi = 0u; bi < bn; ++bi) {
-                    const uint32_t s = bs[bi], g = bg[bi];
-                    const __gm__ uint64_t* bd = bdesc_u64(s);
-                    const uint64_t w0 = MemOps::load64(bd + 0u);
-                    const uint64_t w1 = MemOps::load64(bd + 1u);
-                    const uint64_t w2 = MemOps::load64(bd + 2u);
-                    blk_b[s] = static_cast<uint32_t>(w0 >> 32u);
-                    blk_kind[s] = static_cast<uint8_t>(static_cast<uint32_t>(w1));
-                    blk_expert[s] = static_cast<uint16_t>(static_cast<uint32_t>(w1 >> 32u));
-                    blk_first[s] = static_cast<uint32_t>(w2);
-                    blk_valid[s] = static_cast<uint16_t>(static_cast<uint32_t>(w2 >> 32u));
-                    if (MemOps::load32(sig_ptr(base_x_ready, s)) == g) {
-                        blk_phase[s] = 2u;
-                        if (blk_kind[s] == static_cast<uint8_t>(BlockKind::kRouted)) {
-                            const uint32_t e = blk_expert[s];
-                            detail::u3_mset(rt_g1_exp[e], s);
-                            rt_g1_exp_mask |= (1u << e);
-                        } else {
-                            detail::u3_mset(sh_g1_mask, s);
-                        }
-                    } else {
-                        blk_phase[s] = 1u;
-                        detail::u3_mset(wait_x_mask, s);
-                    }
-                }
-                discovered += bn;
-                next_b_slot = cs;
-                next_b_gen = cg;
-            }
-        }
-        if ((wait_x_mask[0] | wait_x_mask[1]) != 0ull) {
-            for (uint32_t wi = 0u; wi < 2u; ++wi) {
-                uint64_t m = wait_x_mask[wi];
-                while (m != 0ull) {
-                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(m));
-                    m &= (m - 1ull);
-                    const uint32_t s = (wi << 6u) + bit;
-                    if (MemOps::load32(sig_ptr(base_x_ready, s)) == blk_gen[s]) {
-                        detail::u3_mclr(wait_x_mask, s);
-                        blk_phase[s] = 2u;
-                        prog = true;
-                        if (blk_kind[s] == static_cast<uint8_t>(BlockKind::kRouted)) {
-                            const uint32_t e = blk_expert[s];
-                            detail::u3_mset(rt_g1_exp[e], s);
-                            rt_g1_exp_mask |= (1u << e);
-                        } else {
-                            detail::u3_mset(sh_g1_mask, s);
-                        }
-                    }
-                }
-            }
-        }
-        return prog;
-    };
-
-    auto enqueue_s_slice = [&](uint32_t s, uint32_t a) __aicore__ {
-        const bool is_routed = (blk_kind[s] == static_cast<uint8_t>(BlockKind::kRouted));
-        const uint32_t num_a = is_routed ? A_routed : A_shared;
-        const uint32_t pkey = is_routed ? static_cast<uint32_t>(blk_expert[s]) : blk_b[s];
-        const uint32_t split_a = half_domain_split_n(num_a, pkey, parity_alt);
-        uint32_t dom = (a < split_a) ? 0u : 1u;
-        if (dom_cnt_s[dom] == 0u) dom ^= 1u;
-        const uint32_t tail = s_q_tail[dom];
-        s_q[dom][tail & kUnifiedSQMask] =
-            unified_pack_s_payload32(s, blk_gen[s], blk_valid[s], a, blk_kind[s]);
-        s_q_tail[dom] = tail + 1u;
-        ++s_active_slices;
-    };
-
-    // Top up Wave-0 / W1[0] (if e0 was empty) and retire 1-shot vf_wsg_simt_poll_init!
-    if (!stop_early) {
-        (void)push_w_tasks();
-        (void)admit_and_push_g();
+template <class MemOps, bool Bulk = false, bool G = false>
+DG_WSG_LANE uint32_t harvest(StatePtr st, __gm__ uint32_t* page, uint32_t w) {
+    const uint32_t tail = st->tail[w];
+    uint32_t seen = st->seen[w];
+    if (!G && tail == seen) return 0u;
+    auto* p = page + w * (kWsgDoneStride / sizeof(uint32_t));
+#ifdef __CCE__
+    uint32_t observed = seen;
+    if (tail != seen) observed = Bulk ? st->snapshot[w * (kWsgDoneStride / sizeof(uint32_t))] : asc_ldcg(p);
+#else
+    uint32_t observed = MemOps::load32(p);
+#endif
+    if (observed > tail) {
+        add_local(&st->error, 1u);
+        if (!G) return kUnifiedRingCap;
+        observed = seen;
     }
 #ifdef __CCE__
+    if constexpr (G) {
+        // One full warp. All lanes use the same two append cursors and
+        // rank each retired G1 slice by domain without atomics on s_tail.
+        uint32_t q0 = st->s_tail[0], q1 = st->s_tail[1];
+        while (asc_ballot(seen < observed)) {
+            const bool active = seen < observed;
+            const uint32_t task = active ? st->map[w][seen & kUnifiedRingMask] : 0u;
+            const uint32_t slot = task & 511u;
+            const bool g1 = active && !(task >> 31u);
+            const bool d0 = g1 && (task >> 25u) < st->split[slot];
+            const uint32_t left = asc_ballot(d0), right = asc_ballot(g1 && !d0);
+            if (g1) {
+                const uint32_t rank = __popc((d0 ? left : right) & ((1u << w) - 1u));
+                const uint32_t pos = ((d0 ? q0 : q1) + rank) & kUnifiedSQMask;
+                const uint32_t shared = ((st->input[slot] >> 41u) & 31u) == kWsgShared;
+                st->s_queue[d0 ? 0u : 1u][pos] = task | (shared << 31u);
+            }
+            q0 += __popc(left);
+            q1 += __popc(right);
+            if (active) {
+                retire_task(st, w, task);
+                ++seen;
+            }
+        }
+        if (w == 0u) {
+            st->s_tail[0] = q0;
+            st->s_tail[1] = q1;
+        }
+    } else {
+        while (seen < observed) {
+            retire_task(st, w, st->map[w][seen & kUnifiedRingMask]);
+            ++seen;
+        }
+    }
+#else
+    while (seen < observed) retire(st, w, ++seen);
+#endif
+    st->seen[w] = seen;
+    return tail - seen;
+}
+
+template <class MemOps>
+DG_WSG_LANE bool probe_input(StatePtr st, __gm__ uint64_t* inputs, uint32_t s) {
+    const uint32_t gen = st->await_gen[s];
+    if (!gen) return false;
+#ifdef __CCE__
+    const uint64_t word = asc_ldcg(inputs + s);
+#else
+    const uint64_t word = MemOps::load64(inputs + s);
+#endif
+    if ((word >> 48u) != gen) return false;
+    st->input[s] = word;
+    st->await_gen[s] = 0u;
+    return true;
+}
+
+#ifdef __CCE__
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_init(StatePtr st) {
+    const uint32_t w = threadIdx.x;
+    // The map, input, S queues and range tables are initialized on demand.
+    st->tail[w] = st->seen[w] = st->tail[w + 32u] = st->seen[w + 32u] = 0u;
+    st->w_retired[w] = 0u;
+    if (w < 8u) st->busy[w] = st->step[w] = 0u;
+    for (uint32_t s = w; s < kUnifiedMaxBlocks; s += 32u) st->await_gen[s] = 1u;
+    if (w < 4u) {
+        st->discovered[w] = 0u;
+        for (uint32_t i = 0; i < 3; ++i) st->completed[i][w] = 0u;
+    }
+    if (w < 2u) st->s_head[w] = st->s_tail[w] = 0u;
+    if (w == 0u) st->error = st->w_changed = 0u;
+}
+
+template <bool Bulk>
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_poll(
+    StatePtr st, __gm__ uint32_t* page, __gm__ uint64_t* inputs, uint32_t slots
+) {
+    const uint32_t w = threadIdx.x;
+    const uint32_t g = harvest<DeviceMemOps, Bulk, true>(st, page, w);
+    const uint32_t ws = harvest<DeviceMemOps, Bulk>(st, page, w + 32u);
+    for (uint32_t i = 0; i < slots; i += 32u) {
+        const bool ready = i + w < slots && probe_input<DeviceMemOps>(st, inputs, i + w);
+        const uint32_t bits = asc_ballot(ready);
+        if (w == 0u) st->discovered[i >> 5u] = bits;
+    }
+    uint32_t g_space = 0u, s_space = 0u;
+    const uint32_t dom = w & 1u;
+    const uint32_t g_dom = st->g_domain[dom], s_dom = st->s_domain[dom];
+    for (uint32_t level = 0; level < kUnifiedGDepth; ++level) {
+        const uint32_t mask = asc_ballot(g <= level);
+        if (w == 0u) st->depth_mask[level] = mask;
+        g_space += __popc(mask & g_dom);
+    }
+    for (uint32_t level = 0; level < kUnifiedSDepth; ++level) {
+        const uint32_t mask = asc_ballot(ws <= level) >> 16u;
+        if (w == 0u) st->s_mask[level] = mask;
+        s_space += __popc(mask & s_dom);
+    }
+    if (w < 2u) {
+        st->g_space[w] = g_space;
+        st->s_space[w] = s_space;
+    }
+}
+#else
+// CPU emulates the same warp-wide ballots and worker ownership.
+template <class MemOps>
+inline void poll_cpu(StatePtr st, uint32_t* page, uint64_t* inputs, uint32_t slots) {
+    for (uint32_t w = 0; w < 64u; ++w) harvest<MemOps>(st, page, w);
+    for (uint32_t s = 0; s < slots; ++s)
+        if (probe_input<MemOps>(st, inputs, s)) st->discovered[s >> 5u] |= 1u << (s & 31u);
+    for (uint32_t d = 0; d < 2; ++d) st->g_space[d] = st->s_space[d] = 0u;
+    for (uint32_t base : {0u, kWsgSBase}) {
+        const uint32_t depth = base ? kUnifiedSDepth : kUnifiedGDepth;
+        for (uint32_t k = 0; k < depth; ++k) {
+            uint32_t mask = 0u;
+            for (uint32_t i = 0; i < (base ? 16u : 32u); ++i)
+                if (st->tail[base+i] - st->seen[base+i] <= k) mask |= 1u << i;
+            (base ? st->s_mask : st->depth_mask)[k] = mask;
+            for (uint32_t d = 0; d < 2; ++d)
+                (base ? st->s_space : st->g_space)[d] +=
+                    __builtin_popcount(mask & (base ? st->s_domain : st->g_domain)[d]);
+        }
+    }
+}
+#endif
+DG_WSG_LANE uint32_t pop(uint32_t x) {
+#ifdef __CCE__
+    return __popc(x);
+#else
+    return __builtin_popcount(x);
+#endif
+}
+
+template <class MemOps>
+DG_WSG_LANE void send(StatePtr st, __gm__ uint64_t* rings, uint32_t w, uint32_t map, uint64_t word) {
+    const uint32_t tail = st->tail[w]++;
+    const uint32_t idx = tail & kUnifiedRingMask;
+    st->map[w][idx] = map;
+    const uint64_t epoch = (tail / kUnifiedRingCap) % 255u + 1u;
+    auto* dst = rings + w * (kSignalStrideBytes / sizeof(uint64_t)) + idx;
+#ifdef __CCE__
+    asc_stcg(reinterpret_cast<__gm__ unsigned long int*>(dst), static_cast<unsigned long int>(word | (epoch << 56u)));
+#else
+    MemOps::store64(dst, word | (epoch << 56u));
+#endif
+}
+
+// Prefix rank over depth masks, then over lanes in this domain. A lane
+// with several credits writes consecutive slots; stale masks cannot leak
+// into the next round because poll replaces every level before issue.
+template <class MemOps, bool S>
+DG_WSG_LANE void distribute(StatePtr st, __gm__ uint64_t* rings, uint32_t lane) {
+    const uint32_t bit = 1u << lane;
+    const uint32_t d0 = S ? st->s_domain[0] : st->g_domain[0];
+    const uint32_t dom = (d0 & bit) ? 0u : 1u;
+    const uint32_t domain = S ? st->s_domain[dom] : st->g_domain[dom];
+    if (!(bit & domain)) return;
+    const uint32_t count = S ? st->s_count[dom] : st->g_count[dom];
+    uint32_t base = 0u, run = 0u;
+    for (uint32_t level = 0u; level < (S ? kUnifiedSDepth : kUnifiedGDepth) && base < count; ++level) {
+        const uint32_t mask = domain & (S ? st->s_mask[level] : st->depth_mask[level]);
+        const uint32_t rank = base + pop(mask & (bit - 1u));
+        base += pop(mask);
+        if (!(mask & bit) || rank >= count) continue;
+        if constexpr (S) {
+            const uint32_t payload = st->s_queue[dom][(st->s_head[dom] + rank) & kUnifiedSQMask];
+            send<MemOps>(st, rings, kWsgSBase + lane, payload, payload);
+        } else {
+            while (rank >= st->ranges[dom][run].end) ++run;
+            const uint32_t tile = rank + st->ranges[dom][run].start;
+            const uint64_t word = st->ranges[dom][run].word | (uint64_t{tile} << 43u);
+            const uint32_t map = (uint32_t(word) & 0xffffu) | ((uint32_t(word >> 34u) & 511u) << 16u) |
+                                 (tile << 25u) | ((uint32_t(word >> 51u) & 1u) << 31u);
+            send<MemOps>(st, rings, lane, map, word);
+        }
+    }
+}
+
+template <class MemOps>
+DG_WSG_LANE void issue_lane(StatePtr st, __gm__ uint64_t* rings, uint32_t w, bool stop) {
+    if (stop) {
+        if ((st->g_domain[0] | st->g_domain[1]) & (1u << w))
+            send<MemOps>(st, rings, w, 0u, 3ull << 50u);
+        if (w < 16u) {
+            send<MemOps>(st, rings, kWsgWBase + w, 0u, 1ull << 41u);
+            if ((st->s_domain[0] | st->s_domain[1]) & (1u << w))
+                send<MemOps>(st, rings, kWsgSBase + w, 0u, 1ull << 32u);
+        }
+        return;
+    }
+
+    distribute<MemOps, false>(st, rings, w);
+    if (w < 16u) distribute<MemOps, true>(st, rings, w);
+    if (w < st->chains && !st->busy[w]) {
+        const uint32_t t = st->step[w];
+        if (t >= st->weights || !(st->w_allow & (1u << t))) return;
+        const uint32_t id = st->w_id[t], layer = id & 1u;
+        const uint32_t k = st->w_k[layer];
+        const uint32_t begin = k * w / st->chains;
+        const uint32_t end = k * (w + 1u) / st->chains;
+        const uint64_t word = id | (uint64_t{st->w_n[layer]} << 18u) |
+                              (uint64_t{begin} << 23u) | (uint64_t{end} << 32u);
+        st->busy[w] = 1u;
+        send<MemOps>(st, rings, kWsgWBase + st->owner[w][t & 1u], w, word);
+    }
+}
+#undef DG_WSG_LANE
+
+#ifdef __CCE__
+__simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_issue(StatePtr st, __gm__ uint64_t* rings, bool stop) {
+    issue_lane<DeviceMemOps>(st, rings, threadIdx.x, stop);
+}
+
+__aicore__ inline void before_vf() {
+    asc_sync_data_barrier(DSB_UB);
+    asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID7);
+    asc_sync_wait(PIPE_S, PIPE_V, EVENT_ID7);
+}
+
+__aicore__ inline void after_vf() {
     asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID7);
     asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID7);
     asc_sync_data_barrier(DSB_UB);
+}
 #endif
 
-    uint32_t iter = 0u;
-    uint32_t idle_spins = 0u;
-    while (true) {
-        bool progressed = false;
-
-        // Only poll upstream when there is still undiscovered work or unknown expert counts.
-        const bool need_up = (d_end_seen == 0u || discovered < nblocks || ec_unk_mask != 0u ||
-                              (wait_x_mask[0] | wait_x_mask[1]) != 0ull);
-        if (need_up) {
-            if (poll_upstream()) progressed = true;
-        }
-
-        // Parallel 32-lane SIMT change-detector across ALL active W + S + G workers!
-        uint32_t g_chg = 0u;
-        uint32_t ws_chg = 0u;
-        if ((g_active_mask | ws_active_mask) != 0u) {
+template <class MemOps>
+__aicore__ inline void issue(StatePtr st, __gm__ uint64_t* rings, bool stop) {
 #ifdef __CCE__
-            const uint32_t max_sp = need_up ? 1u : 4u;
-            asc_vf_call<detail::vf_wsg_simt_poll>(
-                cce::dim3(32u), g_priv, g_active_mask, ws_active_mask, max_sp, ub_poll);
-            asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID7);
-            asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID7);
-            asc_sync_data_barrier(DSB_UB);
-            g_chg = ub_poll->g_chg;
-            ws_chg = ub_poll->ws_chg;
+    before_vf();
+    asc_vf_call<vf_issue>(cce::dim3(32u), st, rings, stop);
+    after_vf();
 #else
-            uint32_t agm = g_active_mask;
-            while (agm != 0u) {
-                const uint32_t w = static_cast<uint32_t>(__builtin_ctz(agm));
-                agm &= (agm - 1u);
-                if (MemOps::load32(sig_ptr(g_priv, kUnifiedGDoneLine + w)) > g_done[w]) g_chg |= (1u << w);
-            }
-            uint32_t awsm = ws_active_mask;
-            while (awsm != 0u) {
-                const uint32_t k = static_cast<uint32_t>(__builtin_ctz(awsm));
-                awsm &= (awsm - 1u);
-                const uint32_t prev = (k < 16u) ? w_done[k] : s_done[k - 16u];
-                if (MemOps::load32(sig_ptr(g_priv, kUnifiedWDoneLine + k)) > prev) ws_chg |= (1u << k);
-            }
+    for (uint32_t i = 0; i < 32; ++i) issue_lane<MemOps>(st, rings, i, stop);
 #endif
-        }
+}
 
-        // Harvest W completions
-        uint32_t wm = ws_chg & 0xffffu;
-        while (wm != 0u) {
-            progressed = true;
-            const uint32_t wid = static_cast<uint32_t>(__builtin_ctz(wm));
-            wm &= (wm - 1u);
+struct Block {
+    uint32_t slot, gen, b, first, valid, expert, kind;
+    uint32_t next[2], split, tiles;
+    uint32_t layer, flags;
+};
+
+__aicore__ inline uint32_t expected_mask(uint32_t n) {
+    return n == 32u ? ~0u : ((1u << n) - 1u);
+}
+
+}  // namespace wsg
+
+// One SIMT poll/reduction, scalar block admission, one SIMT publication.
+// Neither cold start nor partially full queues have a per-tile scalar path.
+template <typename MemOps>
+__attribute__((noinline)) __aicore__ void run_unified_wsg_dispatcher(
+    const RunConfig& cfg, uint32_t ns_work, TaskScratchPtr scratch
+) {
 #ifdef __CCE__
-            const uint32_t d = ub_poll->prev_ws[wid];
+    if ASCEND_IS_AIC { return; }
+    auto* st = reinterpret_cast<wsg::StatePtr>(scratch);
+    asc_vf_call<wsg::vf_init>(cce::dim3(32u), st);
+    wsg::after_vf();
 #else
-            const uint32_t d = MemOps::load32(sig_ptr(g_priv, kUnifiedWDoneLine + wid));
+    auto* st = ::new (scratch) wsg::State{};
+    for (auto& gen : st->await_gen) gen = 1u;
 #endif
-            while (w_done[wid] < d) {
-                ++w_done[wid];
-                const uint32_t ridx = (w_done[wid] - 1u) & kUnifiedRingMask;
-                const uint32_t t = w_slot_task[wid][ridx];
-                const uint32_t cid = w_slot_chain[wid][ridx];
-                if (w_chain_inflight[cid] > 0u) {
-                    --w_chain_inflight[cid];
-                    if (w_chain_inflight[cid] < w_depth) w_free_chains |= (1u << cid);
-                }
-                if (w_task_rem[t] > 0u) {
-                    --w_task_rem[t];
-                    if (w_task_rem[t] == 0u) complete_w_task(t);
-                }
-            }
-            if (w_done[wid] >= w_tail[wid]) ws_active_mask &= ~(1u << wid);
+    const auto& r = cfg.regions;
+    const uint64_t ws = cfg.workspace_base;
+    const uint32_t ep = cfg.epoch;
+    const uint32_t B = cfg.shape.num_block_slots, L = cfg.shape.local_experts();
+    const uint32_t A = cfg.shape.a_routed(), As = cfg.shape.a_shared(), O = cfg.shape.num_z_slices();
+    const uint32_t ng = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kG)];
+    const uint32_t nw = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kW)];
+    const uint32_t ring = wpool_ring_slots(cfg.reserved);
+    const bool parity = (cfg.reserved & 524288u) != 0u;
+    const bool direct_y = (cfg.flags & kFlagGmmDirectSharedAtomicY) && cfg.shape.num_shared_experts == 1u &&
+                          !cfg.output_is_fp32 && !cfg.enable_rms_norm && cfg.output_y;
+    auto* page = wsg_done_ptr(ws, r.g_private, 0u);
+    auto* inputs = wsg_input_ptr(ws, r.g_private, 0u);
+    auto* rings = unified_line_u64(ws, r.g_private, kUnifiedGRingLine);
+    auto* shutdown = unified_line_u32(ws, r.g_private, kUnifiedShutdownLine);
+    auto* error = unified_line_u32(ws, r.g_private, kUnifiedWorkerErrFlagLine);
+    GmmCompletionPublisher<MemOps> completion(cfg);
+
+    uint32_t gm[2]{}, sm[2]{};
+    for (uint32_t i = 0; i < kMaxAICores; ++i) {
+        const uint32_t id = cfg.pool_map.aic_local_id[i];
+        if (cfg.pool_map.aic_pool[i] == uint32_t(PoolId::kG) && id < ng)
+            gm[i / kNumAICoresPerDomain] |= 1u << id;
+    }
+    uint32_t wi = 0u;
+    const uint32_t chains = nw < 8u ? nw : 8u;
+    for (uint32_t i = 0; i < kMaxAIVCores; ++i) {
+        const uint32_t id = cfg.pool_map.aiv_local_id[i];
+        const uint32_t pool = cfg.pool_map.aiv_pool[i];
+        if (pool == uint32_t(PoolId::kS) && id < ns_work)
+            sm[i / (2u * kNumAICoresPerDomain)] |= 1u << id;
+        if (pool == uint32_t(PoolId::kW) && id < nw) {
+            // Physical W workers are ordered by domain. For 16 workers,
+            // give each half of the device four chains with two owners.
+            const uint32_t c = nw == 16u ? (wi / 8u) * 4u + wi % 4u : wi % chains;
+            if (nw == 16u ? wi % 8u < 4u : wi < chains) st->owner[c][0] = id;
+            st->owner[c][1] = id;
+            ++wi;
+        }
+    }
+    for (uint32_t d = 0; d < 2; ++d) {
+        st->g_domain[d] = gm[d];
+        st->s_domain[d] = sm[d];
+    }
+    st->chains = chains;
+    st->weights = L * 2u;
+    st->w_n[0] = A;
+    st->w_n[1] = O;
+    st->w_k[0] = cfg.shape.hidden / kMxGroupSize;
+    st->w_k[1] = cfg.shape.intermediate_hidden / kMxGroupSize;
+    // W1 progress must not depend on W2Free for a retained FIFO entry.
+    uint32_t waiting_weights = 0u;
+    uint32_t dependents[2][kUnifiedMaxExperts]{};
+    uint32_t allowed = 0u;
+    for (uint32_t t = 0; t < L * 2u; ++t) {
+        uint32_t ly, ex;
+        decode_weight_task(t, L, cfg.reserved & 16u, ring, ly, ex);
+        const uint32_t slot = ring ? ex % ring : ex;
+        st->w_id[t] = ly | (ex << 1u) | (slot << 7u);
+        if (ring && ex >= ring) dependents[ly][ex - ring] = 1u << t;
+        else allowed |= 1u << t;
+        waiting_weights |= 1u << t;
+    }
+    uint32_t weights_ready[2]{}, weights_free[2]{};
+    uint32_t unknown = (1u << L) - 1u;
+    uint32_t expected[kUnifiedMaxExperts]{};
+    uint32_t retired[2][kUnifiedMaxExperts]{};
+    auto update_free = [&](uint32_t layer, uint32_t e) __aicore__ {
+        const uint32_t bit = 1u << e;
+        if ((unknown & bit) || retired[layer][e] != expected[e]) return;
+        if (!(weights_free[layer] & bit)) {
+            weights_free[layer] |= bit;
+            MemOps::store32(signal_ptr(ws, layer ? r.w2_free : r.w1_free, e), ep);
+        }
+        if (weights_ready[layer] & bit) allowed |= dependents[layer][e];
+    };
+
+    wsg::Block blocks[kUnifiedMaxBlocks];
+    uint64_t g1[kUnifiedMaxExperts][2]{}, g2[kUnifiedMaxExperts][2]{};
+    uint64_t shared1[2]{}, shared2[2]{};
+    uint32_t g1_mask = 0u, g2_mask = 0u;
+    Gmm2ReadyFifo fifo{};
+    uint32_t discovered = 0u, completed = 0u, total = 0u, shared = 0u;
+    uint32_t reserved = 0u, round = 0u;
+    bool dend = false, wend = false, send = false, tail = false;
+    // Only partially assigned blocks survive in this list. Credits are
+    // reserved before exposing G1, even if the corresponding S queue is empty.
+    uint8_t pending[kUnifiedMaxBlocks];
+    uint32_t partial = 0u;
+    uint32_t window = 4u;
+    bool drain_published = false;
+    for (;;) {
+        if ((round++ & 7u) == 0u && (MemOps::load32(error) || any_abort_active<MemOps>(cfg))) break;
+        if (!dend && MemOps::load32(signal_ptr(ws, r.d_end, 0u)) == ep) {
+            MemOps::barrier_ddr();
+            total = MemOps::load32(signal_ptr(ws, r.nblocks, 0u));
+            dend = true;
+        }
+        for (uint32_t mask = unknown; mask; mask &= mask - 1u) {
+            const uint32_t e = __builtin_ctz(mask);
+            const auto* ec = expert_count_slot_ptr(ws, r, e);
+            if (MemOps::load32(&ec->ready_epoch) != ep) continue;
+            MemOps::barrier_ddr();
+            expected[e] = MemOps::load32(&ec->count);
+            unknown &= ~(1u << e);
+            update_free(0u, e);
+            update_free(1u, e);
         }
 
-        // Harvest G completions (immediately enqueues SwiGLU slices on GMM1 tile retirement!)
-        uint32_t gm = g_chg;
-        while (gm != 0u) {
-            progressed = true;
-            const uint32_t w = static_cast<uint32_t>(__builtin_ctz(gm));
-            gm &= (gm - 1u);
+        // Launch a first wave without unpacking the whole input upfront.
+        // Expand regardless of holes, and keep probing every missing slot.
+        const uint32_t slots = dend && discovered == total ? 0u : (window < B ? window : B);
+        if (window < B) window += 8u;
 #ifdef __CCE__
-            const uint32_t d = ub_poll->prev_g[w];
+        wsg::before_vf();
+        if (cfg.w_pace_flags & kWsgPaceFlagBulkDone) {
+            asc_sync_notify(PIPE_S, PIPE_MTE2, EVENT_ID3);
+            asc_sync_wait(PIPE_S, PIPE_MTE2, EVENT_ID3);
+            asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(st->snapshot),
+                                 reinterpret_cast<__gm__ uint8_t*>(page), 1, kWsgDoneBytes, 0, 0, false,
+                                 asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, kWsgDoneBytes, kWsgDoneBytes);
+            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID3);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID3);
+            asc_vf_call<wsg::vf_poll<true>>(cce::dim3(32u), st, page, inputs, slots);
+        } else {
+            asc_vf_call<wsg::vf_poll<false>>(cce::dim3(32u), st, page, inputs, slots);
+        }
+        wsg::after_vf();
 #else
-            const uint32_t d = MemOps::load32(sig_ptr(g_priv, kUnifiedGDoneLine + w));
+        wsg::poll_cpu<MemOps>(st, page, inputs, slots);
 #endif
-            while (g_done[w] < d) {
-                ++g_done[w];
-                const uint32_t ridx = (g_done[w] - 1u) & kUnifiedRingMask;
-                const uint32_t jidx = g_slot_job[w][ridx];
-                const uint32_t n_tile = g_slot_ntile[w][ridx];
-                auto& jb = jobs[jidx];
-                const uint32_t s = jb.slot;
-                if (fast_sched && jb.kind == static_cast<uint8_t>(BlockKind::kRouted) &&
-                    jb.expert < kUnifiedNtExpCap && n_tile < kUnifiedMaxNTile) {
-                    ++exp_nt_ret[jb.layer - 1u][jb.expert][n_tile];
-                }
-                if (jb.layer == 1u && ns_work > 0u) {
-                    enqueue_s_slice(s, n_tile);
-                }
-                ++jb.done_tiles;
-                if (jb.done_tiles >= jb.num_tiles) {
-                    const bool is_routed = (jb.kind == static_cast<uint8_t>(BlockKind::kRouted));
-                    if (jb.layer == 1u) {
-                        blk_phase[s] = 4u;
-                        if (is_routed) {
-                            const uint32_t e = jb.expert;
-                            ++exp_w1_ret[e];
-                            if (((ec_unk_mask & (1u << e)) == 0u) && exp_w1_ret[e] >= exp_total_blks[e]) {
-                                w1_free_mask |= (1u << e);
-                                MemOps::store32(sig_ptr(base_w1_free, e), ep);
-                            }
-                        }
-                        if (blk_s_rem[s] == 0u) {
-                            if (is_routed) {
-                                const uint32_t e = jb.expert;
-                                detail::u3_mset(rt_g2_exp[e], s);
-                                rt_g2_exp_mask |= (1u << e);
-                            } else {
-                                detail::u3_mset(sh_g2_mask, s);
-                            }
-                        }
-                    } else {
-                        completion.complete(jb);
-                        credits.release(jb.b, act_ring_slots, early_sh_cnt, tail_shared_g2);
-                        blk_phase[s] = 0u;
-                        ++blk_gen[s];
-                        ++completed_blocks;
-                        if (is_routed) {
-                            const uint32_t e = jb.expert;
-                            ++exp_w2_ret[e];
-                            if (((ec_unk_mask & (1u << e)) == 0u) && exp_w2_ret[e] >= exp_total_blks[e]) {
-                                w2_free_mask |= (1u << e);
-                                MemOps::store32(sig_ptr(base_w2_free, e), ep);
-                            }
-                        }
-                    }
-                    jb.active = 0u;
-                    --inflight_g_jobs;
-                }
-            }
-            const uint32_t infl = g_tail[w] - g_done[w];
-            if (infl < g_depth) g_need_mask |= (1u << w);
-            if (infl == 0u) g_active_mask &= ~(1u << w);
-        }
-
-        // Harvest S completions (marks block s 100% kAllActReady for GMM2!)
-        uint32_t sm = ws_chg >> 16u;
-        while (sm != 0u) {
-            progressed = true;
-            const uint32_t sid = static_cast<uint32_t>(__builtin_ctz(sm));
-            sm &= (sm - 1u);
-#ifdef __CCE__
-            const uint32_t d = ub_poll->prev_ws[16u + sid];
-#else
-            const uint32_t d = MemOps::load32(sig_ptr(g_priv, kUnifiedSDoneLine + sid));
-#endif
-            while (s_done[sid] < d) {
-                ++s_done[sid];
-                const uint32_t ridx = (s_done[sid] - 1u) & kUnifiedRingMask;
-                const uint32_t s = s_slot_blk[sid][ridx];
-                if (s_active_slices > 0u) --s_active_slices;
-                if (blk_s_rem[s] > 0u) {
-                    --blk_s_rem[s];
-                    if (blk_s_rem[s] == 0u) {
-                        if (s_rem_blocks > 0u) --s_rem_blocks;
-                        if (blk_phase[s] == 4u) {
-                            if (blk_kind[s] == static_cast<uint8_t>(BlockKind::kRouted)) {
-                                const uint32_t e = blk_expert[s];
-                                detail::u3_mset(rt_g2_exp[e], s);
-                                rt_g2_exp_mask |= (1u << e);
-                            } else {
-                                detail::u3_mset(sh_g2_mask, s);
-                            }
-                        }
-                    }
-                }
-            }
-            const uint32_t infl = s_tail[sid] - s_done[sid];
-            if (infl < kUnifiedSDepth) s_need_mask |= (1u << sid);
-            if (infl == 0u) {
-                s_idle_mask |= (1u << sid);
-                ws_active_mask &= ~(1u << (16u + sid));
-            }
-        }
-
-        if (!s_end_pub && ns_work > 0u &&
-            d_end_seen != 0u && discovered == nblocks &&
-            gmm1_staged_blocks == nblocks &&
-            s_rem_blocks == 0u && s_active_slices == 0u) {
-            s_end_pub = true;
-            MemOps::store32(sig_ptr(base_s_end, 0u), ep);
-        }
-
-        // Push W + S + G immediately via non-blocking posted store64 (full depth refill!)
-        if (push_w_tasks()) progressed = true;
-        if (push_s_slices()) progressed = true;
-        if (admit_and_push_g()) progressed = true;
-
-        // Early per-AIC shutdown sentinel (w_pace_flags bit 6): push shutdown as soon as all tiles
-        // are issued so finished AICs exit immediately without waiting for the last tail straggler.
-        if (fast_sched && d_end_seen != 0u && discovered >= nblocks &&
-            gmm1_staged_blocks >= nblocks && unissued_d0 == 0u && unissued_d1 == 0u &&
-            (wait_x_mask[0] | wait_x_mask[1]) == 0ull &&
-            (sh_g1_mask[0] | sh_g1_mask[1]) == 0ull &&
-            (sh_g2_mask[0] | sh_g2_mask[1]) == 0ull &&
-            rt_g1_exp_mask == 0u && rt_g2_exp_mask == 0u) {
-            bool all_g2_staged = true;
-            for (uint32_t s = 0u; s < B; ++s) {
-                if (blk_phase[s] == 3u || blk_phase[s] == 4u) { all_g2_staged = false; break; }
-            }
-            if (all_g2_staged) {
-                for (uint32_t w = 0u; w < ng; ++w) {
-                    if (((g_shutdown_sent_mask >> w) & 1u) != 0u) continue;
-                    if (g_tail[w] - g_done[w] < kUnifiedRingCap - 1u) {
-                        const uint32_t seq = g_tail[w] + 1u;
-                        MemOps::store64(&g_ring_ptr(w)[(seq - 1u) & kUnifiedRingMask],
-                                        unified_pack_g_shutdown_u64(seq));
-                        g_shutdown_sent_mask |= (1u << w);
-                    }
-                }
-            }
-        }
-
-        if (d_end_seen != 0u && completed_blocks >= nblocks && inflight_g_jobs == 0u &&
-            w_done_tasks >= total_w_tasks && s_rem_blocks == 0u && s_active_slices == 0u) {
+        if (st->error) {
+            publish_pool_error_and_abort<MemOps>(cfg, PoolId::kG, ErrorCode::kInvalidParamOrRoute,
+                                                 ObjectKind::kNone, kNone, 0u, st->error);
             break;
         }
-
-        if (progressed) {
-            idle_spins = 0u;
-        } else {
-            ++idle_spins;
-#ifdef __CCE__
-            MemOps::backoff(24u);
-#else
-            MemOps::backoff(4u);
-#endif
-        }
-        ++iter;
-        if (((idle_spins & 15u) == 15u) || ((iter & 255u) == 255u)) {
-            if (MemOps::load32(sig_ptr(g_priv, kUnifiedWorkerErrFlagLine)) != 0u ||
-                any_abort_active<MemOps>(cfg)) {
-                aborted = true;
+        if (slots) {
+            for (uint32_t i = 0; i < slots; i += 32u) {
+                uint32_t active = st->discovered[i >> 5u];
+                if (!active) continue;
+                st->discovered[i >> 5u] = 0u;
+                MemOps::barrier_ddr();
+                while (active) {
+                    const uint32_t s = i + __builtin_ctz(active);
+                    active &= active - 1u;
+                    const uint64_t word = st->input[s];
+                    auto& b = blocks[s];
+                    b.slot = s;
+                    b.gen = word >> 48u;
+                    b.b = (b.gen - 1u) * B + s;
+                    b.valid = (word >> 32u) & 511u;
+                    b.first = static_cast<uint32_t>(word);
+                    const uint32_t e = (word >> 41u) & 31u;
+                    if ((e >= L && e != kWsgShared) || b.valid == 0u || b.valid > kBlockM || b.gen > 127u) {
+                        st->error = 1u;
+                        break;
+                    }
+                    b.kind = e == kWsgShared;
+                    b.expert = b.kind ? kNone : e;
+                    const uint32_t n = b.kind ? As : A;
+                    st->split[s] = !sm[0] ? 0u : !sm[1] ? n : half_domain_split_n(n, b.kind ? b.b : e, parity);
+                    st->expected[0][s] = st->expected[1][s] = wsg::expected_mask(n);
+                    st->expected[2][s] = wsg::expected_mask(O);
+                    st->done[0][s] = st->done[1][s] = st->done[2][s] = 0u;
+                    ++discovered;
+                    if (b.kind) {
+                        ++shared;
+                        detail::u3_mset(shared1, s);
+                    } else {
+                        detail::u3_mset(g1[e], s);
+                        g1_mask |= 1u << e;
+                    }
+                }
+            }
+            if (st->error) {
+                publish_pool_error_and_abort<MemOps>(cfg, PoolId::kG, ErrorCode::kInvalidParamOrRoute,
+                                                     ObjectKind::kNone, kNone, L, kNone);
                 break;
             }
         }
-    }
 
-    if (aborted) {
-        MemOps::store32(sig_ptr(g_priv, kUnifiedShutdownLine), 2u);
-        MemOps::barrier_ddr();
-        return;
-    }
+        // Only the last contributing lane reports an event to scalar admission.
+        uint32_t changed = st->w_changed;
+        st->w_changed = 0u;
+        waiting_weights &= ~changed;
+        while (changed) {
+            const uint32_t t = __builtin_ctz(changed);
+            changed &= changed - 1u;
+            const uint32_t id = st->w_id[t], layer = id & 1u, e = (id >> 1u) & 63u;
+            weights_ready[layer] |= 1u << e;
+            MemOps::store32(signal_ptr(ws, layer ? r.w2_ready : r.w1_ready, e), 1u);
+            update_free(layer, e);
+        }
+        if (!wend && !waiting_weights) {
+            MemOps::store32(signal_ptr(ws, r.w_end, 0u), ep);
+            wend = true;
+        }
+        for (uint32_t phase = 0; phase < 3u; ++phase) {
+            for (uint32_t i = 0; i < B; i += 32u) {
+                uint32_t bits = st->completed[phase][i >> 5u];
+                if (!bits) continue;
+                st->completed[phase][i >> 5u] = 0u;
+                while (bits) {
+                    const uint32_t s = i + __builtin_ctz(bits);
+                    bits &= bits - 1u;
+                    auto& b = blocks[s];
+                    if (phase == 1u) {
+                        if (b.kind) detail::u3_mset(shared2, s);
+                        else {
+                            detail::u3_mset(g2[b.expert], s);
+                            g2_mask |= 1u << b.expert;
+                        }
+                    } else {
+                        if (!b.kind) {
+                            const uint32_t ly = phase >> 1u;
+                            ++retired[ly][b.expert];
+                            update_free(ly, b.expert);
+                        }
+                        if (phase == 2u) {
+                            completion.complete(b);
+                            st->await_gen[s] = b.gen + 1u;
+                            ++completed;
+                        }
+                    }
+                }
+            }
+        }
+        const bool drain = dend && fifo.g1_issued == total;
+        if (drain && !send && !reserved && st->s_tail[0] == st->s_head[0] && st->s_tail[1] == st->s_head[1]) {
+            bool s_idle = true;
+            for (uint32_t d = 0; d < 2; ++d)
+                s_idle &= st->s_space[d] == __builtin_popcount(sm[d]) * kUnifiedSDepth;
+            if (s_idle) {
+                MemOps::store32(signal_ptr(ws, r.s_end, 0u), ep);
+                send = true;
+            }
+        }
+        if (dend && completed == total && wend && send && !unknown) {
+            if (MemOps::load32(error) || any_abort_active<MemOps>(cfg)) break;
+            MemOps::barrier_ddr();
+            MemOps::store32(signal_ptr(ws, r.g_end, 0u), ep);
+            wsg::issue<MemOps>(st, rings, true);
+            MemOps::barrier_ddr();
+            MemOps::store32(shutdown, 1u);
+            return;
+        }
 
-    if (!tail_drain_pub) {
-        MemOps::store32(sig_ptr(g_priv, kUnifiedTailDrainLine), 1u);
-    }
-    if (!w_end_pub && nw > 0u) {
-        MemOps::store32(sig_ptr(base_w_end, 0u), ep);
-    }
-    if (!s_end_pub && ns_work > 0u) {
-        MemOps::store32(sig_ptr(base_s_end, 0u), ep);
-    }
-    MemOps::barrier_ddr();
-    MemOps::store32(sig_ptr(base_g_end, 0u), ep);
-    for (uint32_t w = 0u; w < ng; ++w) {
-        if (((g_shutdown_sent_mask >> w) & 1u) != 0u) continue;
-        const uint32_t seq = g_tail[w] + 1u;
-        MemOps::store64(&g_ring_ptr(w)[(seq - 1u) & kUnifiedRingMask], unified_pack_g_shutdown_u64(seq));
-    }
-    if (!w_shut_sent) {
-        for (uint32_t wid = 0u; wid < nw; ++wid) {
-            const uint32_t seq = w_tail[wid] + 1u;
-            MemOps::store64(&w_ring_ptr(wid)[(seq - 1u) & kUnifiedRingMask], unified_pack_w_shutdown_u64(seq));
+        fifo.collect(g2_mask, g2, weights_ready[1], [](uint32_t) __aicore__ { return true; });
+        uint32_t capacity[2], runs[2]{};
+        for (uint32_t d = 0; d < 2; ++d) {
+            capacity[d] = st->g_space[d];
+            st->g_count[d] = 0u;
+            const uint32_t ready = st->s_tail[d] - st->s_head[d];
+            const uint32_t n = ready < st->s_space[d] ? ready : st->s_space[d];
+            st->s_count[d] = n;
+            reserved -= n;
+        }
+        st->w_allow = allowed;
+        auto open = [&](uint32_t s, uint32_t layer) __aicore__ {
+            auto& b = blocks[s];
+            b.layer = layer;
+            b.tiles = layer == 2u ? O : b.kind ? As : A;
+            b.split = !gm[0] ? 0u : !gm[1] ? b.tiles :
+                      half_domain_split_n(b.tiles, b.kind ? b.b : b.expert, parity);
+            b.next[0] = 0u;
+            b.next[1] = b.split;
+            b.flags = 0u;
+            if (!b.kind && !(unknown & (1u << b.expert)) &&
+                retired[layer - 1u][b.expert] + 1u == expected[b.expert])
+                b.flags = (cfg.reserved & 67108864u) ? 5u : 1u;
+            if (layer == 1u) reserved += b.tiles;
+        };
+        auto has_space = [&]() __aicore__ {
+            return (capacity[0] && runs[0] < kUnifiedJobCap) || (capacity[1] && runs[1] < kUnifiedJobCap);
+        };
+        // Each interval is exclusive. Cross-domain borrowing consumes the
+        // remaining suffix only after that job's two local assignments.
+        auto reserve = [&](uint32_t s) __aicore__ -> bool {
+            auto& b = blocks[s];
+            const bool steal = !(cfg.reserved & 262144u) &&
+                               (b.kind || !(cfg.reserved & 1048576u));
+            const bool tail_steal = (cfg.reserved & 2097152u) && drain;
+            for (uint32_t i = 0; i < (steal || tail_steal ? 4u : 2u); ++i) {
+                const uint32_t src = i & 1u;
+                const uint32_t d = src ^ (i >> 1u);
+                const uint32_t left = (src ? b.tiles : b.split) - b.next[src];
+                if (!left || !capacity[d] || runs[d] == kUnifiedJobCap) continue;
+                const uint32_t take = left < capacity[d] ? left : capacity[d];
+                auto& part = st->ranges[d][runs[d]++];
+                const uint32_t begin = st->g_count[d];
+                part.start = b.next[src] - begin;  // unsigned offset added to lane rank
+                part.end = begin + take;
+                part.word = unified_pack_g_u64(s, b.gen, b.expert, b.first, b.valid, 0u, b.layer, b.kind,
+                                                b.flags | ((i >> 1u) << 1u), 1u) & ((1ull << 56u) - 1u);
+                st->g_count[d] = begin + take;
+                capacity[d] -= take;
+                b.next[src] += take;
+            }
+            return b.next[0] == b.split && b.next[1] == b.tiles;
+        };
+
+        // FIFO admission is observed even when no worker has credit. Advance
+        // the head only after both domains have reserved its final tile.
+        while (has_space()) {
+            if (fifo.admitted == fifo.issued) {
+                if (!fifo.can_admit(dend, total)) break;
+                open(fifo.next_slot(), 2u);
+                ++fifo.admitted;
+            }
+            if (!reserve(fifo.slots[fifo.issued % kUnifiedMaxBlocks])) break;
+            ++fifo.issued;
+        }
+
+        uint32_t keep = 0u;
+        for (uint32_t j = 0; j < partial; ++j) {
+            const uint32_t s = pending[j];
+            if (!has_space() || !reserve(s)) pending[keep++] = static_cast<uint8_t>(s);
+            else if (blocks[s].layer == 1u) ++fifo.g1_issued;
+        }
+        partial = keep;
+        const bool all_routed = dend && discovered == total && fifo.issued + shared == total;
+        if (all_routed && !tail && drain) {
+            tail = true;
+            if (direct_y && (cfg.flags & kFlagEarlyPoolWReduce))
+                MemOps::store32(routed_tail_ready_ptr(ws, r), ep);
+        }
+        if (drain && !drain_published) {
+            drain_published = true;
+            MemOps::store32(unified_line_u32(ws, r.g_private, kUnifiedTailDrainLine), 1u);
+        }
+
+        while (has_space()) {
+            const uint32_t eligible = g1_mask & weights_ready[0];
+            uint32_t s, layer = 1u;
+            if ((shared1[0] | shared1[1]) && reserved + As <= kUnifiedSQCap) {
+                s = detail::u3_mfirst(shared1);
+                detail::u3_mclr(shared1, s);
+            } else if (eligible && reserved + A <= kUnifiedSQCap) {
+                const uint32_t e = __builtin_ctz(eligible);
+                s = detail::u3_mfirst(g1[e]);
+                detail::u3_mclr(g1[e], s);
+                if (!(g1[e][0] | g1[e][1])) g1_mask &= ~(1u << e);
+            } else if ((shared2[0] | shared2[1]) &&
+                       (all_routed || (!direct_y && (drain || discovered - completed + 1u >= B)))) {
+                s = detail::u3_mfirst(shared2);
+                detail::u3_mclr(shared2, s);
+                layer = 2u;
+            } else break;
+            open(s, layer);
+            if (!reserve(s)) pending[partial++] = static_cast<uint8_t>(s);
+            else if (layer == 1u) ++fifo.g1_issued;
+        }
+
+        // Poll cannot see a new tail until every lane has published its words.
+        if (st->g_count[0] || st->g_count[1] || st->s_count[0] || st->s_count[1] || !wend) {
+            wsg::issue<MemOps>(st, rings, false);
+            for (uint32_t d = 0; d < 2; ++d) st->s_head[d] += st->s_count[d];
+        } else {
+            MemOps::backoff(8u);
         }
     }
-    if (!s_shut_sent) {
-        for (uint32_t sid = 0u; sid < ns_work; ++sid) {
-            const uint32_t seq = s_tail[sid] + 1u;
-            MemOps::store64(&s_ring_ptr(sid)[(seq - 1u) & kUnifiedRingMask], unified_pack_s_shutdown_u64(seq));
-        }
-    }
-    MemOps::store32(sig_ptr(g_priv, kUnifiedShutdownLine), 1u);
+    MemOps::store32(shutdown, 2u);
     MemOps::barrier_ddr();
 }
 

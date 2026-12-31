@@ -71,14 +71,68 @@ NNODES=2 NODE_RANK="$NODE_RANK" MASTER_ADDR="$MASTER_ADDR" \
 多机比较需要所有节点通过，并记录 rank 0 的端口回读和每轮最慢 rank 的耗时。
 第三个目录可传入 dev M128 构建，追加独立 D/C 的同配置对照。
 
+#### 统一 WSG 的任务环和完成页
+
+`--wsg-unified 1` 借用最后一个 S AIV。调度核每轮用 32 个 SIMT 线程回收 G、W、S
+的累计完成序号，按序号展开本轮新增的任务，按 block 和阶段归并完成掩码。
+每个 G1 tile 完成即可进入对应域的 S 队列。标量负责 block 准入、FIFO 和两域的区间预留。
+SIMT 按各核的在途深度计算分配顺序，生成 G、S、W 任务字，直接写各核独占的 GM 槽。
+首轮、部分空闲和尾部排空使用相同的分配器。旧的分批下发和 S 计数开关已删除。
+
+| GM 区域 | 每个工作核预留 | 每核有效内容 | 64 个索引的总空间 |
+|---|---:|---|---:|
+| 任务环 | 128 B | 8 个 8 B 任务字，字内含队列代次 | 8 KiB |
+| 完成页 | 32 B | 一个 4 B 累计完成序号 | 2 KiB |
+
+两段分别位于 `g_private` 第 104 和第 72 行，每行 128 B。索引 0～31 属于 G，32～47
+属于 W，48～63 属于 S。32G、16W、15S 时最后一个索引空置。G 的在途上限为 M128
+每核 5 项、M256 每核 3 项，S 每核 2 项，W 每条链 1 项。任务区与完成区分开布局。
+另有最多 128 个 8 B 输入就绪字，按 block 槽索引，位于第 88 行起。
+最终完成 X 的生产者提交对应的输入字，保留其他消费者使用的 PlanReady 和 XReady。
+
+默认 SIMT 只探测有在途任务的核。`--wsg-mte2 1` 先将当前 2 KiB 完成页搬到 UB，
+等待 MTE2 完成后用同一套 SIMT 逻辑处理。两种读取均只处理超过 seen 且不超过 tail 的连续前缀。
+每核单独发布序号，允许同页内看到不同时间的进度。工作区沿用原大小，每次启动前需清零本地信号。
+五池入口让调度核和 Dispatch 在各自 AIV 上复用同一个静态 UB 窗口。
+
+调试见 [Stage 2 单卡三池对照测试](README.md#43-单卡调试统一调度核bs1024)。
+
+#### 单镜像任务队列
+
+在 `run_full5_distributed.py` 上加 `--task-mirror 1` 启用，默认关闭。该开关设置
+`w_pace_flags` 的 bit 14（16384），仅用于非统一的 SPSC-1W，可叠加 `--gmm2-fifo 1`。
+bit 12 的 SIMT scatter 与 MTE3 发布互斥。完成序号沿用原来的独立 128 B 行和读取策略。
+
+调度 AIV 在 UB 中维护一份 `uint64_t tasks[64][8]`。按核依次排列 G 的 32 行、W 和 S 各 16 行。
+每核 8 个任务槽连续占 64 B。SPSC-1W 只使用 G 行。GM 地址取 `g_private` 第 104 行
+起向上对齐到 512 B 的首地址，完整 4 KiB 落在原任务区内。队列更新不需要从 GM 读回。
+调度核使用 4,096 B 镜像和最多 576 B 的状态缓冲。五池入口让互斥的 Dispatch 和调度角色
+复用同一个静态 UB 窗口，每个 AIV 使用本核的存储。
+普通轮次有任务字变化时统一提交一次 4 KiB MTE3 写回，空轮跳过。启动批次和停机哨兵也走同一
+发布路径。下一轮可以先探测状态，重新修改镜像前等上次搬运完成。退出前也会排空搬运。
+
+该实验依赖目标平台对 512 B 对齐整块写的可见性保证。消费者仍按任务字高 8 位的代次
+判断是否可读，每条 64 bit 任务字必须完整可见。各核独立推进，无需 4 KiB 同时可见。
+部署到其他平台前需核对可见性条件。
+
+下面的同机对照使用每卡 BS1024 的 SPSC-1W，保持分块和其他参数相同。
+
+```bash
+for mirror in 0 1; do
+  python3 tests/megamoe_pooled/run_full5_distributed.py \
+    --build-dir "$build" --tokens 1024 --split32 1 --qp-ports mixed \
+    --combine-intra mesh --combine-ready-ring 1 --wsg-unified 0 \
+    --task-mirror "$mirror" --verify 1 --warmup 2 --iterations 12 --cold-l2 1
+done
+```
+
 #### GMM2 固定水线 FIFO 对照
 
-在 `run_full5_distributed.py` 加 `--gmm2-fifo 1` 即可启用。该选项设置
-`w_pace_flags` 的 bit 13（8192）。默认关闭，可在同一份二进制上比较。SPSC-1W 和
-统一 WSG 调度器都支持，M128 和 M256 均保留 3 个路由 block。
+统一 WSG 始终执行 FIFO。非统一 SPSC-1W 通过 `--gmm2-fifo 1` 设置
+`w_pace_flags` 的 bit 13（8192）启用，可在同一份二进制上比较。M128 和 M256 均保留 3 个路由 block。
 
 - 调度器观察到整个 block 的 SwiGLU 和对应的 W2 都已完成时才入队。SPSC-1W
-  检查所有切片的代次，开启 bit 5 时检查整块计数。WSG 统计剩余切片。
+  检查所有切片的代次，开启 bit 5 时检查整块计数。WSG 检查整块切片完成掩码。
   同一轮发现的多个 block 按本地专家号、槽号升序入队。
 - 3 个 Ready 时保留全部，4 个时放行队首 1 个，6 个时放行最早 3 个。
   GMM1 暂时缺任务时仍保留水线。两个域按 FIFO 顺序下发路由 GMM2 的 tile，

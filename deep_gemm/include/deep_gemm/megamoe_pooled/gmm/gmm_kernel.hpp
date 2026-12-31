@@ -1075,8 +1075,10 @@ __aicore__ inline void run_gmm_pool_external_dispatch(
 }
 
 // Dedicated AIV entry for external GMM scheduling (borrows 1 spare SwiGLU AIV so all 32 AICs compute)
-__aicore__ inline void run_gmm_dispatcher_aiv(const RunConfig& run, bool publish_idle_diag = false) {
-    run_gmm_dispatcher_worker<DeviceMemOps>(run, publish_idle_diag);
+__aicore__ inline void run_gmm_dispatcher_aiv(
+    const RunConfig& run, bool publish_idle_diag, TaskScratchPtr scratch
+) {
+    run_gmm_dispatcher_worker<DeviceMemOps>(run, publish_idle_diag, scratch);
     asc_sync_pipe(PIPE_ALL);
 }
 

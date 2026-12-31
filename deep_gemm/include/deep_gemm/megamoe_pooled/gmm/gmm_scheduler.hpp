@@ -139,8 +139,8 @@ inline constexpr uint32_t kSpscMaxInflight = 2u;
 static_assert((kSpscQueueDepth & kSpscQueueMask) == 0u && kSpscQueueDepth > kSpscMaxInflight);
 
 // Bit 27 (134217728): 1-Word 64-bit lock-free SPSC ring (8 x uint64_t inside spsc_slots[w][0].words[0..7],
-// depth = 3 inflight, 1 store64 push / 1 load64 pop, zero spsc_push_seq / want_seq / per-push DSB_DDR).
-inline constexpr uint32_t kSpsc1WQueueDepth = 8u;
+// default depth = 3, 1 load64 pop. The producer uses store64 or an opt-in 4 KiB mirror.
+inline constexpr uint32_t kSpsc1WQueueDepth = kUnifiedRingCap;
 inline constexpr uint32_t kSpsc1WQueueMask = kSpsc1WQueueDepth - 1u;
 inline constexpr uint32_t kSpsc1WMaxInflight = 3u;
 inline constexpr uint32_t kSpsc1WLayerShutdown = 3u;
@@ -2178,7 +2178,7 @@ struct GmmExecutorPrefetch {
 // -----------------------------------------------------------------------------
 // Bit 27 (134217728): Dedicated All-Local 1-Word 64-bit Lock-Free SPSC Dispatcher
 // Keeps all job/block/expert/AIC state on the single AIV (zero GM job_shadow/blocks/experts
-// round-trips, zero SIMT VF launch overhead, 1 store64 per pushed tile, depth = 3).
+// round-trips). Default push uses one store64 per tile. The mirror batches all pushes via MTE3.
 // -----------------------------------------------------------------------------
 struct Spsc1WActiveJob {
     uint32_t slot;
@@ -2372,10 +2372,16 @@ struct Spsc1WPacedStorage {
 template <>
 struct Spsc1WPacedStorage<false> {};
 
-template <typename MemOps, bool kEnablePacedExt>
-__attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl(const RunConfig& cfg) {
+template <typename MemOps, bool kEnablePacedExt, bool Mirror>
+__attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl(
+    const RunConfig& cfg, TaskScratchPtr scratch
+) {
     auto* const hdr = gmm_header_ptr(cfg);
     const uint64_t ws_base = cfg.workspace_base;
+    TaskRingPublisher<MemOps, Mirror> tasks{
+        task_ring_ptr(ws_base, cfg.regions.g_private, kUnifiedGRingLine, Mirror ? kWsgPaceFlagTaskMirror : 0u),
+        reinterpret_cast<decltype(TaskRingPublisher<MemOps, Mirror>::image)>(scratch)};
+    tasks.init();
     const uint32_t ep = cfg.epoch;
     const uint32_t B = cfg.shape.num_block_slots;
     const uint32_t L = cfg.shape.local_experts();
@@ -2390,7 +2396,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
     [[maybe_unused]] const bool use_simt_poll = !kEnablePacedExt || ((cfg.w_pace_flags & 256u) != 0u);
     const bool tail_shared_g2 = kEnablePacedExt && ((cfg.w_pace_flags & 1024u) != 0u);
     const bool shared_steal = kEnablePacedExt && ((cfg.w_pace_flags & 2048u) != 0u);
-    [[maybe_unused]] const bool use_simt_push = kEnablePacedExt && ((cfg.w_pace_flags & 4096u) != 0u);
+    [[maybe_unused]] const bool use_simt_push = !Mirror && kEnablePacedExt && ((cfg.w_pace_flags & 4096u) != 0u);
     const uint32_t act_ring_slots = kEnablePacedExt ? cfg.act_ring_slots : 0u;
     const uint32_t early_sh_cnt = kEnablePacedExt
         ? compute_early_shared_blocks(
@@ -2625,7 +2631,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
                             t.n_tile = n_tile;
                             t.flags = (pick_dom != w_dom[w])
                                 ? static_cast<uint32_t>(GmmTaskFlags::kIsCrossDomainSteal) : 0u;
-                            MemOps::store64(&spsc_1w_ring_ptr(hdr, w)[0], pack_spsc_1w_u64(t, 1u));
+                            tasks.store(kUnifiedGRingLine + w, 0, pack_spsc_1w_u64(t, 1u));
                             aic_slot_job[w][0] = static_cast<uint16_t>(pick_q);
                             pst.s.aic_slot_ntile[w][0] = static_cast<uint8_t>(n_tile);
                             aic_last_layer[w] = 1u;
@@ -2640,10 +2646,10 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
         }
     }
 
+    tasks.flush();  // Wave-0
 #ifdef __CCE__
-    constexpr uint32_t kSimtUbBytes = sizeof(Spsc1WSimtPollUb);
-    alignas(64) __ubuf__ uint8_t spsc_ub_buf[kSimtUbBytes];
-    auto* const spsc_ub = reinterpret_cast<__ubuf__ Spsc1WSimtPollUb*>(spsc_ub_buf);
+    static_assert(sizeof(Spsc1WSimtPollUb) <= kTaskPollBytes);
+    auto* const spsc_ub = reinterpret_cast<__ubuf__ Spsc1WSimtPollUb*>(scratch + kTaskMirrorBytes);
     {
         if (use_simt_poll) {
             asc_vf_call<vf_spsc1w_simt_poll_init>(cce::dim3(32u), spsc_ub);
@@ -3293,7 +3299,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
 #ifdef __CCE__
                 if (use_simt_push) {
                     if ((pass_mask & (pass_mask - 1u)) == 0u) {
-                        MemOps::store64(&spsc_1w_ring_ptr(hdr, last_w)[last_ridx], last_word);
+                        tasks.store(kUnifiedGRingLine + last_w, last_ridx, last_word);
                     } else {
                         asc_sync_data_barrier(DSB_UB);
                         asc_sync_notify(PIPE_S, PIPE_V, EVENT_ID6);
@@ -3346,7 +3352,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
                         } else
 #endif
                         {
-                            MemOps::store64(&spsc_1w_ring_ptr(hdr, w)[ridx], word);
+                            tasks.store(kUnifiedGRingLine + w, ridx, word);
                         }
                         any_pushed = true;
                     }
@@ -3385,12 +3391,12 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
                         pass_mask |= (1u << w);
                         last_w = w; last_ridx = ridx; last_word = word;
                     } else {
-                        MemOps::store64(&spsc_1w_ring_ptr(hdr, w)[ridx], word);
+                        tasks.store(kUnifiedGRingLine + w, ridx, word);
                     }
                 } else
 #endif
                 {
-                    MemOps::store64(&spsc_1w_ring_ptr(hdr, w)[ridx], word);
+                    tasks.store(kUnifiedGRingLine + w, ridx, word);
                 }
                 any_pushed = true;
             }
@@ -3451,7 +3457,9 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
             }
         }
         admit_jobs();
+        tasks.wait();
         (void)push_tiles();
+        tasks.flush();
     }
 #ifdef __CCE__
     {
@@ -3472,6 +3480,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
             poll_upstream();
         }
         admit_jobs();
+        tasks.wait();
         bool pushed = push_tiles();
         const bool harvested = harvest_done();
         if (harvested) {
@@ -3497,8 +3506,8 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
                         if (((pst.s.aic_shutdown_sent_mask >> w) & 1u) != 0u) continue;
                         if (aic_tail[w] - aic_done[w] < kSpsc1WQueueDepth - 1u) {
                             const uint32_t seq = aic_tail[w] + 1u;
-                            MemOps::store64(&spsc_1w_ring_ptr(hdr, w)[(seq - 1u) & kSpsc1WQueueMask],
-                                            pack_spsc_1w_shutdown_u64(seq));
+                            tasks.store(kUnifiedGRingLine + w, (seq - 1u) & kSpsc1WQueueMask,
+                                        pack_spsc_1w_shutdown_u64(seq));
                             pst.s.aic_shutdown_sent_mask |= (1u << w);
                         }
                     }
@@ -3506,6 +3515,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
             }
         }
 
+        tasks.flush();
         if (d_end_seen != 0u && completed_blocks >= nblocks && inflight_jobs == 0u &&
             (w_ring == 0u || (unknown_experts == 0u && w1_unknown == 0u && w2_unknown == 0u))) {
             break;
@@ -3539,6 +3549,7 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
         }
     }
 
+    tasks.wait();
     if (aborted) {
         MemOps::store32(&hdr->pool_shutdown.value, 2u);
         MemOps::barrier_ddr();
@@ -3558,19 +3569,28 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker_impl
             if (((pst.s.aic_shutdown_sent_mask >> w) & 1u) != 0u) continue;
         }
         const uint32_t seq = aic_tail[w] + 1u;
-        MemOps::store64(&spsc_1w_ring_ptr(hdr, w)[(seq - 1u) & kSpsc1WQueueMask],
-                        pack_spsc_1w_shutdown_u64(seq));
+        tasks.store(kUnifiedGRingLine + w, (seq - 1u) & kSpsc1WQueueMask,
+                    pack_spsc_1w_shutdown_u64(seq));
     }
+    tasks.flush();
+    tasks.wait();
     MemOps::store32(&hdr->pool_shutdown.value, 1u);
     MemOps::barrier_ddr();
 }
 
 template <typename MemOps>
-__attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(const RunConfig& cfg) {
-    if (__builtin_expect((cfg.w_pace_flags & ~kWsgPaceFlagGmm2Fifo) == 0u && cfg.act_ring_slots == 0u, 1)) {
-        run_gmm_spsc_1w_dispatcher_worker_impl<MemOps, false>(cfg);
+__attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_dispatcher_worker(
+    const RunConfig& cfg, TaskScratchPtr scratch
+) {
+    constexpr uint32_t basic_flags = kWsgPaceFlagGmm2Fifo | kWsgPaceFlagTaskMirror;
+    const bool basic = (cfg.w_pace_flags & ~basic_flags) == 0u && cfg.act_ring_slots == 0u;
+    if (cfg.w_pace_flags & kWsgPaceFlagTaskMirror) {
+        if (basic) run_gmm_spsc_1w_dispatcher_worker_impl<MemOps, false, true>(cfg, scratch);
+        else run_gmm_spsc_1w_dispatcher_worker_impl<MemOps, true, true>(cfg, scratch);
+    } else if (__builtin_expect(basic, 1)) {
+        run_gmm_spsc_1w_dispatcher_worker_impl<MemOps, false, false>(cfg, scratch);
     } else {
-        run_gmm_spsc_1w_dispatcher_worker_impl<MemOps, true>(cfg);
+        run_gmm_spsc_1w_dispatcher_worker_impl<MemOps, true, false>(cfg, scratch);
     }
 }
 
@@ -3617,22 +3637,35 @@ __attribute__((noinline)) __aicore__ void run_gmm_legacy_dispatcher_worker(
 
 template <typename MemOps>
 __aicore__ inline void run_gmm_dispatcher_worker(
-    const RunConfig& cfg, bool publish_idle_diag = false
+    const RunConfig& cfg, bool publish_idle_diag, TaskScratchPtr scratch
 ) {
     if (unified_wsg_eligible(cfg)) {
         const uint32_t ns_total = cfg.pool_map.pool_size[static_cast<uint32_t>(PoolId::kS)];
         const uint32_t ns_work = (ns_total > 1u) ? (ns_total - 1u) : 0u;
-        run_unified_wsg_dispatcher<MemOps>(cfg, ns_work);
+        run_unified_wsg_dispatcher<MemOps>(cfg, ns_work, scratch);
         if (MemOps::load32(&gmm_header_ptr(cfg)->worker_err_flag.value)) {
             publish_gmm_worker_fault<MemOps>(cfg);
         }
         return;
     }
     if (spsc_1w_eligible(cfg)) {
-        run_gmm_spsc_1w_dispatcher_worker<MemOps>(cfg);
+        run_gmm_spsc_1w_dispatcher_worker<MemOps>(cfg, scratch);
         return;
     }
     run_gmm_legacy_dispatcher_worker<MemOps>(cfg, publish_idle_diag);
+}
+
+// Standalone callers own their UB. Full5 passes its per-AIV Dispatch window.
+template <typename MemOps>
+__aicore__ inline void run_gmm_dispatcher_worker(
+    const RunConfig& cfg, bool publish_idle_diag = false
+) {
+#ifdef __CCE__
+    alignas(kTaskMirrorAlign) __ubuf__ uint8_t scratch[kTaskScratchBytes];
+#else
+    alignas(kTaskMirrorAlign) uint8_t scratch[kTaskScratchBytes];
+#endif
+    run_gmm_dispatcher_worker<MemOps>(cfg, publish_idle_diag, scratch);
 }
 
 template <typename MemOps, typename TileExecutor>
@@ -3641,8 +3674,11 @@ __attribute__((noinline)) __aicore__ void run_gmm_spsc_1w_worker(
 ) {
     auto* hdr = gmm_header_ptr(cfg);
     auto* local_stop_sig = signal_ptr(cfg.workspace_base, cfg.regions.local_stop, 0u);
-    __gm__ uint64_t* my_ring = spsc_1w_ring_ptr(hdr, worker_id);
-    __gm__ uint32_t* done_ptr = &hdr->spsc_status[worker_id].done_seq;
+    __gm__ uint64_t* my_ring = task_ring_ptr(
+        cfg.workspace_base, cfg.regions.g_private, kUnifiedGRingLine + worker_id, cfg.w_pace_flags);
+    __gm__ uint32_t* done_ptr = unified_wsg_eligible(cfg)
+        ? wsg_done_ptr(cfg.workspace_base, cfg.regions.g_private, worker_id)
+        : &hdr->spsc_status[worker_id].done_seq;
     const uint32_t B = cfg.shape.num_block_slots;
 
     uint32_t next_seq = 1u;

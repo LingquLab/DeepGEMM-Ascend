@@ -26,6 +26,8 @@ import time
 
 MAX_U32 = (1 << 32) - 1
 GMM2_FIFO = 1 << 13
+TASK_MIRROR = 1 << 14
+WSG_BULK_DONE = 1 << 18
 DEFAULT_BUILD_DIR = Path(__file__).resolve().parents[2] / ".build" / "pooled_full5"
 
 
@@ -120,6 +122,10 @@ def parse_args(argv=None):
                         help="Pool W baton-relay poll backoff code: 0=64, 1=256, 2=512, 3=1024 cycles")
     parser.add_argument("--wsg-unified", type=int, choices=(0, 1), default=0,
                         help="1 = enable unified 1-AIV SIMT scheduler for W+S+G (kWsgPaceFlagUnifiedSched)")
+    parser.add_argument("--wsg-mte2", type=int, choices=(0, 1), default=0,
+                        help="1 = read the current 2 KiB completion page with MTE2 in unified WSG")
+    parser.add_argument("--task-mirror", type=int, choices=(0, 1), default=0,
+                        help="1 = publish one worker-major 4 KiB UB task mirror via MTE3")
     parser.add_argument("--gmm2-fifo", type=int, choices=(0, 1), default=0,
                         help="1 = retain three fully ready routed GMM2 blocks until all GMM1 tiles are issued")
     parser.add_argument("--w-pace-cyc", type=int, default=0,
@@ -129,7 +135,9 @@ def parse_args(argv=None):
     parser.add_argument("--w-pace-flags", type=int, default=0,
                         help="bitmask: 1=fastE0, 2=W1 first victim, 16=flat W, 32=block ActReady, "
                              "64=depth 4 and early shutdown, 256=SIMT poll, 1024=tail shared G2, "
-                             "2048=shared steal, 4096=SIMT push, 8192=GMM2 FIFO, 32768=unified WSG")
+                             "2048=shared steal, 4096=SIMT push, 8192=GMM2 FIFO, "
+                             "16384=4 KiB task mirror, 32768=unified WSG, "
+                             "262144=WSG MTE2 completion page")
     parser.add_argument("--act-ring-slots", type=int, default=0,
                         help="0 = full B slots; >0 = compact activation ring mod act_ring_slots")
     parser.add_argument("--profile-dir", type=Path,
@@ -209,18 +217,30 @@ def parse_args(argv=None):
     if args.batch_metadata == "auto" and (args.route == "empty-last" or args.tokens == 0):
         args.batch_metadata = "0"
     unified = args.wsg_unified or (args.w_pace_flags & (1 << 15))
+    if args.wsg_mte2:
+        args.w_pace_flags |= WSG_BULK_DONE
+    if args.w_pace_flags & WSG_BULK_DONE and not unified:
+        parser.error("MTE2 completion polling requires unified WSG")
+    if args.w_pace_flags & ((1 << 16) | (1 << 17)):
+        parser.error("bits 16 and 17 were removed. Unified WSG always uses SIMT for issue and retirement")
+    if args.task_mirror:
+        args.w_pace_flags |= TASK_MIRROR
+    if unified and args.w_pace_flags & TASK_MIRROR:
+        parser.error("unified WSG publishes directly to worker rings")
+    if (args.w_pace_flags & TASK_MIRROR) and (args.w_pace_flags & 4096):
+        parser.error("MTE3 task mirror and SIMT push select different task publishers")
     if args.gmm2_fifo:
         args.w_pace_flags |= GMM2_FIFO
-    if args.w_pace_flags & GMM2_FIFO:
+    if unified or args.w_pace_flags & GMM2_FIFO:
         if args.act_ring_slots or 0 < args.block_slots <= 3:
             parser.error("GMM2 FIFO requires full activation storage and at least four block slots")
-    if unified or args.act_ring_slots or (args.w_pace_flags & (32 | GMM2_FIFO)):
+    if unified or args.act_ring_slots or (args.w_pace_flags & (32 | GMM2_FIFO | TASK_MIRROR)):
         if args.gmm_opt & 8 or args.ns < 2 or args.local_experts > 16 or args.block_slots > 128:
-            parser.error("WSG, block ActReady, FIFO and compact activations require an external dispatcher, L <= 16, B <= 128")
+            parser.error("WSG and one-word task options require an external dispatcher, L <= 16, B <= 128")
         if unified and (args.nw > 16 or args.ns > 16):
             parser.error("Unified WSG requires nw and ns <= 16")
         if not unified and not (args.gmm_opt & (1 << 27)):
-            parser.error("block ActReady, FIFO and compact activation require SPSC-1W or unified WSG")
+            parser.error("one-word task options require SPSC-1W or unified WSG")
     if args.act_ring_slots < 0 or (args.block_slots and args.act_ring_slots > args.block_slots):
         parser.error("--act-ring-slots must fit the block slots")
     if args.act_ring_slots > 0 and (args.gmm_opt & ((1 << 30) | (1 << 31))) != 0:

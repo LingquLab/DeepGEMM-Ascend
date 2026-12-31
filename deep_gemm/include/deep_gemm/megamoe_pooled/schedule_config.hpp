@@ -12,6 +12,30 @@ inline constexpr uint32_t kUnifiedMaxW = 16u;
 inline constexpr uint32_t kUnifiedMaxS = 16u;
 inline constexpr uint32_t kUnifiedMaxG = kMaxAICores;
 
+// Unified WSG uses the otherwise idle SPSC status lines 72..103. No
+// intersection with task words (104..167) or the Combine ring (200..215).
+inline constexpr uint32_t kWsgDoneStride = 32u;
+inline constexpr uint32_t kWsgDoneBytes = 64u * kWsgDoneStride;
+inline constexpr uint32_t kUnifiedGDoneLine = 72u;
+inline constexpr uint32_t kWsgInputOffset = kUnifiedGDoneLine * kSignalStrideBytes + kWsgDoneBytes;
+inline constexpr uint32_t kWsgWBase = 32u;
+inline constexpr uint32_t kWsgSBase = 48u;
+inline constexpr uint32_t kWsgShared = 31u;
+
+__aicore__ inline __gm__ uint32_t* wsg_done_ptr(uint64_t base, const RegionEntry& priv, uint32_t worker) {
+    return reinterpret_cast<__gm__ uint32_t*>(static_cast<uintptr_t>(
+        base + priv.offset + kUnifiedGDoneLine * kSignalStrideBytes + worker * kWsgDoneStride));
+}
+
+__aicore__ inline __gm__ uint64_t* wsg_input_ptr(uint64_t base, const RegionEntry& priv, uint32_t slot) {
+    return reinterpret_cast<__gm__ uint64_t*>(static_cast<uintptr_t>(base + priv.offset + kWsgInputOffset)) + slot;
+}
+
+__aicore__ inline uint64_t wsg_pack_input(uint32_t gen, uint32_t expert, uint32_t first, uint32_t valid) {
+    return (uint64_t{gen} << 48u) | (uint64_t{expert == kNone ? kWsgShared : expert} << 41u) |
+           (uint64_t{valid} << 32u) | first;
+}
+
 // Fixed-order W producers can otherwise stall on W2Free for a retained
 // block while G1 still needs a later W1. Keep the original order up to
 // the first W2 slot reuse, then issue remaining W1 before remaining W2.
@@ -71,9 +95,18 @@ __aicore__ inline bool uses_ready_ring(const RunConfig& cfg) {
 
 // The compact ring must leave space for routed work while the shared tail is held.
 __aicore__ inline bool valid_schedule(const RunConfig& cfg) {
-    if ((cfg.w_pace_flags & kWsgPaceFlagUnifiedSched) && !unified_wsg_eligible(cfg)) return false;
-    if ((cfg.w_pace_flags & 32u) && !uses_one_word_dispatcher(cfg)) return false;
-    if (cfg.w_pace_flags & kWsgPaceFlagGmm2Fifo) {
+    const bool unified = (cfg.w_pace_flags & kWsgPaceFlagUnifiedSched) != 0u;
+    if ((cfg.w_pace_flags & kWsgPaceFlagBulkDone) && !unified) return false;
+    if (unified) {
+        const auto& shape = cfg.shape;
+        if (!unified_wsg_eligible(cfg) || (cfg.w_pace_flags & kWsgPaceFlagTaskMirror) ||
+            shape.a_routed() > 31u || shape.a_shared() > 32u || shape.num_z_slices() > 31u ||
+            shape.hidden / kMxGroupSize >= 512u || shape.intermediate_hidden / kMxGroupSize >= 512u)
+            return false;
+    }
+    if ((cfg.w_pace_flags & (32u | kWsgPaceFlagTaskMirror)) && !uses_one_word_dispatcher(cfg)) return false;
+    if ((cfg.w_pace_flags & kWsgPaceFlagTaskMirror) && (cfg.w_pace_flags & 4096u)) return false;
+    if (unified || (cfg.w_pace_flags & kWsgPaceFlagGmm2Fifo)) {
         // Retained G2 blocks must not hold credits needed by a later G1.
         if (!uses_one_word_dispatcher(cfg) || cfg.act_ring_slots != 0u ||
             cfg.shape.num_block_slots <= kGmm2FifoReserve) return false;

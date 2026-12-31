@@ -149,6 +149,35 @@ g++ -std=c++20 -O2 -Ideep_gemm/include -I"${ASCEND_HOME_PATH}/include" \
 /tmp/wgs_stage2_npu_host /tmp/wgs_stage2_npu.o <idle_dev_id> all
 ```
 
+### 4.3 单卡调试统一调度核（BS1024）
+
+用上面的二进制单独选择 `unified`。默认 M128×N512。测 M256×N256 时，给
+`bisheng` 和 `g++` 同时添加 `-DDEEP_GEMM_POOLED_BLOCK_M=256 -DDEEP_GEMM_POOLED_BLOCK_N=256` 并重新编译。
+
+```bash
+/tmp/wgs_stage2_npu_host /tmp/wgs_stage2_npu.o <idle_dev_id> unified
+```
+
+主机预置 PlanReady、XReady、64 位输入就绪字、DEnd 和专家计数，每个 block 各占一个槽位。
+仅启动 32 个 G、16 个 W、15 个 S 和 1 个统一调度核，无需启动 D、C 或通信库。
+H=5120、I=2304，6 个路由专家、top-k=6、1 个共享专家。`unified` 模式下每个专家各有
+1024 行。`skewed` 模式用两个逻辑来源模拟偏斜，路由专家行数为 2048、0、1024、1024、
+1024、1024，仍在单卡执行。两个模式均启用 GMM2 固定水线 FIFO。
+
+程序交替运行 SIMT 直读和当轮 MTE2 读取完成页两种实现。可在模式之后传入同一分块的
+重构前 `wgs_stage2_npu.o`，其中需包含 `megamoe_pooled_wgs_unified` 入口。
+此时程序以旧二进制为独立参考，否则以当前 SIMT 直读为参考。
+
+```bash
+/tmp/wgs_stage2_npu_host /tmp/wgs_stage2_npu.o "$DEVICE" unified "$REFERENCE_OBJ"
+/tmp/wgs_stage2_npu_host /tmp/wgs_stage2_npu.o "$DEVICE" skewed "$REFERENCE_OBJ"
+```
+
+每种实现预热 4 次，计时 32 次。每次检查 WEnd、GEnd、SEnd、所有 GDone 和异常标志。
+首次预热和最后一次采样先覆盖 Z，再将所有有效 BF16 元素与参考结果逐位比较。
+`WGS_US` 仅统计三池联合内核的 ACL Event 时间，单位为微秒，恢复信号、清缓存和回读在计时区间外完成。
+该时间包含计算与调度的重叠，不能直接用作调度 AIV 的单轮耗时。
+
 ---
 
 ## 5. 阶段 3 四池联调（① D + ② W + ③ G + ④ S，Mock Free）

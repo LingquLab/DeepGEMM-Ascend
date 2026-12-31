@@ -8,7 +8,7 @@
 //     -L"${ASCEND_HOME_PATH}/lib64" -lascendcl -o /tmp/wgs_stage2_npu_host
 //
 // Run on idle NPU (e.g. device 0):
-//   /tmp/wgs_stage2_npu_host /tmp/wgs_stage2_npu.o 0 [func|bench|all]
+//   /tmp/wgs_stage2_npu_host /tmp/wgs_stage2_npu.o 0 [func|bench|all|unified|skewed [reference.o]]
 
 #include <acl/acl.h>
 #include <algorithm>
@@ -354,15 +354,16 @@ struct DeviceWgsContext {
 
     void allocate(uint32_t L, uint32_t F, uint32_t T, uint32_t Tmax, uint32_t H, uint32_t I,
                   uint32_t B, uint32_t ng, uint32_t nw, uint32_t ns, uint32_t epoch,
-                  float clamp_val = 7.0f, bool enable_abort_d = false) {
+                  float clamp_val = 7.0f, bool enable_abort_d = false, uint32_t topk = 1u,
+                  uint32_t sources = 1u) {
         ShapeConfig sh{};
-        sh.num_ranks = 1u;
+        sh.num_ranks = sources;
         sh.rank = 0u;
-        sh.num_experts = L;
+        sh.num_experts = L * sources;
         sh.num_shared_experts = F;
         sh.num_tokens = T;
         sh.num_max_tokens_per_rank = Tmax;
-        sh.num_topk = 1u;
+        sh.num_topk = topk;
         sh.hidden = H;
         sh.intermediate_hidden = I;
         sh.num_block_slots = B;
@@ -468,8 +469,18 @@ struct DeviceWgsContext {
             for (uint32_t m = 0u; m < sp.valid; ++m) {
                 rows[m].src_rank = 0u;
                 rows[m].token = sp.first + m;
-                rows[m].topk_pos = (sp.kind == static_cast<uint32_t>(BlockKind::kShared)) ? kNone : 0u;
-                rows[m].return_id = (sp.kind == static_cast<uint32_t>(BlockKind::kShared)) ? kNone : (b * 128u + m);
+                const bool shared = sp.kind == static_cast<uint32_t>(BlockKind::kShared);
+                rows[m].topk_pos = shared ? kNone : 0u;
+                rows[m].return_id = shared ? kNone : b * kBlockM + m;
+                if (!shared && host_cfg.shape.num_topk > 1u) {
+                    // Simulate source ranks in a single-card dispatch snapshot.
+                    const uint32_t tmax = host_cfg.shape.num_max_tokens_per_rank;
+                    rows[m].src_rank = rows[m].token / tmax;
+                    rows[m].token %= tmax;
+                    CHECK(rows[m].src_rank < host_cfg.shape.num_ranks);
+                    rows[m].topk_pos = sp.expert;
+                    rows[m].return_id = sp.expert * host_cfg.shape.num_max_tokens_per_rank + rows[m].token;
+                }
                 rows[m].alpha = (sp.kind == static_cast<uint32_t>(BlockKind::kShared))
                                     ? 1.0f
                                     : (m < sp.alphas.size() ? sp.alphas[m] : 1.0f);
@@ -477,6 +488,10 @@ struct DeviceWgsContext {
             if (sp.kind == static_cast<uint32_t>(BlockKind::kRouted)) ++ecnt[sp.expert];
             *signal_ptr(host_cfg.workspace_base, host_cfg.regions.plan_ready, s) = g;
             if (publish_xready) {
+                const auto& desc = block_slot_ptr(host_cfg.workspace_base, host_cfg.regions, s)->desc;
+                const uint64_t input = wsg_pack_input(g, desc.expert, desc.first, desc.valid);
+                auto* word = wsg_input_ptr(host_cfg.workspace_base, host_cfg.regions.g_private, s);
+                if (unified_wsg_eligible(dev_cfg)) *word = input;
                 *signal_ptr(host_cfg.workspace_base, host_cfg.regions.x_ready, s) = g;
             }
         }
@@ -964,17 +979,134 @@ static void run_benchmark(aclrtFuncHandle fn_wgs, aclrtStream stream) {
     ACL_CHECK(aclrtFree(d_flush));
 }
 
+// BS1024 balanced or skewed snapshot. Measure only the mixed kernel, with one actual
+// unified scheduler, 32 G, 16 W and 15 S workers. No communication runtime.
+static void run_unified_benchmark(aclrtFuncHandle fn, aclrtStream stream, aclrtFuncHandle baseline, bool skewed) {
+    constexpr uint32_t T = 1024u, L = 6u, H = 5120u, I = 2304u;
+    static_assert(T % kBlockM == 0u);
+    constexpr uint32_t blocks = (L + 1u) * (T / kBlockM);
+    constexpr uint32_t slots = blocks + 20u;
+    DeviceWgsContext ctx;
+    ctx.allocate(L, 1u, T, T, H, I, slots, 32u, 16u, 16u, 1u, 7.0f, false, L, skewed ? 2u : 1u);
+    auto& cfg = ctx.dev_cfg;
+    const auto& r = cfg.regions;
+    cfg.reserved = 3187397091u & ~3u;  // Full5 default --gmm-opt, flags 0/1 set in allocate()
+    cfg.flags = weights::kFlagWeightsRotateEnable | weights::kFlagWeightsRotateActive8 |
+                (2u << weights::kFlagWeightsRotateGranShift);
+    std::vector<BlockSpec> plan;
+    for (uint32_t t = 0; t < T; t += kBlockM) plan.push_back({1u, kNone, t, kBlockM, {}});
+    for (uint32_t t = 0; t < T; t += kBlockM) {
+        for (uint32_t e = 0; e < L; ++e) {
+            // In the skewed case source 1 contributes an extra T rows to
+            // expert 0, expert 1 is empty. Keep total work and BS fixed.
+            if (skewed && e == 1u) plan.push_back({0u, 0u, T + t, kBlockM, {}});
+            else plan.push_back({0u, e, t, kBlockM, {}});
+        }
+    }
+    cfg.w_pace_flags = kWsgPaceFlagUnifiedSched | kWsgPaceFlagGmm2Fifo;
+    CHECK(valid_schedule(cfg));
+    ctx.prepare_dispatch_snapshot(plan);
+    std::mt19937 rng(20261219u);
+    const uint8_t fp8[] = {0x00, 0x18, 0x20, 0x28, 0x30, 0x98, 0xa0, 0xa8};
+    for (auto* v : {&ctx.h_input_x, &ctx.h_shared_w1, &ctx.h_shared_w2}) {
+        for (auto& x : *v) x = fp8[rng() & 7u];
+    }
+    for (auto* v : {&ctx.h_w4_l1, &ctx.h_w4_l2}) {
+        for (auto& x : *v) x = static_cast<uint8_t>(rng() & 0xbbu);
+    }
+    std::memset(ctx.h_ws.data() + r.sf1.offset, 0x7f, r.sf1.bytes);
+    for (uint64_t i = 0; i < r.x1.bytes; ++i) ctx.h_ws[r.x1.offset + i] = fp8[rng() & 7u];
+    ctx.upload_all(stream);
+
+    const auto len = r.local_signal_zero_bytes;
+    auto* device = static_cast<uint8_t*>(ctx.d_ws);
+    auto* sig = device + r.local_signal_zero_begin;
+    constexpr size_t flush_bytes = 256ull << 20u;
+    void *initial = nullptr, *flush = nullptr;
+    ACL_CHECK(aclrtMalloc(&initial, len, ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMalloc(&flush, flush_bytes, ACL_MEM_MALLOC_HUGE_FIRST));
+    ACL_CHECK(aclrtMemcpy(initial, len, sig, len, ACL_MEMCPY_DEVICE_TO_DEVICE));
+    aclrtEvent ev0{}, ev1{};
+    ACL_CHECK(aclrtCreateEvent(&ev0));
+    ACL_CHECK(aclrtCreateEvent(&ev1));
+
+    std::printf("WGS_INPUT M=%u pattern=%s B=%u blocks=%u\n", kBlockM,
+                skewed ? "skewed" : "balanced", slots, blocks);
+    const int variants = baseline ? 3 : 2;
+    constexpr int warmup = 4, iters = 32;
+    constexpr size_t elements = size_t(blocks) * kBlockM * H;
+    CHECK(r.z.bytes >= elements * sizeof(uint16_t));
+    std::vector<uint16_t> reference, z(elements);
+    std::vector<float> elapsed[3];
+    for (int it = -warmup; it < iters; ++it) {
+        for (int i = 0; i < variants; ++i) {
+            const int v = (i + it + warmup) % variants;  // rotate order to limit clock/thermal bias
+            const bool old = baseline && v == 0;
+            cfg.w_pace_flags = kWsgPaceFlagUnifiedSched | kWsgPaceFlagGmm2Fifo |
+                               (v == variants - 1 ? kWsgPaceFlagBulkDone : 0u);
+            ACL_CHECK(aclrtMemcpyAsync(sig, len, initial, len, ACL_MEMCPY_DEVICE_TO_DEVICE, stream));
+            // Previous binaries used these bytes for the upper half of the G done lines.
+            if (old) {
+                auto* input = wsg_input_ptr(cfg.workspace_base, r.g_private, 0u);
+                ACL_CHECK(aclrtMemsetAsync(input, slots * 8u, 0, slots * 8u, stream));
+            }
+            const bool verify = it == -warmup || it == iters - 1;
+            if (verify) ACL_CHECK(aclrtMemsetAsync(device + r.z.offset, r.z.bytes, 0xff, r.z.bytes, stream));
+            ACL_CHECK(aclrtMemsetAsync(flush, flush_bytes, ((it + warmup) * variants + i) & 255, flush_bytes, stream));
+            ACL_CHECK(aclrtRecordEvent(ev0, stream));
+            launch_kernel(old ? baseline : fn, cfg, stream);
+            ACL_CHECK(aclrtRecordEvent(ev1, stream));
+            ACL_CHECK(aclrtSynchronizeEvent(ev1));
+            float ms = 0;
+            ACL_CHECK(aclrtEventElapsedTime(&ms, ev0, ev1));
+            if (it >= 0) elapsed[v].push_back(ms * 1000.0f);
+            ACL_CHECK(aclrtMemcpy(ctx.h_ws.data() + r.local_signal_zero_begin, len, sig, len, ACL_MEMCPY_DEVICE_TO_HOST));
+            const auto signal = [&](const RegionEntry& reg, uint32_t idx = 0u) {
+                return *signal_ptr(ctx.host_cfg.workspace_base, reg, idx);
+            };
+            CHECK(signal(r.w_end) == cfg.epoch && signal(r.g_end) == cfg.epoch && signal(r.s_end) == cfg.epoch);
+            for (uint32_t p = 0; p < kNumPools; ++p) CHECK(signal(r.abort_slots, p) == 0u);
+            for (uint32_t b = 0; b < blocks; ++b) CHECK(signal(r.g_done, b) == 1u);
+            if (verify) {
+                const size_t bytes = z.size() * sizeof(uint16_t);
+                ACL_CHECK(aclrtMemcpy(z.data(), bytes, device + r.z.offset, bytes, ACL_MEMCPY_DEVICE_TO_HOST));
+                if (reference.empty()) {
+                    CHECK(std::all_of(z.begin(), z.end(), [](uint16_t x) { return (x & 0x7f80u) != 0x7f80u; }));
+                    CHECK(std::any_of(z.begin(), z.end(), [](uint16_t x) { return (x & 0x7fffu) != 0u; }));
+                    reference = z;
+                }
+                CHECK(reference == z);
+                std::printf("WGS_VERIFY M=%u v=%d it=%d blocks=%u elements=%zu PASS\n", kBlockM, v, it, blocks, elements);
+            }
+        }
+    }
+    for (int v = 0; v < variants; ++v) {
+        auto& t = elapsed[v];
+        std::printf("WGS_US M=%u impl=%s", kBlockM, baseline && v == 0 ? "reference" :
+                    v == variants - 1 ? "mte2" : "unified");
+        for (float us : t) std::printf(" %.3f", us);
+        std::sort(t.begin(), t.end());
+        std::printf(" p50=%.3f p95=%.3f\n", (t[iters / 2 - 1] + t[iters / 2]) * 0.5f, t[iters * 95 / 100]);
+    }
+    ACL_CHECK(aclrtDestroyEvent(ev0));
+    ACL_CHECK(aclrtDestroyEvent(ev1));
+    ACL_CHECK(aclrtFree(flush));
+    ACL_CHECK(aclrtFree(initial));
+    ctx.free_all();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 3) {
-        std::fprintf(stderr, "Usage: %s <wgs_stage2_npu.o> <device_id> [func|bench|all]\n", argv[0]);
+        std::fprintf(stderr, "Usage: %s <wgs_stage2_npu.o> <device_id> [func|bench|all|unified|skewed [reference.o]]\n", argv[0]);
         return 2;
     }
     const char* bin_path = argv[1];
     const int dev_id = std::atoi(argv[2]);
     const std::string mode = (argc >= 4) ? argv[3] : "all";
+    if (mode != "func" && mode != "bench" && mode != "all" && mode != "unified" && mode != "skewed") return 2;
 
     ACL_CHECK(aclInit(nullptr));
     ACL_CHECK(aclrtSetDevice(dev_id));
@@ -993,6 +1125,18 @@ int main(int argc, char** argv) {
     }
     if (mode == "bench" || mode == "all") {
         run_benchmark(fn_wgs, stream);
+    }
+    if (mode == "unified" || mode == "skewed") {
+        aclrtFuncHandle fn_unified = nullptr;
+        ACL_CHECK(aclrtBinaryGetFunction(bin, "megamoe_pooled_wgs_unified", &fn_unified));
+        aclrtBinHandle ref_bin = nullptr;
+        aclrtFuncHandle reference = nullptr;
+        if (argc >= 5) {
+            ACL_CHECK(aclrtBinaryLoadFromFile(argv[4], nullptr, &ref_bin));
+            ACL_CHECK(aclrtBinaryGetFunction(ref_bin, "megamoe_pooled_wgs_unified", &reference));
+        }
+        run_unified_benchmark(fn_unified, stream, reference, mode == "skewed");
+        if (ref_bin) ACL_CHECK(aclrtBinaryUnLoad(ref_bin));
     }
 
     ACL_CHECK(aclrtBinaryUnLoad(bin));

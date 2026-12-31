@@ -1936,7 +1936,9 @@ struct Engine {
                         hits = run_sentinel_batch(sentinel_pending_mask, shift, true, safe_stream);
                     } else {
                         uint64_t ready_mask = 0u;
-                        const bool simt_ok = io.probe_sentinel_mask(sentinel_pending_mask, ready_mask);
+                        const bool use_simt_probe = !safe_stream || (sentinel_pending_count > 2u);
+                        const bool simt_ok = use_simt_probe &&
+                                             io.probe_sentinel_mask(sentinel_pending_mask, ready_mask);
                         if (!simt_ok) {
                             uint64_t rot = sentinel_pending_mask;
                             auto* cache = io.sentinel_cache();
@@ -1971,8 +1973,18 @@ struct Engine {
                     }
                     if (hits == 0u) {
                         if (safe_stream) {
-                            if (++empty_spins >= 16u || io.local_stopped(true)) return;
-                            if constexpr (requires { io.reduce_tail_backoff(); }) {
+                            const bool tight_tail = sentinel_dyn_exhausted && (sentinel_pending_count <= 4u);
+                            const uint32_t max_spins = tight_tail ? 32u : 16u;
+                            if (++empty_spins >= max_spins || io.local_stopped(true)) return;
+                            if (tight_tail) {
+                                if constexpr (requires { io.reduce_exhausted_backoff(); }) {
+                                    io.reduce_exhausted_backoff();
+                                } else if constexpr (requires { io.reduce_tail_backoff(); }) {
+                                    io.reduce_tail_backoff();
+                                } else {
+                                    io.sentinel_backoff();
+                                }
+                            } else if constexpr (requires { io.reduce_tail_backoff(); }) {
                                 io.reduce_tail_backoff();
                             } else {
                                 io.sentinel_backoff();
@@ -1989,7 +2001,8 @@ struct Engine {
                 // (never hoard extra chunks). Under kFlagCombineReduceSafeStream, stay
                 // inside reduce_sentinel() across back-to-back hit bursts (up to 8 iters)
                 // to avoid exiting to Engine::step() between consecutive C_ReduceHit bursts.
-                const uint32_t max_pre_iters = reduce_safe_stream_enabled() ? 8u : 1u;
+                const bool safe_stream = reduce_safe_stream_enabled();
+                const uint32_t max_pre_iters = safe_stream ? 8u : 1u;
                 for (uint32_t pre_it = 0u; pre_it < max_pre_iters; ++pre_it) {
                     if (sentinel_pending_count <= kSentinelDynMinTailChunk && !sentinel_dyn_exhausted) {
                         if (!claim_sentinel_dynamic_chunk(
@@ -2015,9 +2028,11 @@ struct Engine {
                     }
                     uint64_t ready_mask = 0u;
                     const uint32_t shift = sentinel_scan_cursor & 63u;
-                    const bool simt_ok = io.probe_sentinel_mask(probe_mask, ready_mask);
+                    const bool use_simt_probe =
+                        !safe_stream || ((probe_mask & (probe_mask - 1ull)) != 0ull && sentinel_pending_count > 2u);
+                    const bool simt_ok = use_simt_probe && io.probe_sentinel_mask(probe_mask, ready_mask);
                     if (!simt_ok) {
-                        // CPU fallback when SIMT VF is unavailable.
+                        // Scalar PIPE_S probe with item.probed resume (also CPU fallback).
                         uint64_t rot = probe_mask;
                         auto* cache = io.sentinel_cache();
                         while (rot) {
@@ -2033,7 +2048,7 @@ struct Engine {
                     if (ready_mask != 0ull) {
                         const bool was_first = !sentinel_ever_hit;
                         sentinel_ever_hit = true;
-                        if (was_first && simt_ok && probe_mask != sentinel_pending_mask) {
+                        if (was_first && probe_mask != sentinel_pending_mask && sentinel_pending_count > 2u) {
                             uint64_t full_ready = 0u;
                             if (io.probe_sentinel_mask(sentinel_pending_mask, full_ready)) {
                                 ready_mask = full_ready;
@@ -2053,8 +2068,15 @@ struct Engine {
                         }
                         return;
                     } else {
+                        const bool tight_tail = safe_stream && sentinel_dyn_exhausted && (sentinel_pending_count <= 4u);
                         if (!sentinel_ever_hit && !g_ended) {
                             io.sentinel_pre_arrival_backoff();
+                        } else if (tight_tail) {
+                            if constexpr (requires { io.reduce_exhausted_backoff(); }) {
+                                io.reduce_exhausted_backoff();
+                            } else {
+                                io.sentinel_backoff();
+                            }
                         } else if (!g_ended && !(send_early_reduce_enabled() && !data_done)) {
                             io.sentinel_backoff();
                             io.sentinel_backoff();
@@ -2063,6 +2085,11 @@ struct Engine {
                         }
                         if (send_early_reduce_enabled() && (!data_done || !notified)) {
                             poll_tail_send_finish();
+                            if (failed || data_done) return;
+                        }
+                        if (safe_stream && sentinel_ever_hit && pre_it + 1u < max_pre_iters) {
+                            if (io.local_stopped(true)) return;
+                            continue;
                         }
                         return;
                     }

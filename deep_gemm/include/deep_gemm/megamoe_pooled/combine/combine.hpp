@@ -94,6 +94,7 @@ struct DeviceIO {
     }
     __aicore__ void fast_send_backoff() const { DeviceMemOps::backoff(128u); }
     __aicore__ void reduce_tail_backoff() const { DeviceMemOps::backoff(500u); }
+    __aicore__ void reduce_exhausted_backoff() const { DeviceMemOps::backoff(96u); }
     __aicore__ bool has_pending_cq() const {
         return data.can_poll() || (has_mesh_queue() && mesh.can_poll());
     }

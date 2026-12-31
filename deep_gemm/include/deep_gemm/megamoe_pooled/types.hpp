@@ -302,6 +302,19 @@ struct RunConfig {
     uint64_t timeout_cycles;  // 0 = disabled or pool default wait timeout (ErrorCode::kWaitTimeout)
     uint32_t flags_ext;       // Extended feature flags (kFlagExt*, since RunConfig::flags bits 0..31 are full)
     uint32_t flags_ext_pad;
+
+    // Optional AIV read rate pacing & WGS scheduling optimizations (ABI v3; 0 = legacy default):
+    //   w_pace_period_cyc : Pool W HBM-read pacing period per K32 strip (8192 B FP4 read, keeping full K160 DMA chunks)
+    //   s_pace_period_cyc : Pool S L2-read pacing period per kTileM=32 (32 KiB) GU tile
+    //   w_pace_flags      : bit 0 (1)  = fast W1[0] (unthrottled expert 0 layer 0 for cold-start protection)
+    //                       bit 4 (16) = Pool W 1D flat (N*K32) strips + domain-local zero-atomic barrier + W1[e]->W2[e]
+    //                       bit 5 (32) = Pool S immediate flush + 1-word atomic block_act_done + AIC skip K-loop ActReady
+    //                       bit 6 (64) = SPSC-1W depth=4 + per-n_tile SafeWDrop + GMM2 priority + early shutdown sentinel
+    //   act_ring_slots    : 0 = full B slots for GU/X2/SF2; >0 = compact activation ring mod act_ring_slots
+    uint32_t w_pace_period_cyc;
+    uint32_t s_pace_period_cyc;
+    uint32_t w_pace_flags;
+    uint32_t act_ring_slots;
 };
 
 }  // namespace deep_gemm::megamoe_pooled

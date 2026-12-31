@@ -117,6 +117,16 @@ def parse_args(argv=None):
                         help="1 = strict drain_writes + completion before baton handoff")
     parser.add_argument("--w-rotate-backoff", type=int, choices=(0, 1, 2, 3), default=0,
                         help="Pool W baton-relay poll backoff code: 0=64, 1=256, 2=512, 3=1024 cycles")
+    parser.add_argument("--wsg-unified", type=int, choices=(0, 1), default=0,
+                        help="1 = enable unified 1-AIV SIMT scheduler for W+S+G (kWsgPaceFlagUnifiedSched)")
+    parser.add_argument("--w-pace-cyc", type=int, default=0,
+                        help="Pool W K32 pacing period in cycles (1 GHz; 0=off, e.g. 585 for 14 GB/s)")
+    parser.add_argument("--s-pace-cyc", type=int, default=0,
+                        help="Pool S GU-tile pacing period in cycles (1 GHz; 0=off)")
+    parser.add_argument("--w-pace-flags", type=int, default=0,
+                        help="bitmask: 1=fastE0, 16=flat_dom_w, 32=s_atomic_act, 64=spsc_d4_safedrop_earlyshut")
+    parser.add_argument("--act-ring-slots", type=int, default=0,
+                        help="0 = full B slots; >0 = compact activation ring mod act_ring_slots")
     parser.add_argument("--profile-dir", type=Path,
                         help="directory for cluster summary & Perfetto Chrome Trace JSONs (default: <run_log_dir>/profile)")
     parser.add_argument("--timeout", type=int, default=300, help="per-node timeout in seconds")
@@ -173,6 +183,8 @@ def parse_args(argv=None):
     fused_dc32 = bool(args.split32 or (args.nd == 32 and args.nc == 0))
     if fused_dc32:
         args.split32 = 1
+        if args.local_ranks != 8:
+            parser.error("Split32 requires 8 ranks per node")
         if world not in (32, 64):
             parser.error("--split32 fused D+C requires world=32 or 64 (e.g. --nnodes 4/8 --local-ranks 8)")
         if args.nd != 32 or args.nc != 0:
@@ -187,6 +199,18 @@ def parse_args(argv=None):
         c_send = combine_send_workers(args.nc)
         if args.nd + 1 + c_send + 1 > 32:
             parser.error(f"nd ({args.nd}) + c_send ({c_send}) + 2 exceeds 32 shared TileXR QPs")
+    unified = args.wsg_unified or (args.w_pace_flags & (1 << 15))
+    if unified or args.act_ring_slots or (args.w_pace_flags & 32):
+        if args.gmm_opt & 8 or args.ns < 2 or args.local_experts > 16 or args.block_slots > 128:
+            parser.error("WSG and compact activation modes require an external dispatcher, L <= 16, B <= 128")
+        if unified and (args.nw > 16 or args.ns > 16):
+            parser.error("Unified WSG requires nw and ns <= 16")
+        if not unified and not (args.gmm_opt & (1 << 27)):
+            parser.error("block ActReady and compact activation require SPSC-1W or unified WSG")
+    if args.act_ring_slots < 0 or (args.block_slots and args.act_ring_slots > args.block_slots):
+        parser.error("--act-ring-slots must fit the block slots")
+    if args.act_ring_slots > 0 and (args.gmm_opt & ((1 << 30) | (1 << 31))) != 0:
+        parser.error("--act-ring-slots cannot be combined with WPool Ring2/3 under interleaved distributed Dispatch")
     if args.combine_intra == "mesh" and not fused_dc32:
         parser.error("--combine-intra mesh requires --split32 1")
     if not 1 <= args.iterations <= MAX_U32 or not 0 <= args.warmup < args.iterations:
@@ -250,6 +274,16 @@ def launch_plan(args, resolved_profile_dir=None):
                 "--w-rotate-strict", str(args.w_rotate_strict),
                 "--w-rotate-backoff", str(args.w_rotate_backoff),
             ])
+        if args.wsg_unified:
+            cmd.extend(["--wsg-unified", str(args.wsg_unified)])
+        if args.w_pace_cyc:
+            cmd.extend(["--w-pace-cyc", str(args.w_pace_cyc)])
+        if args.s_pace_cyc:
+            cmd.extend(["--s-pace-cyc", str(args.s_pace_cyc)])
+        if args.w_pace_flags:
+            cmd.extend(["--w-pace-flags", str(args.w_pace_flags)])
+        if args.act_ring_slots:
+            cmd.extend(["--act-ring-slots", str(args.act_ring_slots)])
         if args.shared_emit != "swiglu":
             cmd.extend(["--shared-emit", args.shared_emit])
         if args.split32:

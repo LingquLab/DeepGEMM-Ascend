@@ -211,6 +211,11 @@ struct Full5Options {
     uint32_t w_rotate_fast_e0 = 0u;   // 1=all W AIVs expand task 0 (W1[0]) before rotating
     uint32_t w_rotate_strict = 0u;    // 1=drain_writes + publish before baton handoff
     uint32_t w_rotate_backoff = 0u;   // 0=64, 1=256, 2=512, 3=1024 poll backoff cycles
+    uint32_t wsg_unified = 0u;        // 1=enable unified 1-AIV SIMT W+S+G scheduler (kWsgPaceFlagUnifiedSched)
+    uint32_t w_pace_cyc = 0u;         // Pool W K32 pacing period in cycles (1 GHz; 0=unthrottled, ~585=14 GB/s)
+    uint32_t s_pace_cyc = 0u;         // Pool S GU-tile pacing period in cycles (1 GHz; 0=unthrottled)
+    uint32_t w_pace_flags = 0u;       // bitmask: 1=fastE0, 16=flat_dom_w, 32=s_atomic_act, 64=spsc_d4_safedrop_earlyshut
+    uint32_t act_ring_slots = 0u;     // 0=full B slots; >0=compact activation ring mod act_ring_slots
     uint32_t timeout = 300u;
     bool fp32 = false;
     bool rms = false;
@@ -292,6 +297,7 @@ struct Full5Options {
         require(effective_tmax() >= tokens && effective_tmax() > 0u, "--tmax must be >= --tokens and > 0");
         require(ng >= 1u && ng <= p::kMaxAICores, "--ng must be in [1, 32]");
         if (fused_dc32()) {
+            require(local_ranks == 8u, "Split32 requires 8 ranks per node");
             require(d::is_split32_supported_ranks(world()), "--split32 fused D+C requires world=32 or 64");
             require(nd == p::kFusedDispatchCombinePoolSize && nc == 0u,
                     "--split32 fused D+C requires nd=32 and nc=0 (Combine runs on last 32 AIVs after Dispatch)");
@@ -322,6 +328,10 @@ struct Full5Options {
                 "--w-rotate-fast-e0 and --w-rotate-strict must be 0 or 1");
         require(w_rotate_backoff <= 3u,
                 "--w-rotate-backoff must be in [0, 3]");
+        require(wsg_unified <= 1u,
+                "--wsg-unified must be 0 or 1");
+        require(!(act_ring_slots > 0u && p::wpool_ring_slots(gmm_opt & ~3u) != 0u),
+                "--act-ring-slots cannot be combined with WPool Ring2/3 under interleaved distributed Dispatch");
         require(clock_align_lead_us >= 1000u && clock_align_lead_us <= 9000000u,
                 "--clock-align-lead-us must be in [1000, 9000000]");
         require(timeout >= 1u && timeout <= UINT32_MAX / 1000u, "invalid --timeout");
@@ -394,6 +404,11 @@ Full5Options parse_args(int argc, char** argv) {
         else if (k == "--w-rotate-fast-e0") o.w_rotate_fast_e0 = parse_u32(v);
         else if (k == "--w-rotate-strict") o.w_rotate_strict = parse_u32(v);
         else if (k == "--w-rotate-backoff") o.w_rotate_backoff = parse_u32(v);
+        else if (k == "--wsg-unified") o.wsg_unified = parse_u32(v);
+        else if (k == "--w-pace-cyc") o.w_pace_cyc = parse_u32(v);
+        else if (k == "--s-pace-cyc") o.s_pace_cyc = parse_u32(v);
+        else if (k == "--w-pace-flags") o.w_pace_flags = parse_u32(v);
+        else if (k == "--act-ring-slots") o.act_ring_slots = parse_u32(v);
         else if (k == "--timeout") o.timeout = parse_u32(v);
         else throw std::runtime_error("unknown option: " + k);
     }
@@ -2016,13 +2031,14 @@ void execute(Runtime& rt, const Full5Options& o) {
     const uint32_t E = world * o.local_experts;
 
     // Cross-rank launch contract check before interpreting any remote regions.
-    const std::array<uint64_t, 34> contract{
+    const std::array<uint64_t, 39> contract{
         o.nnodes, o.local_ranks, o.tokens, Tmax, o.local_experts, o.topk, o.shared, o.hidden,
         o.intermediate, B, o.ng, o.nw, o.nd, o.ns, o.nc, o.verify, o.warmup, o.iterations,
         o.clock_align, o.cold_l2, o.profile, uint64_t{o.fp32}, uint64_t{o.rms},
         uint64_t{o.qp_ports == "six"}, o.split32, o.rank_cq, o.shared_fixpipe_atomic,
         o.gmm_tail_flush, o.combine_prebuild, o.combine_ro_noso,
-        o.combine_reduce_safe, o.combine_fast_send, o.combine_fast_finish, o.combine_ready_ring};
+        o.combine_reduce_safe, o.combine_fast_send, o.combine_fast_finish, o.combine_ready_ring,
+        o.wsg_unified, o.w_pace_cyc, o.s_pace_cyc, o.w_pace_flags, o.act_ring_slots};
     for (const auto& peer : rt.gather(contract)) {
         require(peer == contract, "rank configuration mismatch across cluster");
     }
@@ -2085,6 +2101,10 @@ void execute(Runtime& rt, const Full5Options& o) {
     if (o.combine_fast_finish != 0u) {
         run.flags |= p::kFlagCombineFastFinish;
     }
+    run.w_pace_period_cyc = o.w_pace_cyc;
+    run.s_pace_period_cyc = o.s_pace_cyc;
+    run.w_pace_flags = o.w_pace_flags | (o.wsg_unified != 0u ? p::kWsgPaceFlagUnifiedSched : 0u);
+    run.act_ring_slots = o.act_ring_slots;
 
     const auto d_priv = d::recommended_dispatch_private_sizes(
         run.shape, false, 0u, 0u, 0u, d::kDefaultPayloadBatchRows, 0u, p::kMaxAIVCores, fused);
@@ -2095,20 +2115,18 @@ void execute(Runtime& rt, const Full5Options& o) {
     priv.d_recv_inbox_bytes = d_priv.d_recv_inbox_bytes;
     priv.w_private_bytes = w::required_w_private_bytes(o.nw, o.profile != 0u);
     priv.g_private_bytes = p::gmm_private_bytes(B, o.local_experts);
-    if (o.combine_ready_ring != 0u &&
-        ((run.reserved & 8u) == 0u) &&
-        run.pool_map.pool_size[static_cast<uint32_t>(p::PoolId::kS)] >= 2u &&
-        p::spsc_1w_eligible(run) &&
-        B <= 128u &&
-        priv.g_private_bytes >= p::kCombineReadyRingMinGPrivateBytes) {
-        run.flags_ext |= p::kFlagExtCombineReadyRing;
-    }
     priv.s_private_bytes = p::kSwigluPrivateSyncBytes;
     priv.c_private_progress_bytes = c_priv.c_private_progress_bytes;
     priv.c_send_staging_bytes = c_priv.c_send_staging_bytes;
     priv.c_return_ctrl_bytes = c_priv.c_return_ctrl_bytes;
 
     require(p::build_region_table(run.shape, priv, run.regions), "build_region_table failed");
+    if (o.shared_emit == "swiglu" && o.shared) run.flags |= p::kFlagSwigluEmitEarlyShared;
+    require(p::valid_schedule(run), "unsupported WSG/ActReady/activation-ring configuration");
+    if (o.combine_ready_ring && p::uses_one_word_dispatcher(run) &&
+        run.regions.g_private.bytes >= p::kCombineReadyRingMinGPrivateBytes) {
+        run.flags_ext |= p::kFlagExtCombineReadyRing;
+    }
     run.workspace_bytes = run.regions.total_bytes;
 
     const uint64_t ws_aligned = align128(run.workspace_bytes);

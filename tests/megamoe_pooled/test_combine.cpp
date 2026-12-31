@@ -295,7 +295,8 @@ struct IO {
     }
     mutable uint32_t ready_ring_loads = 0u;
     bool uses_combine_ready_ring() const {
-        return c::combine_ready_ring_eligible(run);
+        // This replay supplies its own ring producer, without a G pool.
+        return (run.flags_ext & kFlagExtCombineReadyRing) != 0u;
     }
     uint64_t load_ready_ring(uint32_t idx) const {
         ++ready_ring_loads;

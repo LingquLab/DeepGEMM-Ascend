@@ -2,6 +2,8 @@
 # Copyright (c) 2026, DeepGEMM Ascend contributors.
 """Unit tests for the full 5-pool distributed launcher (EP8 / EP32 / EP64)."""
 
+import contextlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
@@ -116,12 +118,13 @@ class Full5LauncherTest(unittest.TestCase):
         self.assertEqual(argv_ovr[argv_ovr.index("--w-rotate") + 1], "0")
         self.assertNotIn("--w-rotate-gran", argv_ovr)
 
-        # Explicit custom Ring2 + KeepZ + w-rotate=4 + out_fm_first tuning
+        # Explicit custom Ring2 + KeepZ + w-rotate=4 + out_fm_first tuning + wsg-unified=1
         args = launcher.parse_args([
             "--nnodes", "8", "--local-ranks", "8", "--master-addr", "192.0.2.10",
             "--split32", "1", "--send-order", "out_fm_first",
             "--gmm-opt", "2113655271", "--w-rotate", "4", "--w-rotate-gran", "3",
-            "--w-rotate-fast-e0", "1", "--w-rotate-backoff", "1", "--dry-run",
+            "--w-rotate-fast-e0", "1", "--w-rotate-backoff", "1", "--wsg-unified", "1",
+            "--w-pace-cyc", "585", "--w-pace-flags", "81", "--dry-run",
         ])
         plan = launcher.launch_plan(args)
         argv0 = plan["processes"][0]["argv"]
@@ -131,6 +134,21 @@ class Full5LauncherTest(unittest.TestCase):
         self.assertEqual(argv0[argv0.index("--w-rotate-gran") + 1], "3")
         self.assertEqual(argv0[argv0.index("--w-rotate-fast-e0") + 1], "1")
         self.assertEqual(argv0[argv0.index("--w-rotate-backoff") + 1], "1")
+        self.assertEqual(argv0[argv0.index("--wsg-unified") + 1], "1")
+        self.assertEqual(argv0[argv0.index("--w-pace-cyc") + 1], "585")
+        self.assertEqual(argv0[argv0.index("--w-pace-flags") + 1], "81")
+        self.assertNotIn("--wsg-unified", argv_def)
+        self.assertNotIn("--w-pace-cyc", argv_def)
+
+        # Static b-modulo --act-ring-slots cannot combine with WPool Ring2/3 under interleaved Dispatch
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf), self.assertRaises(SystemExit):
+            launcher.parse_args([
+                "--nnodes", "8", "--node-rank", "0", "--local-ranks", "8",
+                "--master-addr", "192.0.2.10",
+                "--split32", "1", "--act-ring-slots", "32", "--dry-run",
+            ])
+        self.assertIn("--act-ring-slots", err_buf.getvalue())
 
 
 if __name__ == "__main__":

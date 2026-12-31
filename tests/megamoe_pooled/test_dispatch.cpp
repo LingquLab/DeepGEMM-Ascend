@@ -2703,6 +2703,41 @@ void test_seeded_route_reuse() {
     std::printf("[PASS] test_seeded_route_reuse\n");
 }
 
+void test_split32_ep32_routes() {
+    constexpr uint32_t ranks = 32u;
+    for (auto mode : {SendOrderMode::kFlat, SendOrderMode::kHalf16OutFmFirst, SendOrderMode::kHalf16InFirst}) {
+        for (uint32_t expert = 0; expert < 12; ++expert) {
+            uint32_t rx_two[ranks]{};
+            for (uint32_t r = 0; r < ranks; ++r) {
+                uint32_t fm = 0, two = 0, six = 0;
+                for (uint32_t peer = 0; peer < ranks; ++peer) {
+                    if (peer == r) continue;
+                    const auto target = split32_route_target(mode, r, peer, expert, ranks);
+                    CHECK(target.worker < 16u && target.sq_slot < 2u);
+                    CHECK(target.is_fm == same_node_8p(r, peer));
+                    if (target.is_fm) {
+                        CHECK(target.phase == 0u && target.sq_slot == 1u);
+                        CHECK(target.worker >= 8u && target.worker <= 14u);
+                        ++fm;
+                    } else {
+                        CHECK(target.phase == peer_send_phase(mode, r, peer));
+                        if (target.sq_slot) {
+                            CHECK(target.worker < 8u);
+                            ++rx_two[peer];
+                            ++two;
+                        } else {
+                            ++six;
+                        }
+                    }
+                }
+                CHECK(fm == 7u && two == 6u && six == 18u);
+            }
+            for (auto count : rx_two) CHECK(count == 6u);
+        }
+    }
+    std::puts("[PASS] test_split32_ep32_routes");
+}
+
 void test_split32_half16_and_16_8_7_balance() {
     constexpr uint32_t R = 64u;
     constexpr uint32_t L = 6u;
@@ -3034,6 +3069,7 @@ int main() {
     test_weight_round_send_order();
     test_mte_send_cursor();
     test_seeded_route_reuse();
+    test_split32_ep32_routes();
     test_split32_half16_and_16_8_7_balance();
     test_host_cached_dispatch_layout();
     std::printf("ALL MegaMoE v2 Dispatch host tests PASSED.\n");

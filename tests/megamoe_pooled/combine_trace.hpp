@@ -405,6 +405,30 @@ struct Observer : c::DeviceIO {
             ++sent_wait_cnt;
         }
     }
+    __aicore__ void reduce_tail_backoff() {
+        reduce_step_t0 = 0u;
+        if (pre_wait_active) {
+            emit_event(pre_wait_t0, pre_wait_t1, CombineTraceKind::kPreArrivalWait, pre_wait_cnt, 0u);
+            pre_wait_active = false;
+            pre_wait_cnt = 0u;
+        }
+        const auto t0 = wt != nullptr ? now() : 0u;
+        Base::reduce_tail_backoff();
+        if (wt != nullptr) {
+            const auto t1 = now();
+            if (!sent_wait_active) {
+                sent_wait_active = true;
+                sent_wait_t0 = t0;
+                sent_wait_cnt = 0u;
+            }
+            sent_wait_t1 = t1;
+            ++sent_wait_cnt;
+        }
+    }
+    __aicore__ bool probe_sentinel_mask(uint64_t pending_mask, uint64_t& ready_mask) {
+        reduce_step_t0 = 0u;
+        return Base::probe_sentinel_mask(pending_mask, ready_mask);
+    }
     __aicore__ void sentinel_startup_backoff() {
         reduce_step_t0 = 0u;
         const auto t0 = wt != nullptr ? now() : 0u;

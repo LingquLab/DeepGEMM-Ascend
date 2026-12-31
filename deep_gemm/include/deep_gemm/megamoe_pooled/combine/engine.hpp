@@ -2089,18 +2089,27 @@ struct Engine {
                 poll_tail_send_finish();
                 if (failed) return;
             }
+            const bool safe_stream = reduce_safe_stream_enabled();
+            const uint32_t dmode = ded_reduce_mode();
             auto check_zero_probe_ready = [&]() __aicore__ -> bool {
                 if (is_sender) return data_done;
                 if (id >= g.send) {
                     const uint32_t s_peer = (id - g.send) % g.send;
-                    return (io.private_load_relaxed(p.data_done + s_peer) == run.epoch) ||
-                           (io.private_load_relaxed(p.data_done) == run.epoch);
+                    if ((io.private_load_relaxed(p.data_done + s_peer) == run.epoch) ||
+                        (io.private_load_relaxed(p.data_done) == run.epoch)) {
+                        return true;
+                    }
+                    // Promote to speculative zero-probe ping-pong (guarded by safe_stream
+                    // 2-miss SIMT fallback) as soon as g_end flips after first hit,
+                    // eliminating the ~4.6 us post-g_end / pre-dd probe gap on slowest cores.
+                    if (is_combine_ded_static(dmode) && sentinel_ever_hit &&
+                        (io.load_relaxed(run.regions.g_end) == run.epoch)) {
+                        return true;
+                    }
                 }
                 return false;
             };
             bool zero_probe_stream = check_zero_probe_ready();
-            const bool safe_stream = reduce_safe_stream_enabled();
-            const uint32_t dmode = ded_reduce_mode();
             if (!zero_probe_stream) {
                 // Pre-data_done early streaming on R/W/S:
                 // Under ded_reduce static modes (2/3), all 21-22 strided tokens are

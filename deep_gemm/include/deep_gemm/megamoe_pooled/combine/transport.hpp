@@ -492,59 +492,115 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
     __ubuf__ uint32_t* out_ready) {
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
     uint32_t ready_lo = 0u, ready_hi = 0u;
-    if (mask_lo != 0u) {
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        const uint32_t mask = (pass == 0u) ? mask_lo : mask_hi;
+        if (mask == 0u) continue;
         bool ok = false;
-        if ((mask_lo & (1u << lane)) != 0u) {
-            auto* item = cache + lane;
-            const uint32_t tok = item->token;
+        if ((mask & (1u << lane)) != 0u) {
+            auto* item = cache + (pass * 32u + lane);
             const uint32_t cnt = item->count;
-            ok = true;
-            if (has_shared) {
-                auto* p = reinterpret_cast<__gm__ uint32_t*>(
-                    sh_tail_base + uint64_t{tok} * row_stride);
-                if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16)
-                    ok = false;
-            }
-            if (ok) {
-                for (uint32_t k = 0u; k < cnt; ++k) {
-                    const uint32_t id = item->ids[k];
+            uint32_t pm = item->probed;
+            const bool need_sh = (has_shared != 0u) && ((pm & 0x80u) == 0u);
+            if (cnt <= 6u) {
+                // Parallel non-blocking issue: launch all unverified tail loads
+                // back-to-back (1 HBM RTT instead of 6 serial RTTs) and cache
+                // arrived experts in item->probed[0..5,7] to cut repeat HBM traffic.
+                const bool n0 = (0u < cnt) && ((pm & 1u) == 0u);
+                const bool n1 = (1u < cnt) && ((pm & 2u) == 0u);
+                const bool n2 = (2u < cnt) && ((pm & 4u) == 0u);
+                const bool n3 = (3u < cnt) && ((pm & 8u) == 0u);
+                const bool n4 = (4u < cnt) && ((pm & 16u) == 0u);
+                const bool n5 = (5u < cnt) && ((pm & 32u) == 0u);
+                uint32_t v_sh = 0u;
+                uint32_t v0 = 0u, v1 = 0u, v2 = 0u, v3 = 0u, v4 = 0u, v5 = 0u;
+                if (need_sh) {
+                    v_sh = COMBINE_SENTINEL_PROBE_LOAD_U32(reinterpret_cast<__gm__ uint32_t*>(
+                        sh_tail_base + uint64_t{item->token} * row_stride));
+                }
+                if (n0) {
+                    v0 = COMBINE_SENTINEL_PROBE_LOAD_U32(reinterpret_cast<__gm__ uint32_t*>(
+                        ret_tail_base + uint64_t{item->ids[0]} * row_stride));
+                }
+                if (n1) {
+                    v1 = COMBINE_SENTINEL_PROBE_LOAD_U32(reinterpret_cast<__gm__ uint32_t*>(
+                        ret_tail_base + uint64_t{item->ids[1]} * row_stride));
+                }
+                if (n2) {
+                    v2 = COMBINE_SENTINEL_PROBE_LOAD_U32(reinterpret_cast<__gm__ uint32_t*>(
+                        ret_tail_base + uint64_t{item->ids[2]} * row_stride));
+                }
+                if (n3) {
+                    v3 = COMBINE_SENTINEL_PROBE_LOAD_U32(reinterpret_cast<__gm__ uint32_t*>(
+                        ret_tail_base + uint64_t{item->ids[3]} * row_stride));
+                }
+                if (n4) {
+                    v4 = COMBINE_SENTINEL_PROBE_LOAD_U32(reinterpret_cast<__gm__ uint32_t*>(
+                        ret_tail_base + uint64_t{item->ids[4]} * row_stride));
+                }
+                if (n5) {
+                    v5 = COMBINE_SENTINEL_PROBE_LOAD_U32(reinterpret_cast<__gm__ uint32_t*>(
+                        ret_tail_base + uint64_t{item->ids[5]} * row_stride));
+                }
+                ok = true;
+                if (need_sh) {
+                    if (static_cast<uint16_t>(v_sh >> 16u) != kCombineSentinelBF16) pm |= 0x80u;
+                    else ok = false;
+                }
+                if (n0) {
+                    if (static_cast<uint16_t>(v0 >> 16u) != kCombineSentinelBF16) pm |= 1u;
+                    else ok = false;
+                }
+                if (n1) {
+                    if (static_cast<uint16_t>(v1 >> 16u) != kCombineSentinelBF16) pm |= 2u;
+                    else ok = false;
+                }
+                if (n2) {
+                    if (static_cast<uint16_t>(v2 >> 16u) != kCombineSentinelBF16) pm |= 4u;
+                    else ok = false;
+                }
+                if (n3) {
+                    if (static_cast<uint16_t>(v3 >> 16u) != kCombineSentinelBF16) pm |= 8u;
+                    else ok = false;
+                }
+                if (n4) {
+                    if (static_cast<uint16_t>(v4 >> 16u) != kCombineSentinelBF16) pm |= 16u;
+                    else ok = false;
+                }
+                if (n5) {
+                    if (static_cast<uint16_t>(v5 >> 16u) != kCombineSentinelBF16) pm |= 32u;
+                    else ok = false;
+                }
+                if (pm != item->probed) item->probed = static_cast<uint8_t>(pm);
+            } else {
+                ok = true;
+                if (need_sh) {
                     auto* p = reinterpret_cast<__gm__ uint32_t*>(
-                        ret_tail_base + uint64_t{id} * row_stride);
-                    if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16) {
+                        sh_tail_base + uint64_t{item->token} * row_stride);
+                    if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) != kCombineSentinelBF16)
+                        pm |= 0x80u;
+                    else
                         ok = false;
-                        break;
+                }
+                if (ok) {
+                    for (uint32_t k = 0u; k < cnt; ++k) {
+                        if (k < 7u && ((pm & (1u << k)) != 0u)) continue;
+                        const uint32_t id = item->ids[k];
+                        auto* p = reinterpret_cast<__gm__ uint32_t*>(
+                            ret_tail_base + uint64_t{id} * row_stride);
+                        if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) != kCombineSentinelBF16) {
+                            if (k < 7u) pm |= (1u << k);
+                        } else {
+                            ok = false;
+                            break;
+                        }
                     }
                 }
+                if (pm != item->probed) item->probed = static_cast<uint8_t>(pm);
             }
         }
-        ready_lo = asc_ballot(ok);
-    }
-    if (mask_hi != 0u) {
-        bool ok = false;
-        if ((mask_hi & (1u << lane)) != 0u) {
-            auto* item = cache + (32u + lane);
-            const uint32_t tok = item->token;
-            const uint32_t cnt = item->count;
-            ok = true;
-            if (has_shared) {
-                auto* p = reinterpret_cast<__gm__ uint32_t*>(
-                    sh_tail_base + uint64_t{tok} * row_stride);
-                if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16)
-                    ok = false;
-            }
-            if (ok) {
-                for (uint32_t k = 0u; k < cnt; ++k) {
-                    const uint32_t id = item->ids[k];
-                    auto* p = reinterpret_cast<__gm__ uint32_t*>(
-                        ret_tail_base + uint64_t{id} * row_stride);
-                    if (static_cast<uint16_t>(COMBINE_SENTINEL_PROBE_LOAD_U32(p) >> 16u) == kCombineSentinelBF16) {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-        }
-        ready_hi = asc_ballot(ok);
+        const uint32_t bits = asc_ballot(ok);
+        if (pass == 0u) ready_lo = bits;
+        else ready_hi = bits;
     }
     if (lane == 0u) {
         out_ready[0] = ready_lo;

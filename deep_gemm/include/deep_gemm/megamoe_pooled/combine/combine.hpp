@@ -135,16 +135,16 @@ struct DeviceIO {
         return true;
     }
     // Hybrid SIMT/scalar pending-mask poll on contiguous 128B private epoch slots:
-    // uses 1-warp SIMT when > 4 workers remain (clearing 40+ finished bits in 1 shot),
-    // and drops to pure scalar loads when <= 4 remain (0 SIMT launch / fence / DSB_UB,
+    // uses 1-warp SIMT when > 6 workers remain (clearing 40+ finished bits in 1 shot),
+    // and drops to pure scalar loads when <= 6 remain (0 SIMT launch / fence / DSB_UB,
     // ~0.2 us reaction latency on the final straggler).
     __aicore__ uint64_t poll_private_pending_mask(uint64_t first, uint64_t pending_mask) const {
         if (pending_mask == 0ull) return 0ull;
         uint32_t rem = 0u;
         for (uint64_t tmp = pending_mask; tmp != 0ull; tmp &= (tmp - 1ull)) {
-            if (++rem > 4u) break;
+            if (++rem > 6u) break;
         }
-        if (rem <= 4u || !async_mte || !mte_ops.ub.simt) {
+        if (rem <= 6u || !async_mte || !mte_ops.ub.simt) {
             uint64_t still = 0ull;
             uint64_t m = pending_mask;
             while (m != 0ull) {

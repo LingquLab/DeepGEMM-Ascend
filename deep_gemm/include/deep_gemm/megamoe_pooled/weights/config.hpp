@@ -29,6 +29,16 @@ inline constexpr uint32_t kFlagWeightsRotateFastE0 = 1u << 23;
 inline constexpr uint32_t kFlagWeightsRotateBackoffShift = 24u;
 inline constexpr uint32_t kFlagWeightsRotateBackoffMask = 0x3u;
 
+static_assert(
+    ((kFlagWeightsRotateEnable | (kFlagWeightsRotateGranMask << kFlagWeightsRotateGranShift) |
+      kFlagWeightsRotateActive8 | kFlagWeightsRotateStrictHandoff | kFlagWeightsRotateFastE0 |
+      (kFlagWeightsRotateBackoffMask << kFlagWeightsRotateBackoffShift)) &
+     (kFlagSwigluEmitEarlyShared | kFlagFusedDispatchCombine32 | kFlagCombineFullmesh7x1 |
+      kFlagGmmDirectSharedAtomicY | kFlagEarlyPoolWReduce | kFlagCombineSendEarlyReduce |
+      kFlagGmmTailFlushOnShared | kFlagCombinePrebuildWqe | kFlagCombineRoUnsignaledWqe |
+      kFlagCombineReduceSafeStream | kFlagCombineFastSendLoop | kFlagCombineFastFinish)) == 0u,
+    "RunConfig::flags bit collision between weights/config.hpp and constants.hpp");
+
 __aicore__ constexpr uint32_t decode_rotate_gran(uint32_t flags) {
     const uint32_t raw = (flags >> kFlagWeightsRotateGranShift) & kFlagWeightsRotateGranMask;
     return raw == 0u ? 2u : raw;
@@ -335,6 +345,9 @@ struct WeightsPlan {
     uint32_t intermediate_hidden;
     uint32_t reserved;
     uint32_t flags;
+    uint32_t w_pace_period_cyc;
+    uint32_t w_pace_flags;
+    uint32_t w_stagger_id;
     RotateChainInfo rot;
 
     uint64_t workspace_base;
@@ -360,6 +373,7 @@ struct WeightsPlan {
     RegionEntry local_stop;
     RegionEntry peer_abort;
     RegionEntry w_private;
+    RegionEntry g_private;
 
     __aicore__ constexpr uint32_t layer_n(uint32_t layer_idx) const {
         return layer_idx == 0u ? (2u * intermediate_hidden) : hidden;
@@ -410,6 +424,9 @@ __aicore__ inline void load_weights_plan(const RunConfig& run, WeightsPlan& plan
     plan.intermediate_hidden = run.shape.intermediate_hidden;
     plan.reserved = run.reserved;
     plan.flags = run.flags;
+    plan.w_pace_period_cyc = run.w_pace_period_cyc;
+    plan.w_pace_flags = run.w_pace_flags;
+    plan.w_stagger_id = 0u;
     plan.rot = RotateChainInfo{};
 
     plan.workspace_base = run.workspace_base;
@@ -440,6 +457,7 @@ __aicore__ inline void load_weights_plan(const RunConfig& run, WeightsPlan& plan
     copy_region_scalar(run.regions.local_stop, plan.local_stop);
     copy_region_scalar(run.regions.peer_abort, plan.peer_abort);
     copy_region_scalar(run.regions.w_private, plan.w_private);
+    copy_region_scalar(run.regions.g_private, plan.g_private);
 }
 
 __aicore__ inline void load_weights_plan_gm(__gm__ const RunConfig* run, WeightsPlan& plan) {
@@ -453,6 +471,9 @@ __aicore__ inline void load_weights_plan_gm(__gm__ const RunConfig* run, Weights
     plan.intermediate_hidden = run->shape.intermediate_hidden;
     plan.reserved = run->reserved;
     plan.flags = run->flags;
+    plan.w_pace_period_cyc = run->w_pace_period_cyc;
+    plan.w_pace_flags = run->w_pace_flags;
+    plan.w_stagger_id = 0u;
     plan.rot = RotateChainInfo{};
 
     plan.workspace_base = run->workspace_base;
@@ -489,12 +510,14 @@ __aicore__ inline void load_weights_plan_gm(__gm__ const RunConfig* run, Weights
     copy_gm_region(run->regions.local_stop, plan.local_stop);
     copy_gm_region(run->regions.peer_abort, plan.peer_abort);
     copy_gm_region(run->regions.w_private, plan.w_private);
+    copy_gm_region(run->regions.g_private, plan.g_private);
 }
 
 __aicore__ inline void load_weights_plan(
     const RunConfig& run, WeightsPlan& plan, uint32_t local_id, uint32_t pool_size
 ) {
     load_weights_plan(run, plan);
+    plan.w_stagger_id = local_id;
     if ((plan.flags & kFlagWeightsRotateEnable) != 0u) {
         const uint32_t active_per_dom = (plan.flags & kFlagWeightsRotateActive8) != 0u ? 4u : 2u;
         plan.rot = resolve_rotate_chain(run.pool_map, local_id, pool_size, active_per_dom);
@@ -505,6 +528,7 @@ __aicore__ inline void load_weights_plan_gm(
     __gm__ const RunConfig* run, WeightsPlan& plan, uint32_t local_id, uint32_t pool_size
 ) {
     load_weights_plan_gm(run, plan);
+    plan.w_stagger_id = local_id;
     if ((plan.flags & kFlagWeightsRotateEnable) != 0u) {
         const uint32_t active_per_dom = (plan.flags & kFlagWeightsRotateActive8) != 0u ? 4u : 2u;
         plan.rot = resolve_rotate_chain_gm(&run->pool_map, local_id, pool_size, active_per_dom);

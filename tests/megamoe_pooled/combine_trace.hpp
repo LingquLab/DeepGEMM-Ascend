@@ -425,9 +425,10 @@ struct Observer : c::DeviceIO {
             ++sent_wait_cnt;
         }
     }
-    __aicore__ bool probe_sentinel_mask(uint64_t pending_mask, uint64_t& ready_mask) {
+    __aicore__ bool probe_sentinel_mask(uint64_t pending_mask, uint64_t& ready_mask,
+                                        bool parallel = true) {
         reduce_step_t0 = 0u;
-        return Base::probe_sentinel_mask(pending_mask, ready_mask);
+        return Base::probe_sentinel_mask(pending_mask, ready_mask, parallel);
     }
     __aicore__ void sentinel_startup_backoff() {
         reduce_step_t0 = 0u;

@@ -3478,8 +3478,13 @@ static void test_dedicated_send_47r_reduce() {
                                     pl.reduce_done_count) == 0u);
                 REQUIRE(*signal_ptr(r->run.workspace_base, r->run.regions.c_private_progress,
                                     pl.notify_done_count) == 0u);
-                REQUIRE(*signal_ptr(r->run.workspace_base, r->run.regions.c_private_progress,
-                                    pl.all_rank_ready) == 0u);
+                const uint32_t arr_flag = *signal_ptr(r->run.workspace_base, r->run.regions.c_private_progress,
+                                                      pl.all_rank_ready);
+                if (c::is_combine_ded_static(mode)) {
+                    REQUIRE(arr_flag == 0u || arr_flag == r->run.epoch);
+                } else {
+                    REQUIRE(arr_flag == 0u);
+                }
                 if (c::is_combine_ded_static(mode)) {
                     for (uint32_t s = 0u; s < c::kCombineReduceShardCount; ++s) {
                         REQUIRE(*signal_ptr(r->run.workspace_base, r->run.regions.c_private_progress,

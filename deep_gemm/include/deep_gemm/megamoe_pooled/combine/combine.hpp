@@ -1322,7 +1322,12 @@ struct DeviceIO {
         return reinterpret_cast<__ubuf__ const uint32_t*>(static_cast<uintptr_t>(full_map_offset))[
             tok * run.shape.num_topk + k];
     }
-    __aicore__ bool probe_sentinel_mask(uint64_t pending_mask, uint64_t& ready_mask) const {
+    __aicore__ bool routed_tail_ready() const {
+        return ((run.flags & kFlagEarlyPoolWReduce) != 0u) &&
+               (DeviceMemOps::load32(routed_tail_ready_ptr(run.workspace_base, run.regions)) == run.epoch);
+    }
+    __aicore__ bool probe_sentinel_mask(uint64_t pending_mask, uint64_t& ready_mask,
+                                        bool parallel = true) const {
         ready_mask = 0u;
         if (!pending_mask) return true;
         if (!async_mte) return false;
@@ -1344,7 +1349,7 @@ struct DeviceIO {
             static_cast<uint32_t>(pending_mask),
             static_cast<uint32_t>(pending_mask >> 32u),
             ret_tail_base, sh_tail_base, row_stride,
-            probe_sh ? 1u : 0u, out);
+            probe_sh ? 1u : 0u, out, parallel ? 1u : 0u);
         fence<PIPE_V, PIPE_S>(7u);
         asc_sync_data_barrier(DSB_UB);
         __asm__ __volatile__("" ::: "memory");
@@ -1386,6 +1391,20 @@ struct DeviceIO {
     }
     __aicore__ void sentinel_backoff() const { DeviceMemOps::backoff(kSentinelQuietBackoffCycles); }
     __aicore__ void sentinel_pre_arrival_backoff() const {
+        if (is_combine_ded_reduce(run)) {
+            // Interruptible pre-arrival wait (~10 us budget, ~2 us wake granularity):
+            // exits immediately once routed_tail_ready, first_arrival (p.all_rank_ready),
+            // or g_end flips so R0..R15 never oversleep ~17 us past W0_15/SwiGLU entry!
+            for (uint32_t s = 0u; s < 5u; ++s) {
+                DeviceMemOps::backoff(2000u);
+                if (routed_tail_ready() ||
+                    private_load_relaxed(p.all_rank_ready) == run.epoch ||
+                    load_relaxed(run.regions.g_end) == run.epoch) {
+                    return;
+                }
+            }
+            return;
+        }
         DeviceMemOps::backoff(kSentinelPreArrivalBackoffCycles);
     }
     __aicore__ void sentinel_startup_backoff() const { DeviceMemOps::backoff(kSentinelStartupBackoffCycles); }

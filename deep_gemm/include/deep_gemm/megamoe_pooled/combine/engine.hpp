@@ -2113,14 +2113,15 @@ struct Engine {
             if (!zero_probe_stream) {
                 // Pre-data_done early streaming on R/W/S:
                 // Under ded_reduce static modes (2/3), all 21-22 strided tokens are
-                // preloaded in UB (unthrottled e908c57 baseline + 6-way parallel SIMT
-                // probe with item->probed bitmask).
-                //   - mode 2 (ded2_g_spec): full 22-bit parallel probe before g_end,
-                //     promoting directly to speculative zero-probe ping-pong at g_end
-                //     (eliminating the ~4.6 us post-g_end / pre-dd probe gap).
-                //   - mode 3 (ded3_streak_spec): additionally promotes to speculative
-                //     zero-probe ping-pong before g_end whenever sentinel_streak >= 2
-                //     (falling back to parallel 1-warp SIMT probe on 2 consecutive misses).
+                // preloaded in UB and promote to speculative zero-probe ping-pong at
+                // g_end (eliminating the ~4.6 us post-g_end / pre-dd probe gap).
+                //   - R0..R15 pre-arrival fix: rotate 4-bit anchor across all pending
+                //     tokens AND wake immediately on routed_tail_ready or shared
+                //     first_arrival (p.all_rank_ready == epoch), eliminating +18 us
+                //     R0_15 C_PreArrivalWait oversleep stragglers!
+                //   - mode 2 (ded2_fix_par): 6-way parallel SIMT probe + probed cache always
+                //   - mode 3 (ded3_fix_ser_pre_g): serial early-break + probed cache before
+                //     g_end (zero SharedGMM2 HBM burst), 6-way parallel + zero-probe at g_end.
                 const bool ded_static = is_combine_ded_static(dmode);
                 const uint32_t pre_refill_wm = (dmode == kCombineDedReduceShard8)
                     ? 2u
@@ -2138,41 +2139,42 @@ struct Engine {
                         if (sentinel_dyn_exhausted) break;
                         return;
                     }
-                    if (dmode == kCombineDedReduceStaticW32 && sentinel_streak >= 2u) {
-                        const uint32_t sh = sentinel_scan_cursor & 63u;
-                        const uint32_t spec_hits =
-                            run_sentinel_batch(sentinel_pending_mask, sh, true, true);
-                        if (sentinel_pending_mask == 0ull && sentinel_dyn_exhausted) break;
-                        if (check_zero_probe_ready()) {
-                            zero_probe_stream = true;
-                            break;
-                        }
-                        if (spec_hits > 0u) {
-                            sentinel_ever_hit = true;
-                            if (pre_it + 1u < max_pre_iters) {
-                                if (io.local_stopped(true)) return;
-                                continue;
-                            }
-                            return;
-                        }
-                        // 2 consecutive misses reset sentinel_streak to 0; fall through to parallel probe.
-                    }
                     const bool g_ended = (io.load_relaxed(run.regions.g_end) == run.epoch);
+                    if (ded_static && !sentinel_ever_hit) {
+                        bool arrived_any = (io.private_load_relaxed(p.all_rank_ready) == run.epoch);
+                        if constexpr (requires { io.routed_tail_ready(); }) {
+                            if (io.routed_tail_ready()) arrived_any = true;
+                        }
+                        if (arrived_any || g_ended) sentinel_ever_hit = true;
+                    }
                     const uint32_t shift = sentinel_scan_cursor & 63u;
                     uint64_t probe_mask = sentinel_pending_mask;
                     if (!sentinel_ever_hit && !g_ended) {
                         const uint32_t anchor_limit =
                             (run.shape.num_shared_experts && !io.uses_shared_atomic_y()) ? 1u : 4u;
-                        uint64_t rem_bits = sentinel_pending_mask;
+                        uint64_t rot = (ded_static && shift)
+                            ? ((sentinel_pending_mask >> shift) | (sentinel_pending_mask << (64u - shift)))
+                            : sentinel_pending_mask;
                         probe_mask = 0u;
-                        for (uint32_t a = 0u; a < anchor_limit && rem_bits != 0ull; ++a) {
-                            const uint32_t bit = first_set_bit(rem_bits);
-                            probe_mask |= uint64_t{1} << bit;
-                            rem_bits &= ~(uint64_t{1} << bit);
+                        uint32_t last_idx = shift;
+                        for (uint32_t a = 0u; a < anchor_limit && rot != 0ull; ++a) {
+                            const uint32_t bit = first_set_bit(rot);
+                            rot &= ~(uint64_t{1} << bit);
+                            const uint32_t idx = ded_static ? ((bit + shift) & 63u) : bit;
+                            probe_mask |= uint64_t{1} << idx;
+                            last_idx = idx;
                         }
+                        if (ded_static) sentinel_scan_cursor = (last_idx + 1u) & 63u;
                     }
                     uint64_t ready_mask = 0u;
-                    const bool simt_ok = io.probe_sentinel_mask(probe_mask, ready_mask);
+                    const bool use_par_probe =
+                        (dmode != kCombineDedReduceStaticW32) || g_ended;
+                    bool simt_ok = false;
+                    if constexpr (requires { io.probe_sentinel_mask(0ull, ready_mask, true); }) {
+                        simt_ok = io.probe_sentinel_mask(probe_mask, ready_mask, use_par_probe);
+                    } else {
+                        simt_ok = io.probe_sentinel_mask(probe_mask, ready_mask);
+                    }
                     if (!simt_ok) {
                         // CPU fallback when SIMT VF is unavailable.
                         uint64_t rot = probe_mask;
@@ -2190,11 +2192,18 @@ struct Engine {
                     if (ready_mask != 0ull) {
                         const bool was_first = !sentinel_ever_hit;
                         sentinel_ever_hit = true;
+                        if (ded_static && was_first) {
+                            io.private_store_relaxed(p.all_rank_ready, run.epoch);
+                        }
                         if (was_first && simt_ok && probe_mask != sentinel_pending_mask) {
                             uint64_t full_ready = 0u;
-                            if (io.probe_sentinel_mask(sentinel_pending_mask, full_ready)) {
-                                ready_mask = full_ready;
+                            bool full_ok = false;
+                            if constexpr (requires { io.probe_sentinel_mask(0ull, full_ready, true); }) {
+                                full_ok = io.probe_sentinel_mask(sentinel_pending_mask, full_ready, use_par_probe);
+                            } else {
+                                full_ok = io.probe_sentinel_mask(sentinel_pending_mask, full_ready);
                             }
+                            if (full_ok) ready_mask = full_ready;
                         }
                         if (ready_mask != 0ull) {
                             run_sentinel_batch(ready_mask, shift, false, false);

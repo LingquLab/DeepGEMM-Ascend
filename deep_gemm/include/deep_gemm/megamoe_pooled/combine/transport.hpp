@@ -489,7 +489,8 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
     uint32_t mask_lo, uint32_t mask_hi,
     uint64_t ret_tail_base, uint64_t sh_tail_base,
     uint32_t row_stride, uint32_t has_shared,
-    __ubuf__ uint32_t* out_ready) {
+    __ubuf__ uint32_t* out_ready,
+    uint32_t parallel_mode = 1u) {
     const uint32_t lane = static_cast<uint32_t>(threadIdx.x);
     uint32_t ready_lo = 0u, ready_hi = 0u;
     for (uint32_t pass = 0u; pass < 2u; ++pass) {
@@ -501,7 +502,7 @@ __simt_vf__ __aicore__ __launch_bounds__(32) inline void vf_probe_sentinel_batch
             const uint32_t cnt = item->count;
             uint32_t pm = item->probed;
             const bool need_sh = (has_shared != 0u) && ((pm & 0x80u) == 0u);
-            if (cnt <= 6u) {
+            if (parallel_mode != 0u && cnt <= 6u) {
                 // Parallel non-blocking issue: launch all unverified tail loads
                 // back-to-back (1 HBM RTT instead of 6 serial RTTs) and cache
                 // arrived experts in item->probed[0..5,7] to cut repeat HBM traffic.
